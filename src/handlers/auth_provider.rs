@@ -202,13 +202,13 @@ async fn create(
         ));
     }
 
-    let user: Option<(i32, String, Option<String>, bool)> = sqlx::query_as(
+    let user: Option<(i64, String, Option<String>, bool)> = sqlx::query_as(
         r#"
         INSERT INTO auth.users (auth0_id, email, display_name, last_login_at)
         VALUES ($1, $2, $3, NOW())
         ON CONFLICT (auth0_id)
         DO UPDATE SET email = EXCLUDED.email, display_name = EXCLUDED.display_name, last_login_at = NOW()
-        RETURNING user_id::int, email, display_name, COALESCE(is_active, true)
+        RETURNING user_id::bigint, email, display_name, COALESCE(is_active, true)
         "#,
     )
     .bind(key)
@@ -231,7 +231,7 @@ async fn create(
         RETURNING expires_at::text
         "#,
     )
-    .bind(user_id as i64)
+    .bind(user_id)
     .bind(&token)
     .bind(req.session_hours as i32)
     .bind(
@@ -255,7 +255,7 @@ async fn create(
         WHERE ur.user_id = $1 AND (ur.expires_at IS NULL OR ur.expires_at > NOW())
         "#,
     )
-    .bind(user_id as i64)
+    .bind(user_id)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
