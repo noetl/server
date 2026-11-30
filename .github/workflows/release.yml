@@ -22,10 +22,17 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       has_dockerfile: ${{ steps.version.outputs.has_dockerfile }}
+      image_matrix: ${{ steps.version.outputs.image_matrix }}
+      arm_on_github: ${{ steps.version.outputs.arm_on_github }}
     steps:
       - uses: actions/checkout@v4
       - id: version
         shell: bash
+        env:
+          # linux/arm64 images are built on the Mac Studio (noetl/ops
+          # scripts/local-build/noetl-publish-mac.sh). Set the repo variable
+          # ARM_BUILDS_ON_GITHUB=true to build them on GitHub's arm64 runner again.
+          ARM_ON_GITHUB: ${{ vars.ARM_BUILDS_ON_GITHUB }}
         run: |
           set -euo pipefail
           # ⚠ THE TAG IS AUTHORITATIVE, NOT Cargo.toml (noetl/ai-meta#330).
@@ -65,6 +72,16 @@ jobs:
             echo "has_dockerfile=true" >> "${GITHUB_OUTPUT}"
           else
             echo "has_dockerfile=false" >> "${GITHUB_OUTPUT}"
+          fi
+          AMD='{"platform":"linux/amd64","runner":"ubuntu-latest","arch_tag":"amd64"}'
+          ARM='{"platform":"linux/arm64","runner":"ubuntu-24.04-arm","arch_tag":"arm64"}'
+          if [[ "${ARM_ON_GITHUB:-}" == "true" ]]; then
+            printf 'image_matrix={"include":[%s,%s]}\n' "${AMD}" "${ARM}" >> "${GITHUB_OUTPUT}"
+            echo "arm_on_github=true" >> "${GITHUB_OUTPUT}"
+          else
+            printf 'image_matrix={"include":[%s]}\n' "${AMD}" >> "${GITHUB_OUTPUT}"
+            echo "arm_on_github=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=linux/arm64 image not built on GitHub::The arm64 image is built on the Mac Studio: run scripts/local-build/noetl-publish-mac.sh --repo server --version ${VERSION} --push (noetl/ops). :latest is not moved until the multi-arch manifest exists."
           fi
 
   publish-crate:
@@ -137,14 +154,8 @@ jobs:
   # makes that satisfiable with the artifact that actually ships.
   publish-image:
     strategy:
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-latest
-            arch_tag: amd64
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            arch_tag: arm64
+      # amd64 always; arm64 only when ARM_BUILDS_ON_GITHUB=true (see verify-version).
+      matrix: ${{ fromJSON(needs.verify-version.outputs.image_matrix) }}
     runs-on: ${{ matrix.runner }}
     needs: verify-version
     if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' }}
@@ -189,13 +200,18 @@ jobs:
       - name: Create + push multi-arch manifest list
         env:
           VERSION: ${{ needs.verify-version.outputs.version }}
+          ARM_ON_GITHUB: ${{ needs.verify-version.outputs.arm_on_github }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create \
-            -t ghcr.io/noetl/server:${VERSION} \
-            -t ghcr.io/noetl/server:latest \
-            ghcr.io/noetl/server:${VERSION}-amd64 \
-            ghcr.io/noetl/server:${VERSION}-arm64
+          TAGS=(-t ghcr.io/noetl/server:${VERSION})
+          SRC=(ghcr.io/noetl/server:${VERSION}-amd64)
+          if [[ "${ARM_ON_GITHUB}" == "true" ]]; then
+            TAGS+=(-t ghcr.io/noetl/server:latest)
+            SRC+=(ghcr.io/noetl/server:${VERSION}-arm64)
+          else
+            echo "::notice::arm64 image not built on GitHub; the arm64 half comes from the Mac Studio (noetl-publish-mac.sh --push). :latest is left alone until then."
+          fi
+          docker buildx imagetools create "${TAGS[@]}" "${SRC[@]}"
           echo "=== manifest list ==="
           docker buildx imagetools inspect ghcr.io/noetl/server:${VERSION}
 
@@ -223,8 +239,50 @@ jobs:
   # service-account key in GitHub secrets.
   publish-ar:
     runs-on: ubuntu-latest
+    # Same shape as noetl/worker (noetl/ai-meta#515): COPY the multi-arch manifest
+    # publish-manifest pushed to GHCR into Artifact Registry instead of compiling the
+    # image a second time on Cloud Build. A copy takes seconds and puts the exact
+    # digest CI built (and tested) into AR, which is what prod pulls.
+    # Set the repo variable SERVER_AR_SOURCE=cloudbuild to go back to the Cloud Build
+    # compile (job publish-ar-cloudbuild below).
+    needs: [verify-version, publish-manifest]
+    if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_CLOUDBUILD_SA != '' && vars.SERVER_AR_SOURCE != 'cloudbuild' }}
+    permissions:
+      contents: read
+      # Required for the OIDC token that WIF exchanges for GCP creds.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_CLOUDBUILD_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Copy the GHCR release image to Artifact Registry
+        env:
+          VERSION: ${{ needs.verify-version.outputs.version }}
+          PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'shastaratech-noetl-prod' }}
+        run: |
+          set -euo pipefail
+          # Quota project + explicit staging dir: see noetl/ai-meta#211.
+          gcloud config set billing/quota_project "${PROJECT_ID}"
+          # --no-source: nothing is uploaded or compiled; gcrane copies the
+          # already-stamped GHCR image (built by publish-image from the stamped tree).
+          gcloud builds submit --no-source \
+            --gcs-source-staging-dir="gs://${PROJECT_ID}_cloudbuild/source" \
+            --project="${PROJECT_ID}" \
+            --region=us-central1 \
+            --config=cloudbuild-copy.yaml \
+            --substitutions=_VERSION="${VERSION}"
+          # cloudbuild-copy.yaml reads both digests back and fails unless AR == GHCR.
+
+  publish-ar-cloudbuild:
+    runs-on: ubuntu-latest
     needs: [verify-version]
-    if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_CLOUDBUILD_SA != '' }}
+    # Fallback only: a SECOND full compile of the same image on Cloud Build
+    # (E2_HIGHCPU_8, ~17-22 min, and this GHA job waits on it the whole time).
+    # Runs only when the repo variable SERVER_AR_SOURCE=cloudbuild.
+    if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_CLOUDBUILD_SA != '' && vars.SERVER_AR_SOURCE == 'cloudbuild' }}
     permissions:
       contents: read
       # Required for the OIDC token that WIF exchanges for GCP creds.
