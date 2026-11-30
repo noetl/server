@@ -205,6 +205,142 @@ pub(crate) fn classify_status(status: u16) -> AttemptOutcome {
     }
 }
 
+/// Classify a relay reply, body included (noetl/ehdb#444).
+///
+/// The status alone is not enough on today's relay: a record the writer can
+/// never accept — over its 1 MiB request-frame cap — comes back as the same 502
+/// a busy writer produces, so it was retried eight times per pass and then
+/// handed to the repair sweep, which re-sent it every two minutes, for two days,
+/// on prod. The relay now says 413 for it; this also recognises the older 502
+/// spelling so a server rolled before the worker is not still stuck in the loop.
+pub(crate) fn classify_reply(status: u16, body: &str) -> AttemptOutcome {
+    if status == 413 || (status == 502 && reply_is_all_oversize(body)) {
+        return AttemptOutcome::Fatal("oversize");
+    }
+    classify_status(status)
+}
+
+/// True when a relay reply's `errors` are all frame-cap refusals.
+fn reply_is_all_oversize(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    if v.get("outcome").and_then(|o| o.as_str()) == Some("refused_oversize") {
+        return true;
+    }
+    match v.get("errors").and_then(|e| e.as_array()) {
+        Some(errs) if !errs.is_empty() => errs.iter().all(|e| {
+            e.as_str()
+                .is_some_and(|m| m.contains("refusing to write") || m.contains("exceeds the"))
+        }),
+        _ => false,
+    }
+}
+
+// ---- in-flight registry (noetl/ehdb#444) ----------------------------------
+//
+// The cross-store comparator used to decide "pending vs missing" by the clock
+// alone: anything older than NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS was
+// compared, whether or not it was still sitting in the mirror queue or inside a
+// retry. With one batch retrying for ~63 s every two minutes, prod's queue age
+// ran past the 30 s window and healthy executions were scored `missing_event`.
+//
+// The registry is the mirror telling the comparator what it is still holding.
+// Bounded both ways so it can never blind the comparator: an entry older than
+// [`INFLIGHT_MAX_AGE`] is ignored (a batch stuck that long is a real gap and
+// must surface), and the map has a hard size cap.
+
+/// How long an in-flight registration may hold an event back. Ten minutes is
+/// well past the longest legitimate delivery (8 attempts ≈ 80 s, plus queue).
+pub(crate) const INFLIGHT_MAX_AGE: Duration = Duration::from_secs(600);
+const INFLIGHT_MAX_EXECUTIONS: usize = 50_000;
+
+type Inflight = std::collections::HashMap<i64, std::collections::BTreeMap<i64, Instant>>;
+
+fn inflight() -> &'static std::sync::Mutex<Inflight> {
+    static M: std::sync::OnceLock<std::sync::Mutex<Inflight>> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(Inflight::new()))
+}
+
+/// Register a batch's events as handed to the mirror and not yet settled.
+///
+/// Keyed by `event_id`, so a batch the drain later coalesces with others
+/// settles exactly the ids it carries.
+pub(crate) fn register_inflight(batch: &MirrorBatch) {
+    let ids = batch_event_ids(&batch.records);
+    if ids.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = inflight().lock() {
+        if g.len() >= INFLIGHT_MAX_EXECUTIONS && !g.contains_key(&batch.execution_id) {
+            return;
+        }
+        let e = g.entry(batch.execution_id).or_default();
+        for id in ids {
+            e.insert(id, batch.enqueued_at);
+        }
+    }
+}
+
+/// Settle a batch: delivered, refused, or dropped — no longer in flight.
+pub(crate) fn settle_inflight(batch: &MirrorBatch) {
+    let ids = batch_event_ids(&batch.records);
+    if let Ok(mut g) = inflight().lock() {
+        if let Some(e) = g.get_mut(&batch.execution_id) {
+            for id in ids {
+                e.remove(&id);
+            }
+            if e.is_empty() {
+                g.remove(&batch.execution_id);
+            }
+        }
+    }
+}
+
+/// The smallest `event_id` the mirror still holds for an execution, if any —
+/// the comparator holds back everything from it on. Registrations older than
+/// [`INFLIGHT_MAX_AGE`] are ignored so a stuck batch still surfaces.
+pub fn inflight_floor(execution_id: i64) -> Option<i64> {
+    let g = inflight().lock().ok()?;
+    g.get(&execution_id)?
+        .iter()
+        .find(|(_, at)| at.elapsed() < INFLIGHT_MAX_AGE)
+        .map(|(id, _)| *id)
+}
+
+// ---- unmirrorable events (noetl/ehdb#444) ----------------------------------
+//
+// An event the relay refused as over the frame cap can never be mirrored by
+// re-sending it. Remembered (bounded) so the repair sweep reports it instead of
+// re-sending it forever.
+
+const UNMIRRORABLE_CAP: usize = 10_000;
+
+fn unmirrorable() -> &'static std::sync::Mutex<std::collections::BTreeSet<i64>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<i64>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+
+fn note_unmirrorable(ids: &[i64]) {
+    if let Ok(mut g) = unmirrorable().lock() {
+        for id in ids {
+            if g.len() >= UNMIRRORABLE_CAP {
+                break;
+            }
+            g.insert(*id);
+        }
+    }
+}
+
+/// Whether an event is known to be refused by the tier for its size.
+pub fn is_unmirrorable(event_id: i64) -> bool {
+    unmirrorable()
+        .lock()
+        .map(|g| g.contains(&event_id))
+        .unwrap_or(false)
+}
+
 /// The `event_id`s in a batch, for the drop log.
 ///
 /// A dropped batch is repairable only if someone can find out *which* events
@@ -450,6 +586,12 @@ pub fn sink_mirror_enabled() -> bool {
 ///
 /// Never returns an error. See the module note on failure posture.
 pub async fn mirror_rows(state: &AppState, rows: &[EventRow]) {
+    mirror_rows_via(state, rows, MirrorPath::Live).await
+}
+
+/// The one mirror chokepoint; [`mirror_rows`] and [`mirror_rows_background`]
+/// differ only in whether the live queue may carry the batch.
+pub async fn mirror_rows_via(state: &AppState, rows: &[EventRow], path: MirrorPath) {
     if rows.is_empty() || !server_mirrors() {
         return;
     }
@@ -483,12 +625,34 @@ pub async fn mirror_rows(state: &AppState, rows: &[EventRow]) {
         records: rows.iter().map(|r| mirror_payload(r).to_string()).collect(),
         enqueued_at: Instant::now(),
     };
+    register_inflight(&batch);
 
-    if super::ehdb_eventlog_mirror_queue::enabled() {
+    if matches!(path, MirrorPath::Live) && super::ehdb_eventlog_mirror_queue::enabled() {
+        // The queue settles the registration when the batch completes.
         super::ehdb_eventlog_mirror_queue::submit(batch).await;
     } else {
         deliver(&batch).await;
+        settle_inflight(&batch);
     }
+}
+
+/// Which caller a [`mirror_rows_via`] call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorPath {
+    /// The event-write chokepoint: queued when the async mirror is armed.
+    Live,
+    /// A background re-mirror (the repair). Always delivered in the caller's
+    /// task, never through the live queue (noetl/ehdb#444): a repair batch that
+    /// retries for ~63 s must not hold every live execution's mirror behind it,
+    /// and the repair's own after-check is only meaningful once delivery has
+    /// actually happened.
+    Background,
+}
+
+/// [`mirror_rows`] for a background caller — same payload, same delivery,
+/// never queued. See [`MirrorPath::Background`].
+pub async fn mirror_rows_background(state: &AppState, rows: &[EventRow]) {
+    mirror_rows_via(state, rows, MirrorPath::Background).await
 }
 
 /// POST one batch to the tier relay and meter the result.
@@ -547,21 +711,67 @@ pub(crate) fn error_chain(e: &reqwest::Error) -> String {
     parts.join(" <- ")
 }
 
-pub(crate) async fn deliver(batch: &MirrorBatch) {
+/// How one batch's delivery ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryResult {
+    /// Durable in the tier. `attempts` is how many it took.
+    Delivered { attempts: u32 },
+    /// Refused in a way no retry can change (rollout state, a 4xx, an over-cap
+    /// payload). Already counted under its terminal label.
+    Refused(&'static str),
+    /// Retries exhausted. Counted as `dropped` and hinted to the repair sweep.
+    Dropped,
+    /// Only returned by [`deliver_first_attempt`]: the first attempt failed in
+    /// a retryable way and the batch still needs [`deliver_from`] at attempt 1.
+    NeedsRetry,
+}
+
+/// POST one batch with the full retry budget. The inline path and the repair
+/// use this; the async drain uses [`deliver_first_attempt`] + a retry lane.
+pub(crate) async fn deliver(batch: &MirrorBatch) -> DeliveryResult {
+    deliver_from(batch, 0).await
+}
+
+/// Make ONLY the first attempt. A retryable failure is returned as
+/// [`DeliveryResult::NeedsRetry`] instead of being retried in place, so the
+/// async drain can move the batch to a per-execution retry lane and keep every
+/// other execution's mirror flowing (noetl/ehdb#444).
+pub(crate) async fn deliver_first_attempt(batch: &MirrorBatch) -> DeliveryResult {
+    deliver_inner(batch, 0, false).await
+}
+
+/// Continue a delivery from `start_attempt` (0 = fresh) to its terminal result.
+pub(crate) async fn deliver_from(batch: &MirrorBatch, start_attempt: u32) -> DeliveryResult {
+    deliver_inner(batch, start_attempt, true).await
+}
+
+async fn deliver_inner(batch: &MirrorBatch, start_attempt: u32, retry: bool) -> DeliveryResult {
     let execution_id = batch.execution_id;
     let count = batch.records.len();
     if count == 0 {
-        return;
+        return DeliveryResult::Delivered { attempts: 0 };
     }
 
     let url = format!("{}/ehdb/tiers/eventlog", batch.base.trim_end_matches('/'));
     let body = json!({ "execution_id": execution_id.to_string(), "records": batch.records });
 
     let retries = max_retries();
+    // The backoff a fresh delivery would have reached by `start_attempt`, so a
+    // batch resumed on a retry lane waits exactly what it would have waited in
+    // place: 500 ms, 1 s, 2 s, ...
     let mut backoff = retry_backoff();
+    for _ in 1..start_attempt {
+        backoff = backoff.saturating_mul(2);
+    }
     let mut last_detail = String::new();
+    let start = start_attempt.min(retries);
+    if start > 0 {
+        // Resuming on a retry lane: wait the backoff that preceded `start`.
+        tokio::time::sleep(backoff).await;
+        backoff = backoff.saturating_mul(2);
+    }
 
-    for attempt in 0..=retries {
+    for attempt in start..=retries {
         let outcome = match relay_client()
             .post(&url)
             .json(&body)
@@ -587,15 +797,17 @@ pub(crate) async fn deliver(batch: &MirrorBatch) {
             }
             Ok(r) => {
                 let status = r.status().as_u16();
-                let decided = classify_status(status);
-                if !matches!(decided, AttemptOutcome::Delivered) {
+                if (200..=299).contains(&status) {
+                    AttemptOutcome::Delivered
+                } else {
                     let detail = r.text().await.unwrap_or_default();
+                    let decided = classify_reply(status, &detail);
                     last_detail = format!(
                         "status {status}: {}",
                         detail.chars().take(400).collect::<String>()
                     );
+                    decided
                 }
-                decided
             }
         };
 
@@ -620,17 +832,33 @@ pub(crate) async fn deliver(batch: &MirrorBatch) {
                         "event-log tier mirror recovered on retry"
                     );
                 }
-                return;
+                return DeliveryResult::Delivered {
+                    attempts: attempt + 1,
+                };
             }
             AttemptOutcome::Fatal(label) => {
                 crate::metrics::record_ehdb_eventlog_mirror(label, count);
-                warn!(
-                    target: "noetl_server::ehdb_eventlog_mirror",
-                    execution_id, events = count, detail = %last_detail,
-                    "event-log tier mirror refused permanently — is the worker rolled, and is \
-                     {MIRROR_SOURCE_ENV}=server set on it?"
-                );
-                return;
+                if label == "oversize" {
+                    // noetl/ehdb#444 — terminal for these payloads. NOT hinted
+                    // to the repair sweep: re-sending a payload the tier can
+                    // never accept is the loop that held prod's alerts open.
+                    let ids = batch_event_ids(&batch.records);
+                    note_unmirrorable(&ids);
+                    error!(
+                        target: "noetl_server::ehdb_eventlog_mirror",
+                        execution_id, events = count, event_ids = ?ids, detail = %last_detail,
+                        "event-log tier REFUSED these events as over its frame cap — terminal, \
+                         not retried and not re-sent by the repair sweep (noetl/ehdb#444)"
+                    );
+                } else {
+                    warn!(
+                        target: "noetl_server::ehdb_eventlog_mirror",
+                        execution_id, events = count, detail = %last_detail,
+                        "event-log tier mirror refused permanently — is the worker rolled, and is \
+                         {MIRROR_SOURCE_ENV}=server set on it?"
+                    );
+                }
+                return DeliveryResult::Refused(label);
             }
             AttemptOutcome::Retryable(label) => {
                 if attempt == retries {
@@ -657,16 +885,21 @@ pub(crate) async fn deliver(batch: &MirrorBatch) {
                          event_ids are absent from the tier and need POST \
                          /api/ehdb/repair/executions/{execution_id}"
                     );
-                    return;
+                    return DeliveryResult::Dropped;
                 }
                 // A failed attempt that will be retried is counted separately, so
                 // the terminal counter keeps meaning "one per batch".
                 crate::metrics::record_ehdb_eventlog_mirror_attempt(label, count);
+                if !retry {
+                    return DeliveryResult::NeedsRetry;
+                }
                 tokio::time::sleep(backoff).await;
                 backoff = backoff.saturating_mul(2);
             }
         }
     }
+    // Unreachable: the loop returns on its last attempt. Kept total.
+    DeliveryResult::Dropped
 }
 
 #[cfg(test)]
@@ -681,9 +914,174 @@ mod tests {
     // relay actually received.
 
     use super::{
-        batch_event_ids, classify_status, deliver, max_retries, AttemptOutcome, MirrorBatch,
+        batch_event_ids, classify_reply, classify_status, deliver, deliver_first_attempt,
+        deliver_from, inflight_floor, is_unmirrorable, max_retries, register_inflight,
+        settle_inflight, AttemptOutcome, DeliveryResult, MirrorBatch, INFLIGHT_MAX_AGE,
         MAX_RETRIES_ENV, RETRY_BACKOFF_MS_ENV,
     };
+    use std::time::Duration;
+
+    /// A relay that answers every request with `code` and `body`.
+    async fn fixed_relay(code: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let h = h.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 65536];
+                    let _ = sock.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn batch_for(base: &str, execution_id: i64, ids: &[i64]) -> MirrorBatch {
+        MirrorBatch {
+            execution_id,
+            ..batch(base, ids)
+        }
+    }
+
+    // ---- noetl/ehdb#444 ---------------------------------------------------
+
+    /// The prod reply for the over-cap record, verbatim in shape: a 502 whose
+    /// every error is the writer's frame-cap refusal.
+    const PROD_OVERSIZE_502: &str = r#"{"status":"error","outcome":"unavailable","errors":["eventlog: did not land in full: appended=0 requested=1: write: refusing to write a 1259070-byte request frame; the reader cap is 1048576 bytes"]}"#;
+
+    #[test]
+    fn an_over_cap_reply_is_terminal_not_retryable() {
+        assert_eq!(classify_reply(413, ""), AttemptOutcome::Fatal("oversize"));
+        assert_eq!(
+            classify_reply(502, PROD_OVERSIZE_502),
+            AttemptOutcome::Fatal("oversize"),
+            "the 502 today's relay sends for an over-cap record must stop the retry loop"
+        );
+        assert_eq!(
+            classify_reply(502, r#"{"outcome":"refused_oversize"}"#),
+            AttemptOutcome::Fatal("oversize")
+        );
+        // Teeth: a 502 that is NOT all-oversize stays retryable.
+        assert!(matches!(
+            classify_reply(
+                502,
+                r#"{"errors":["write: refusing to write a 2000000-byte request frame","connect: refused"]}"#
+            ),
+            AttemptOutcome::Retryable(_)
+        ));
+        assert!(matches!(classify_reply(502, "{}"), AttemptOutcome::Retryable(_)));
+        assert!(matches!(classify_reply(502, "not json"), AttemptOutcome::Retryable(_)));
+        assert_eq!(classify_reply(503, ""), classify_status(503));
+    }
+
+    /// ⭐ The loop that held prod's alerts open for two days: an over-cap
+    /// record is sent ONCE, counted `oversize`, remembered as unmirrorable,
+    /// and NOT hinted back to the repair sweep.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_oversize_refusal_is_sent_once_and_not_hinted_for_repair() {
+        std::env::set_var(MAX_RETRIES_ENV, "7");
+        std::env::set_var(RETRY_BACKOFF_MS_ENV, "1");
+        let (base, hits) = fixed_relay(502, PROD_OVERSIZE_502).await;
+        let exec = 444_001;
+        let before_over = outcome_count("oversize");
+        let before_drop = outcome_count("dropped");
+
+        let r = deliver(&batch_for(&base, exec, &[444_111])).await;
+
+        assert_eq!(r, DeliveryResult::Refused("oversize"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "no retries for a payload that can never fit");
+        assert_eq!(outcome_count("oversize") - before_over, 1);
+        assert_eq!(outcome_count("dropped") - before_drop, 0, "not a drop");
+        assert!(is_unmirrorable(444_111), "the repair must be able to skip it");
+        assert!(
+            !crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec),
+            "hinting it would re-send it every sweep — the #444 loop"
+        );
+        std::env::remove_var(MAX_RETRIES_ENV);
+        std::env::remove_var(RETRY_BACKOFF_MS_ENV);
+    }
+
+    /// The first-attempt split the retry lanes are built on: one request, and
+    /// a retryable failure handed back instead of retried in place.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_first_attempt_hands_back_a_retryable_failure() {
+        std::env::set_var(MAX_RETRIES_ENV, "7");
+        std::env::set_var(RETRY_BACKOFF_MS_ENV, "1");
+        let (base, hits) = fake_relay(usize::MAX, 503).await;
+        let r = deliver_first_attempt(&batch_for(&base, 444_002, &[1])).await;
+        assert_eq!(r, DeliveryResult::NeedsRetry);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // A resumed delivery makes exactly the REMAINING attempts (7 of 8).
+        let before_drop = outcome_count("dropped");
+        let r = deliver_from(&batch_for(&base, 444_002, &[1]), 1).await;
+        assert_eq!(r, DeliveryResult::Dropped);
+        assert_eq!(hits.load(Ordering::SeqCst), 8, "1 first + 7 resumed = the old budget of 8");
+        assert_eq!(outcome_count("dropped") - before_drop, 1);
+
+        // And a resumed success is `recovered`, not `mirrored`.
+        let (base, _) = fake_relay(0, 503).await;
+        let before = outcome_count("recovered");
+        let r = deliver_from(&batch_for(&base, 444_002, &[1]), 1).await;
+        assert_eq!(r, DeliveryResult::Delivered { attempts: 2 });
+        assert_eq!(outcome_count("recovered") - before, 1);
+        std::env::remove_var(MAX_RETRIES_ENV);
+        std::env::remove_var(RETRY_BACKOFF_MS_ENV);
+    }
+
+    /// The comparator's in-flight floor: registered ids hold back, settled ids
+    /// release, and coalesced batches settle exactly what they carry.
+    #[test]
+    fn the_inflight_floor_tracks_registered_and_settled_ids() {
+        let exec = 444_003;
+        assert_eq!(inflight_floor(exec), None);
+        let a = batch_for("http://x", exec, &[30, 31]);
+        let b = batch_for("http://x", exec, &[40]);
+        register_inflight(&a);
+        register_inflight(&b);
+        assert_eq!(inflight_floor(exec), Some(30));
+        settle_inflight(&a);
+        assert_eq!(inflight_floor(exec), Some(40));
+        // A coalesced batch (the drain merges per execution) settles its ids.
+        let mut merged = batch_for("http://x", exec, &[40]);
+        merged.records.extend(batch_for("http://x", exec, &[41]).records);
+        register_inflight(&batch_for("http://x", exec, &[41]));
+        settle_inflight(&merged);
+        assert_eq!(inflight_floor(exec), None, "fully settled executions hold nothing back");
+    }
+
+    /// The floor can never blind the comparator: a stuck registration ages out.
+    #[test]
+    fn a_stuck_inflight_registration_ages_out() {
+        let exec = 444_004;
+        let mut stuck = batch_for("http://x", exec, &[7]);
+        stuck.enqueued_at = Instant::now()
+            .checked_sub(INFLIGHT_MAX_AGE + Duration::from_secs(1))
+            .expect("monotonic clock far enough from boot");
+        register_inflight(&stuck);
+        assert_eq!(
+            inflight_floor(exec),
+            None,
+            "a batch stuck past INFLIGHT_MAX_AGE must surface as missing, not stay pending"
+        );
+        settle_inflight(&stuck);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
@@ -2133,9 +2531,11 @@ mod tests {
     fn the_send_failure_path_records_the_kind() {
         let src = include_str!("ehdb_eventlog_mirror.rs");
         let code = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+        // noetl/ehdb#444 split `deliver` into thin entry points over
+        // `deliver_inner`, which is where the send path now lives.
         let start = code
-            .find("pub(crate) async fn deliver")
-            .expect("deliver not found — extraction broke");
+            .find("async fn deliver_inner")
+            .expect("deliver_inner not found — extraction broke");
         let body = &code[start..];
         let end = body.find("\n}\n").map(|i| i + 3).unwrap_or(body.len());
         let body = &body[..end];

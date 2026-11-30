@@ -4768,13 +4768,17 @@ pub fn ehdb_eventlog_mirror_total() -> &'static IntCounterVec {
 /// attempt is counted on
 /// [`record_ehdb_eventlog_mirror_attempt`] instead and only the exhausted
 /// batch lands here, as `dropped`.
-pub const EHDB_EVENTLOG_MIRROR_OUTCOMES: [&str; 6] = [
+pub const EHDB_EVENTLOG_MIRROR_OUTCOMES: [&str; 7] = [
     "mirrored",
     "recovered",
     "dropped",
     "unconfigured",
     "unavailable",
     "degraded",
+    // noetl/ehdb#444 — the tier refused the payload as over its request-frame
+    // cap. Terminal and NOT re-sent by the repair sweep; the event needs an
+    // operator (or a smaller payload), not a retry.
+    "oversize",
 ];
 
 /// Per-**attempt** failure labels, so a retry that eventually succeeds is still
@@ -4853,12 +4857,15 @@ pub fn record_ehdb_eventlog_mirror_attempt(outcome: &str, events: usize) {
 ///
 /// ⚠ Pinned so a healthy sweep reads 0 rather than being absent — an absent
 /// series is indistinguishable from a build that cannot report at all.
-pub const EHDB_MIRROR_REPAIR_OUTCOMES: [&str; 5] = [
+pub const EHDB_MIRROR_REPAIR_OUTCOMES: [&str; 6] = [
     "repaired",
     "partial",
     "already_complete",
     "not_comparable",
     "authoritative_read_failed",
+    // noetl/ehdb#444 — every still-missing event was refused by the tier as
+    // over its frame cap; reported, not re-sent.
+    "unmirrorable",
 ];
 
 pub fn ehdb_mirror_repair_total() -> &'static IntCounterVec {
@@ -5092,13 +5099,17 @@ pub fn ehdb_eventlog_mirror_queue_total() -> &'static IntCounterVec {
 ///   shutdown flush. These events never reached the tier and WILL show up as a
 ///   `missing_event` divergence; the label exists so the cause is attributable
 ///   rather than a mystery an hour later.
-pub const EHDB_EVENTLOG_MIRROR_QUEUE_OUTCOMES: [&str; 6] = [
+pub const EHDB_EVENTLOG_MIRROR_QUEUE_OUTCOMES: [&str; 7] = [
     "enqueued",
     "enqueued_after_wait",
     "queue_full_inline",
     "queue_closed_inline",
     "drained",
     "shutdown_abandoned",
+    // noetl/ehdb#444 — a retryable batch found every retry lane taken and
+    // retried in the drain, as before lanes existed. Non-zero means the cap
+    // (NOETL_EHDB_EVENTLOG_MIRROR_RETRY_LANES) is what is bounding the drain.
+    "retry_inline",
 ];
 
 pub fn record_ehdb_eventlog_mirror_queue(outcome: &str, events: usize) {
@@ -5126,10 +5137,14 @@ pub fn ehdb_eventlog_mirror_lag_seconds() -> &'static Histogram {
             HistogramOpts::new(
                 "noetl_ehdb_eventlog_mirror_lag_seconds",
                 "Seconds from an authoritative event being enqueued for the async event-log \
-                 mirror to it being durable in the tier (noetl/ai-meta#155).",
+                 mirror to its delivery settling (durable, refused or dropped) \
+                 (noetl/ai-meta#155, noetl/ehdb#444).",
             )
             .buckets(vec![
+                // 120/300/600 (noetl/ehdb#444): prod sat at the 60 s top
+                // bucket for two days, so "how far past 60" was unreadable.
                 0.005, 0.010, 0.025, 0.050, 0.100, 0.250, 0.500, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+                120.0, 300.0, 600.0,
             ]),
         )
         .expect("static histogram spec must be valid");
@@ -5217,6 +5232,25 @@ pub fn ehdb_eventlog_mirror_async_enabled() -> &'static IntGauge {
 ///
 /// A rollback knob whose engagement cannot be observed is the same defect class
 /// as the incident it mitigates.
+/// Gauge: open per-execution retry lanes in the async event-log mirror
+/// (noetl/ehdb#444). Non-zero means some execution's batch is retrying off the
+/// main drain; pinned at the cap means new retries are falling back inline.
+pub fn ehdb_eventlog_mirror_retry_lanes() -> &'static IntGauge {
+    static M: OnceLock<IntGauge> = OnceLock::new();
+    M.get_or_init(|| {
+        let g = IntGauge::new(
+            "noetl_ehdb_eventlog_mirror_retry_lanes",
+            "Open per-execution retry lanes in the async event-log mirror; a retrying batch \
+             no longer blocks other executions' mirror (noetl/ehdb#444).",
+        )
+        .expect("static gauge spec must be valid");
+        registry()
+            .register(Box::new(g.clone()))
+            .expect("gauge registration must succeed");
+        g
+    })
+}
+
 pub fn ehdb_eventlog_mirror_drain_concurrency() -> &'static IntGauge {
     static M: OnceLock<IntGauge> = OnceLock::new();
     M.get_or_init(|| {
@@ -5247,6 +5281,7 @@ pub fn init_ehdb_eventlog_mirror_queue_series() {
     ehdb_eventlog_mirror_pending_events().set(0);
     ehdb_eventlog_mirror_queue_depth().set(0);
     ehdb_eventlog_mirror_async_enabled().set(0);
+    ehdb_eventlog_mirror_retry_lanes().set(0);
     // Pinned to the CONFIGURED value, not 0: unlike the others this is not a
     // count that starts empty — 0 is not a legal concurrency, so pinning it at 0
     // would publish a value the drain can never use and make an un-armed process
