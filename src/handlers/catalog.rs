@@ -244,6 +244,12 @@ async fn restore_inner(
 /// }
 /// ```
 ///
+/// `resource_type` matches `kind` case-insensitively (noetl/server#449).
+/// Register lowercases new rows, but rows written before that keep `Playbook`,
+/// so a case-sensitive predicate returns one spelling and silently drops the
+/// other. The comparison is `LOWER(kind)` against a lowercased parameter in
+/// `list_catalog_entries`; there is no index on `kind` to preserve.
+///
 /// # Response
 ///
 /// ```json
