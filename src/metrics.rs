@@ -7340,9 +7340,15 @@ mod tests {
             "noetl_ehdb_eventlog_mirror_pending_events 0",
             "noetl_ehdb_eventlog_mirror_async_enabled 0",
         ] {
+            // Presence, not value: the series must be pinned before anything
+            // mirrors. Its value is process-global, and the queue's retry-lane
+            // tests (noetl/ehdb#444) drive real deliveries in this same test
+            // binary, so asserting `0` here raced them on CI.
+            let series = expected.rsplit_once(' ').map(|(s, _)| s).unwrap_or(expected);
             assert!(
-                text.contains(expected),
-                "pinned async-mirror series missing from /metrics: {expected}"
+                text.lines().any(|l| l.starts_with(series)
+                    && l[series.len()..].trim().parse::<f64>().is_ok()),
+                "pinned async-mirror series missing from /metrics: {series}"
             );
         }
         // The lag histogram is unlabelled, so it is never pruned — but it must
