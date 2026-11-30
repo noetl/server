@@ -139,7 +139,7 @@ pub(crate) async fn resolve_auth_pool(
 /// can bind user-scoped playbook variables to the authenticated caller instead
 /// of trusting a client-supplied id. Omitted when unknown, never sent blank.
 pub(crate) fn session_user_json(
-    user_id: i32,
+    user_id: i64,
     email: String,
     display_name: Option<String>,
     roles: serde_json::Value,
@@ -247,7 +247,7 @@ async fn validate_session_inner(
     // jsonb-escaped literal — same match semantics, safer quoting.
     #[allow(clippy::type_complexity)] // one-off sqlx query-row tuple
     let row: Option<(
-        i32,
+        i64,
         Option<String>,
         String,
         Option<String>,
@@ -256,7 +256,7 @@ async fn validate_session_inner(
     )> = sqlx::query_as(
         r#"
         SELECT
-            s.user_id,
+            s.user_id::bigint,
             s.expires_at::text AS expires_at,
             u.email,
             u.display_name,
@@ -512,7 +512,7 @@ async fn login_create_session(
     // granted to it.
     // Parameterised binds replace the playbook's jsonb-escaped literals.
     #[allow(clippy::type_complexity)] // one-off sqlx query-row tuple
-    let row: Option<(String, i32, Option<String>, String, Option<String>, serde_json::Value)> =
+    let row: Option<(String, i64, Option<String>, String, Option<String>, serde_json::Value)> =
         sqlx::query_as(
             r#"
             WITH upserted_user AS (
@@ -565,7 +565,7 @@ async fn login_create_session(
             )
             SELECT
               s.session_token AS sess_ref,
-              s.user_id,
+              s.user_id::bigint,
               s.expires_at::text AS expires_at,
               u.email,
               u.display_name,
@@ -748,9 +748,9 @@ async fn check_playbook_access_inner(
     // (is_active AND expires_at > NOW() AND user is_active) — replicated exactly,
     // not the `auth0_validate_session` CASE variant.  No row → denied (no
     // session); the drive path's send_denied_callback returns allowed=false.
-    let session: Option<(i32, String, Option<String>)> = sqlx::query_as(
+    let session: Option<(i64, String, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT s.user_id, u.email, u.display_name
+        SELECT s.user_id::bigint, u.email, u.display_name
         FROM auth.sessions s
         JOIN auth.users u ON s.user_id = u.user_id
         WHERE s.session_token = $1
@@ -847,6 +847,14 @@ mod session_user_tests {
     fn display_name_falls_back_to_email() {
         let u = session_user_json(7, "a@b.com".into(), None, json!([]), None);
         assert_eq!(u["display_name"], "a@b.com");
+    }
+
+    #[test]
+    fn user_id_above_i32_max_is_preserved_as_a_json_number() {
+        let id: i64 = (i32::MAX as i64) + 1;
+        let u = session_user_json(id, "a@b.com".into(), Some("Ann".into()), json!([]), None);
+        assert_eq!(u["user_id"], json!(id));
+        assert_eq!(u["user_id"].as_i64(), Some(id));
     }
 }
 
