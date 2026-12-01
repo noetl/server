@@ -131,6 +131,12 @@ pub fn pending_hints() -> usize {
     HINTS.lock().map(|g| g.len()).unwrap_or(0)
 }
 
+/// Is this execution currently hinted — tests only.
+#[cfg(test)]
+pub fn is_hinted(execution_id: i64) -> bool {
+    HINTS.lock().map(|g| g.contains(&execution_id)).unwrap_or(false)
+}
+
 /// Clear the hint set — tests only.
 #[cfg(test)]
 pub fn clear_hints() {
