@@ -66,26 +66,129 @@ fn logical_lines(body: &str) -> Vec<String> {
     out
 }
 
-/// The logical lines of a job that are CODE: comments and `echo` prose dropped.
+/// Split one logical line into shell COMMANDS at top-level `;`, `&&`, `||`,
+/// `|` and `&`. Quote-aware (`'...'`, `"..."`) and `${{ ... }}`-aware, so a
+/// separator inside an echoed string or a workflow expression does not split;
+/// the `&` of a redirection (`2>&1`, `&>`) is not a separator.
+fn shell_commands(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut sq, mut dq, mut expr) = (false, false, false);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if expr {
+            cur.push(c);
+            if c == '}' && next == Some('}') {
+                cur.push('}');
+                i += 1;
+                expr = false;
+            }
+        } else if sq {
+            cur.push(c);
+            sq = c != '\'';
+        } else if dq {
+            cur.push(c);
+            if c == '\\' {
+                if let Some(n) = next {
+                    cur.push(n);
+                    i += 1;
+                }
+            } else {
+                dq = c != '"';
+            }
+        } else if c == '$' && next == Some('{') && chars.get(i + 2) == Some(&'{') {
+            cur.push_str("${{");
+            i += 2;
+            expr = true;
+        } else if c == '\'' {
+            sq = true;
+            cur.push(c);
+        } else if c == '"' {
+            dq = true;
+            cur.push(c);
+        } else if c == ';'
+            || c == '|'
+            || (c == '&' && !matches!(cur.chars().last(), Some('>' | '<')) && next != Some('>'))
+        {
+            if (c == '|' || c == '&') && next == Some(c) {
+                i += 1;
+            }
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+        i += 1;
+    }
+    out.push(cur);
+    out.into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// A command that only prints: `echo ...` (optionally behind a YAML `run:` /
+/// `- run:` key) with no command substitution that could run something and no
+/// redirection (`echo x >> "$GITHUB_OUTPUT"` writes step outputs: code).
+fn is_pure_echo(cmd: &str) -> bool {
+    let c = cmd.trim_start_matches("- ").trim_start();
+    let c = c.strip_prefix("run:").unwrap_or(c).trim_start();
+    (c == "echo" || c.starts_with("echo "))
+        && !c.contains("$(")
+        && !c.contains('`')
+        && !c.contains('>')
+}
+
+/// The logical lines of a job that are CODE: comments dropped, and pure `echo`
+/// commands removed from each line (the remaining commands are re-joined with
+/// `; `; a line that was only echoes disappears).
 ///
 /// ⚠ The tag-authoritative comment in `verify-version` literally contains the
 /// words "cargo publish", and publish-crate's skip step `echo`es "...forbid
 /// cargo publish". Matching prose classified those jobs as publishers.
 /// Comments and log lines are not code — this repo has paid for that lesson
-/// more than once.
+/// more than once. But ONLY the echo is prose: `echo x && cargo publish` still
+/// publishes (r3), so whole lines are never dropped for starting with echo.
 fn code_lines(body: &str) -> Vec<String> {
     logical_lines(body)
         .into_iter()
-        .filter(|l| !l.starts_with("echo ") && !l.starts_with("run: echo "))
+        .filter_map(|l| {
+            let kept: Vec<String> = shell_commands(&l)
+                .into_iter()
+                .filter(|c| !is_pure_echo(c))
+                .collect();
+            (!kept.is_empty()).then(|| kept.join("; "))
+        })
         .collect()
 }
 
-/// Every `cargo publish` invocation in a job's code, as the text from
-/// `cargo publish` to the end of its logical line.
+/// Every `cargo publish` occurrence in one code line, each as the text from
+/// `cargo publish` to the end of its shell command (or the next occurrence).
+fn publishes_in(line: &str) -> Vec<String> {
+    shell_commands(line)
+        .into_iter()
+        .flat_map(|cmd| {
+            let starts: Vec<usize> = cmd.match_indices("cargo publish").map(|(i, _)| i).collect();
+            starts
+                .iter()
+                .enumerate()
+                .map(|(k, &s)| {
+                    let end = starts.get(k + 1).copied().unwrap_or(cmd.len());
+                    cmd[s..end].trim().to_string()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Every `cargo publish` invocation in a job's code (all of them, including
+/// several on one line).
 fn cargo_publishes(body: &str) -> Vec<String> {
     code_lines(body)
-        .into_iter()
-        .filter_map(|l| l.find("cargo publish").map(|i| l[i..].to_string()))
+        .iter()
+        .flat_map(|l| publishes_in(l))
         .collect()
 }
 
@@ -97,9 +200,9 @@ fn server_build_ops(body: &str, members: &[&str]) -> Vec<(usize, String)> {
         .into_iter()
         .enumerate()
         .filter(|(_, l)| {
-            let publishes_server = l.find("cargo publish").is_some_and(|i| {
-                published_package(&l[i..]).is_none_or(|p| !members.contains(&p.as_str()))
-            });
+            let publishes_server = publishes_in(l)
+                .iter()
+                .any(|inv| published_package(inv).is_none_or(|p| !members.contains(&p.as_str())));
             publishes_server
                 || l.contains("docker/build-push-action")
                 // `gcloud builds submit --no-source` uploads no tree and compiles
@@ -429,13 +532,69 @@ fn allow_dirty_guard_fixtures() {
     assert!(allow_dirty_lines(commented).is_empty());
 }
 
+#[test]
+fn publish_detection_fixtures() {
+    // The r3 bypass: a publish chained after an echo was dropped with the echo.
+    for chained in [
+        "run: echo publishing && cargo publish\n",
+        "run: echo publishing; cargo publish\n",
+        "- run: echo \"a; b\" || cargo publish\n",
+        "        run: |\n          echo start && \\\n            cargo publish\n",
+    ] {
+        let pubs = cargo_publishes(chained);
+        assert_eq!(pubs, ["cargo publish"], "{chained:?}");
+        assert_eq!(published_package(&pubs[0]), None);
+    }
+
+    // Several publishes on one line, and two in one command: every one counts.
+    let multi = "run: cargo publish -p noetl-orchestrate-core && cargo publish\n";
+    let pubs = cargo_publishes(multi);
+    assert_eq!(pubs.len(), 2, "{pubs:?}");
+    assert_eq!(
+        published_package(&pubs[0]).as_deref(),
+        Some("noetl-orchestrate-core")
+    );
+    assert_eq!(published_package(&pubs[1]), None);
+    let members = ["noetl-orchestrate-core"];
+    assert_eq!(
+        server_build_ops(multi, &members).len(),
+        1,
+        "the root publish after a member publish must be seen as a server artifact"
+    );
+    let two_in_one = "run: xargs cargo publish -p noetl-orchestrate-core cargo publish\n";
+    assert_eq!(cargo_publishes(two_in_one).len(), 2);
+
+    // Prose stays prose: a quoted separator does not make the rest code, a
+    // pure echo mentioning "cargo publish" is not a publish, and the real
+    // publish inside $(...) and next to 2>&1 is found once.
+    let prose = "run: echo \"skipping (0 reverse deps; git-only deps forbid cargo publish).\"\n";
+    assert!(cargo_publishes(prose).is_empty());
+    assert!(code_lines(prose).is_empty());
+    let subst = "OUTPUT=\"$(cargo publish -p noetl-orchestrate-core 2>&1)\" || {\n";
+    assert_eq!(cargo_publishes(subst).len(), 1);
+    let echo_subst = "echo \"$(cargo publish)\"\n";
+    assert_eq!(
+        cargo_publishes(echo_subst).len(),
+        1,
+        "echo $(...) runs code"
+    );
+
+    // Workflow expressions are not split on their && / ||.
+    let gate = "if: ${{ env.CRATES_IO_TOKEN != '' && steps.core.outputs.published != 'true' }}\n";
+    assert_eq!(code_lines(gate), [gate.trim()]);
+}
+
 /// ⚠ The GitHub Release must wait for the noetl-orchestrate-core publish.
 ///
 /// Before, `github-release` depended only on the image jobs, so a failed core
 /// upload still produced the image + GitHub Release with the crate missing
-/// (the v3.166.0 partial release). And a missing CRATES_IO_TOKEN must still let
-/// the release finish: publish-crate has no job-level `if`, gates only its
-/// publish STEP on the token, and so succeeds without one.
+/// (the v3.166.0 partial release).
+///
+/// ⚠ And publish-crate must only SUCCEED when the exact core version is on
+/// crates.io. r2 let a missing CRATES_IO_TOKEN skip the publish step and still
+/// pass, so a token-less (or mis-configured) release shipped without the crate
+/// — the very failure the gate exists for. Now: look the version up, skip when
+/// present, publish when absent with a token, FAIL when absent without one.
 #[test]
 fn github_release_waits_for_the_core_publish() {
     let jobs = release_jobs();
@@ -465,27 +624,101 @@ fn github_release_waits_for_the_core_publish() {
          always(), so `needs` alone does not gate it): `{cond}`"
     );
 
+    // The release body names the crate this workflow actually publishes.
+    let body = rel
+        .split("body:")
+        .nth(1)
+        .expect("github-release has no body");
+    assert!(
+        body.contains("noetl-orchestrate-core ${{ needs.publish-crate.outputs.core_version }}"),
+        "the release body must name noetl-orchestrate-core and its version"
+    );
+    assert!(
+        !body.contains("`noetl-server`"),
+        "the release body advertises the noetl-server crate, which is never published"
+    );
+
     let pc = job("publish-crate");
     assert!(
         key(&pc, "if").is_none(),
-        "publish-crate gained a job-level `if:`. If it can be SKIPPED, the \
-         release (which requires success) would stop finishing; gate the \
-         publish step on the token instead."
+        "publish-crate gained a job-level `if:`. A SKIPPED job blocks the \
+         release (which requires success) without saying why."
     );
-    let code = code_lines(&pc).join("\n");
     assert!(
-        code.contains("if: ${{ env.CRATES_IO_TOKEN != '' }}"),
-        "publish-crate's publish step must be gated on CRATES_IO_TOKEN so a \
-         token-less release still succeeds"
+        key(&pc, "outputs").is_some()
+            && pc.contains("core_version: ${{ steps.core.outputs.version }}"),
+        "publish-crate must export core_version for the release body"
     );
-    let ungated_publish = pc
-        .split("\n      - ")
-        // code only: the noetl-server skip step `echo`es "...forbid cargo publish".
-        .filter(|step| !cargo_publishes(step).is_empty())
-        .any(|step| !step.contains("env.CRATES_IO_TOKEN != ''"));
+    let steps: Vec<&str> = pc.split("\n      - ").collect();
+    let step_if = |s: &str| {
+        s.lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("if:"))
+            .map(str::to_string)
+    };
+
+    // 1. The lookup: exact version from orchestrate-core/Cargo.toml against the
+    //    public sparse index, not gated on the token (it must always run).
+    let lookup = steps
+        .iter()
+        .find(|s| s.contains("id: core"))
+        .expect("publish-crate has no `id: core` version-lookup step");
+    let lookup_code = code_lines(lookup).join("\n");
+    for needle in [
+        "orchestrate-core/Cargo.toml",
+        "https://index.crates.io/no/et/noetl-orchestrate-core",
+        "published=",
+        "version=",
+    ] {
+        assert!(
+            lookup_code.contains(needle),
+            "the core lookup step lost `{needle}`"
+        );
+    }
     assert!(
-        !ungated_publish,
-        "a publish-crate step runs cargo publish without the token gate"
+        step_if(lookup).is_none(),
+        "the core lookup step must always run"
+    );
+
+    // 2. Every publish is gated on the token AND on the version being absent.
+    let publish_steps: Vec<&&str> = steps
+        .iter()
+        .filter(|s| !cargo_publishes(s).is_empty())
+        .collect();
+    assert!(
+        !publish_steps.is_empty(),
+        "publish-crate no longer publishes"
+    );
+    for s in &publish_steps {
+        let cond = step_if(s).unwrap_or_default();
+        assert!(
+            cond.contains("env.CRATES_IO_TOKEN != ''")
+                && cond.contains("steps.core.outputs.published != 'true'"),
+            "a publish-crate step runs cargo publish without the token + \
+             not-yet-published gate: `{cond}`"
+        );
+    }
+
+    // 3. No token and the version absent => the job FAILS.
+    let fails = steps.iter().any(|s| {
+        let cond = step_if(s).unwrap_or_default();
+        cond.contains("env.CRATES_IO_TOKEN == ''")
+            && cond.contains("steps.core.outputs.published != 'true'")
+            && code_lines(s)
+                .iter()
+                .any(|l| l.split("; ").any(|c| c == "exit 1"))
+    });
+    assert!(
+        fails,
+        "publish-crate must FAIL when the core version is not on crates.io and \
+         CRATES_IO_TOKEN is unset — otherwise the release ships without the crate"
+    );
+    // ...and nothing merely skips on a missing token any more.
+    assert!(
+        !steps
+            .iter()
+            .any(|s| step_if(s).is_some_and(|c| c == "if: ${{ env.CRATES_IO_TOKEN == '' }}")),
+        "a token-only skip step is back in publish-crate"
     );
 }
 

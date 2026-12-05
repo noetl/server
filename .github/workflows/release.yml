@@ -91,6 +91,8 @@ jobs:
     needs: verify-version
     env:
       CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+    outputs:
+      core_version: ${{ steps.core.outputs.version }}
     steps:
       # ⚠ NO root version stamp in this job, on purpose. The only crate it
       # publishes is `noetl-orchestrate-core`, which is versioned independently
@@ -105,30 +107,66 @@ jobs:
       # Guarded by tests/release_pipeline_guards.rs.
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # Publish the workspace member `noetl-orchestrate-core` FIRST — noetl-server
-      # depends on it (path + version), so `cargo publish` of the root crate needs
-      # it resolvable from crates.io (noetl/ai-meta#108; mirrors how noetl-tools
-      # publishes noetl-directives, noetl/ai-meta#92).  Idempotent: skip if this
-      # version is already published (a re-run, or a release that didn't bump the
-      # member — the core moves far less often than the server).
-      - name: Publish noetl-orchestrate-core (if changed)
-        if: ${{ env.CRATES_IO_TOKEN != '' }}
+      # The release must END with the exact noetl-orchestrate-core version from
+      # orchestrate-core/Cargo.toml on crates.io (downstream crates such as the
+      # CLI depend on it; noetl/ai-meta#108). So, in order:
+      #   1. look the version up on the public sparse index (no auth needed);
+      #   2. already there  -> nothing to do (re-runs, or a release that did not
+      #      bump the core, which moves far less often than the server);
+      #   3. absent + token -> publish it;
+      #   4. absent, no token -> FAIL. Skipping here is what let a release go out
+      #      with the crate missing; github-release requires this job to succeed.
+      # Guarded by tests/release_pipeline_guards.rs.
+      - name: Is this noetl-orchestrate-core version on crates.io?
+        id: core
+        run: |
+          set -euo pipefail
+          VER="$(grep -m1 -E '^version = "' orchestrate-core/Cargo.toml | cut -d'"' -f2)"
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::could not read the noetl-orchestrate-core version from orchestrate-core/Cargo.toml (got '${VER}')"
+            exit 1
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          # Sparse index: one JSON object per published version (yanked ones
+          # included, which is right: a yanked version cannot be re-published).
+          # 404 means the crate has never been published. Written outside the
+          # checkout so the tree stays clean for cargo publish.
+          INDEX="${RUNNER_TEMP}/noetl-orchestrate-core.index"
+          CODE="$(curl -sS --retry 5 --retry-delay 3 -A 'noetl-release-ci' -o "${INDEX}" -w '%{http_code}' \
+            https://index.crates.io/no/et/noetl-orchestrate-core || true)"
+          case "${CODE}" in
+            200) if jq -r '.vers' "${INDEX}" | grep -Fxq "${VER}"; then PUBLISHED=true; else PUBLISHED=false; fi ;;
+            404) PUBLISHED=false ;;
+            *)
+              echo "::error::could not read the crates.io sparse index for noetl-orchestrate-core (HTTP ${CODE:-none}); refusing to guess whether ${VER} is published"
+              exit 1
+              ;;
+          esac
+          echo "published=${PUBLISHED}" >> "${GITHUB_OUTPUT}"
+          echo "noetl-orchestrate-core ${VER} on crates.io: ${PUBLISHED}"
+      - name: noetl-orchestrate-core already on crates.io (nothing to publish)
+        if: ${{ steps.core.outputs.published == 'true' }}
+        run: echo "noetl-orchestrate-core ${{ steps.core.outputs.version }} is already on crates.io; skipping publish."
+      - name: Publish noetl-orchestrate-core
+        if: ${{ env.CRATES_IO_TOKEN != '' && steps.core.outputs.published != 'true' }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ env.CRATES_IO_TOKEN }}
         run: |
           set -euo pipefail
-          VER="$(grep -E '^version = ' orchestrate-core/Cargo.toml | head -1 | cut -d'"' -f2)"
-          if cargo search noetl-orchestrate-core 2>/dev/null | grep -q "noetl-orchestrate-core = \"${VER}\""; then
-            echo "noetl-orchestrate-core ${VER} already on crates.io; skipping."
-          else
-            OUTPUT="$(cargo publish -p noetl-orchestrate-core 2>&1)" || {
-              echo "$OUTPUT"
-              echo "$OUTPUT" | grep -q "already exists" && echo "already published; continuing." || exit 1
-            }
+          # cargo publish waits for the version to appear in the index itself.
+          # "already exists" covers a concurrent run winning the race.
+          OUTPUT="$(cargo publish -p noetl-orchestrate-core 2>&1)" || {
             echo "$OUTPUT"
-            # Give the sparse index a moment so the root crate's publish resolves it.
-            sleep 20
-          fi
+            echo "$OUTPUT" | grep -q "already exists" && echo "already published; continuing." || exit 1
+          }
+          echo "$OUTPUT"
+      - name: Fail — core version not on crates.io and no CRATES_IO_TOKEN
+        if: ${{ env.CRATES_IO_TOKEN == '' && steps.core.outputs.published != 'true' }}
+        env:
+          VER: ${{ steps.core.outputs.version }}
+        run: |
+          echo "::error::noetl-orchestrate-core ${VER} is not on crates.io and CRATES_IO_TOKEN is not set, so it cannot be published. Set the CRATES_IO_TOKEN secret and re-run, or publish ${VER} by hand first. Not creating a release without it."
+          exit 1
       # noetl-server is a server BINARY, not a library.  The release
       # artifact is the container image (ghcr.io/noetl/server, published
       # by the publish-image job below); nothing on crates.io depends on
@@ -144,9 +182,6 @@ jobs:
       # See https://github.com/noetl/ai-meta/issues/200.
       - name: Publish noetl-server crate (intentionally skipped — binary, not a library)
         run: echo "noetl-server is a binary; the release artifact is ghcr.io/noetl/server. Not publishing to crates.io (0 reverse deps; git-only ehdb deps forbid cargo publish)."
-      - name: Skip publish (no token)
-        if: ${{ env.CRATES_IO_TOKEN == '' }}
-        run: echo "CRATES_IO_TOKEN is not set; skipping crate publish."
 
   # Multi-arch, mirroring noetl/worker's release.yml (noetl/ai-meta#236).
   #
@@ -333,10 +368,10 @@ jobs:
   # The GitHub Release is the "this version shipped" marker, so it waits for the
   # noetl-orchestrate-core publish as well as the image: a failed core upload
   # must not leave a published image + release with the crate missing (the
-  # v3.166.0 partial release). publish-crate has no job-level `if`, and with no
-  # CRATES_IO_TOKEN its publish step is skipped and the job still SUCCEEDS, so
-  # a token-less release finishes exactly as before. Guarded by
-  # tests/release_pipeline_guards.rs.
+  # v3.166.0 partial release). publish-crate has no job-level `if` and succeeds
+  # only when the exact core version ends up on crates.io (already there, or
+  # published now); with no CRATES_IO_TOKEN and the version absent it FAILS.
+  # Guarded by tests/release_pipeline_guards.rs.
   github-release:
     runs-on: ubuntu-latest
     needs: [verify-version, publish-crate, publish-image, publish-manifest]
@@ -347,5 +382,5 @@ jobs:
           tag_name: ${{ needs.verify-version.outputs.tag }}
           generate_release_notes: true
           body: |
-            - crate: `noetl-server`
+            - crate: `noetl-orchestrate-core ${{ needs.publish-crate.outputs.core_version }}`
             - image: `ghcr.io/noetl/server:${{ needs.verify-version.outputs.version }}`
