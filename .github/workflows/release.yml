@@ -45,8 +45,10 @@ jobs:
           # and is expected to lag. Asserting equality here would now fail every
           # release.
           #
-          # Each job that builds or publishes re-stamps Cargo.toml from this
-          # version via ci/stamp-version.sh — CARGO_PKG_VERSION is compiled into
+          # Each job that builds or publishes a SERVER artifact re-stamps
+          # Cargo.toml from this version via ci/stamp-version.sh (publish-crate
+          # does not: it only publishes the independently versioned
+          # noetl-orchestrate-core) — CARGO_PKG_VERSION is compiled into
           # the binary (reported as `noetl_server_build_info`) and is what `cargo publish`
           # uploads, so skipping the stamp would ship an artifact that builds,
           # publishes and deploys while carrying the PREVIOUS version.
@@ -90,13 +92,18 @@ jobs:
     env:
       CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
     steps:
+      # ⚠ NO root version stamp in this job, on purpose. The only crate it
+      # publishes is `noetl-orchestrate-core`, which is versioned independently
+      # in orchestrate-core/Cargo.toml (the noetl-server crate is intentionally
+      # not published, see below). ci/stamp-version.sh rewrites the ROOT
+      # Cargo.toml/Cargo.lock, and cargo publish's dirty-tree check is
+      # workspace-wide, so stamping here made the publish fail (release-server
+      # run 47470920507, v3.166.0). Publish from the clean checkout instead of
+      # reaching for --allow-dirty, which would also let any accidental change
+      # under orchestrate-core/ ship irreversibly. The jobs that build server
+      # artifacts (publish-image, publish-ar-cloudbuild) still stamp.
+      # Guarded by tests/release_pipeline_guards.rs.
       - uses: actions/checkout@v4
-      - name: Stamp the release version into Cargo.toml
-        # The bot no longer pushes a version bump to `main`, so the checked-out
-        # tree carries a stale floor. CARGO_PKG_VERSION is compiled in and is
-        # what `cargo publish` uploads — without this the artifact ships happily
-        # carrying the previous version.
-        run: ./ci/stamp-version.sh "${{ needs.verify-version.outputs.version }}"
       - uses: dtolnay/rust-toolchain@stable
       # Publish the workspace member `noetl-orchestrate-core` FIRST — noetl-server
       # depends on it (path + version), so `cargo publish` of the root crate needs
@@ -114,12 +121,7 @@ jobs:
           if cargo search noetl-orchestrate-core 2>/dev/null | grep -q "noetl-orchestrate-core = \"${VER}\""; then
             echo "noetl-orchestrate-core ${VER} already on crates.io; skipping."
           else
-            # --allow-dirty: the stamp step above rewrites the ROOT Cargo.toml (the
-            # server version), which is not part of this crate's package; cargo's
-            # dirty-tree check is workspace-wide and refused the publish
-            # (release-server run 47470920507, v3.166.0). orchestrate-core's own
-            # files are untouched by the stamp.
-            OUTPUT="$(cargo publish -p noetl-orchestrate-core --allow-dirty 2>&1)" || {
+            OUTPUT="$(cargo publish -p noetl-orchestrate-core 2>&1)" || {
               echo "$OUTPUT"
               echo "$OUTPUT" | grep -q "already exists" && echo "already published; continuing." || exit 1
             }
