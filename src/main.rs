@@ -64,7 +64,17 @@ fn build_router(
         .then(|| handlers::agent_endpoint::routes(state.clone(), execution_service.clone()));
     // NoETL instances: register, discover, hand off (build plan item 9). Both routers are
     // empty unless NOETL_INSTANCE_REGISTRY=true.
-    let (instance_routes, instance_admin_routes) = noetl_server::instances::routes(&db_pool);
+    let (instance_routes, instance_admin_routes, instance_state) =
+        noetl_server::instances::routes(&db_pool);
+    // Cross-cluster catalog discovery (noetl/ai-meta#548 Phase 2): off unless
+    // NOETL_CATALOG_DISCOVERY=true with CAS, the registry and a peer key.
+    let catalog_peer_routes =
+        noetl_server::services::catalog_peer::init(db_pool.clone(), instance_state);
+    // Cross-instance execution (noetl/ai-meta#548 follow-up): delegated calls
+    // and the serving side. Off unless NOETL_CATALOG_REMOTE_CALLS / _SERVE with
+    // CAS, pinning and discovery; needs catalog_peer::init above.
+    let catalog_remote_routes =
+        noetl_server::services::catalog_remote::routes(state.clone(), execution_service.clone());
 
     // CORS configuration - allow all origins for development
     let cors = CorsLayer::new()
@@ -116,6 +126,14 @@ fn build_router(
         // are served; everything else returns 404.
         .route("/api/catalog/{*tail}", get(handlers::catalog::ui_schema))
         .with_state(catalog_service);
+    // Content-addressed catalog (noetl/ai-meta#548): only when the flag is on
+    // AND its tables were found at boot, so a database without them never
+    // serves a route that would 500.
+    let catalog_routes = if noetl_server::services::catalog_cas::ready() {
+        catalog_routes.merge(handlers::catalog_cas::routes(db_pool.clone()))
+    } else {
+        catalog_routes
+    };
 
     // Credential routes
     let credential_routes = Router::new()
@@ -325,6 +343,9 @@ fn build_router(
         .route("/api/execute", post(handlers::execute))
         .route("/api/execute/batch", post(handlers::execute_batch))
         .route("/api/events", post(handlers::handle_event))
+        // noetl/ai-meta#561: one tool's call.done + command.completed in one
+        // request (worker NOETL_WORKER_FUSE_LIFECYCLE; inert unless called).
+        .route("/api/events/seq", post(handlers::events::handle_event_seq))
         // JSON (worker batch) → handlers::events::handle_batch_events, unchanged;
         // application/vnd.apache.arrow.file (`noetl push`, § H.11.5) → the EHDB
         // event-log import, off unless NOETL_EVENTS_ARROW_INGEST=enabled.
@@ -336,7 +357,30 @@ fn build_router(
         .route(
             "/api/commands/{event_id}/claim",
             post(handlers::events::claim_command),
+        );
+    // noetl/ai-meta#558: worker-local drive. Mounted only with the flag on, so a
+    // worker probing it against a flag-off server gets 404 and stays on today's path.
+    let execution_routes = if state.config.server_advance_api {
+        tracing::warn!(
+            tail_cap = state.config.local_drive_tail_cap,
+            claim_ttl_ms = state.config.local_drive_claim_ttl_ms,
+            "NOETL_SERVER_ADVANCE_API=ON — workers may drive their own next step \
+             (POST /api/executions/{{id}}/advance, noetl/ai-meta#558)"
+        );
+        execution_routes.route(
+            "/api/executions/{execution_id}/advance",
+            post(handlers::advance::advance),
         )
+    } else {
+        execution_routes
+    };
+    // adiona/frontend#122: a parked step's `__orchestrate__` drive result rides
+    // inline and can exceed axum's 2 MB default; see the constant's doc comment.
+    // Layered after the optional advance route so it covers that route too.
+    let execution_routes = execution_routes
+        .layer(DefaultBodyLimit::max(
+            handlers::events::EXECUTION_ROUTES_BODY_LIMIT_BYTES,
+        ))
         .with_state(state.clone());
 
     // Subscription lifecycle routes (noetl/ai-meta#90 Phase 2).  A
@@ -380,8 +424,22 @@ fn build_router(
         .route(
             "/api/executions/{execution_id}/finalize",
             post(handlers::executions::finalize),
+        );
+    // noetl/ai-meta#559: the completion long poll. Mounted only with the flag on,
+    // so a tool probing it against a flag-off server gets a plain 404 and polls.
+    let executions_routes = if state.config.execution_wait {
+        tracing::warn!(
+            "NOETL_EXECUTION_WAIT=ON — GET /api/executions/{{id}}/wait serves awaited \
+             children their completion as soon as it is written (noetl/ai-meta#559)"
+        );
+        executions_routes.route(
+            "/api/executions/{execution_id}/wait",
+            get(handlers::executions::wait),
         )
-        .with_state(execution_service.clone());
+    } else {
+        executions_routes
+    };
+    let executions_routes = executions_routes.with_state(execution_service.clone());
 
     // EHDB Data Query Interface (noetl/ai-meta#178).  Read-only query
     // API over NoETL platform read-model data under `/api/ehdb/...`.
@@ -564,7 +622,6 @@ fn build_router(
             "/api/ehdb/projection-parity/self-test",
             get(handlers::ehdb_projection_parity::self_test_endpoint),
         )
-
         .route(
             "/api/ehdb/parity/executions/{execution_id}",
             get(handlers::ehdb_parity::compare_execution_endpoint),
@@ -918,35 +975,49 @@ fn build_router(
         // change, made per group once its shadow counters have sat at zero.
         .merge(health_routes)
         .merge(catalog_routes)
-        .merge(credential_routes.layer(axum::middleware::from_fn_with_state(
-            "credentials",
-            noetl_server::auth_gate::gate,
-        )))
+        .merge(
+            credential_routes.layer(axum::middleware::from_fn_with_state(
+                "credentials",
+                noetl_server::auth_gate::gate,
+            )),
+        )
         .merge(auth_routes)
-        .merge(sealed_credential_routes.layer(axum::middleware::from_fn_with_state(
-            "credentials",
-            noetl_server::auth_gate::gate,
-        )))
-        .merge(cross_region_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
-        .merge(wallet_rotate_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
-        .merge(secret_audit_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
-        .merge(container_callback_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
-        .merge(projection_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
+        .merge(
+            sealed_credential_routes.layer(axum::middleware::from_fn_with_state(
+                "credentials",
+                noetl_server::auth_gate::gate,
+            )),
+        )
+        .merge(
+            cross_region_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
+        .merge(
+            wallet_rotate_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
+        .merge(
+            secret_audit_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
+        .merge(
+            container_callback_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
+        .merge(
+            projection_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
         .merge(keychain_routes.layer(axum::middleware::from_fn_with_state(
             "keychain",
             noetl_server::auth_gate::gate,
@@ -961,28 +1032,38 @@ fn build_router(
         // project and execution ids, so enumeration is a new capability — small
         // but real — and noetl/ai-meta#312 is what happens when one of those
         // ships unauthenticated because nobody argued about it.
-        .merge(ehdb_object_parity_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
+        .merge(
+            ehdb_object_parity_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
         .merge(ehdb_parity_routes)
-        .merge(ehdb_equivalence_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
-        .merge(runtime_topology_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
+        .merge(
+            ehdb_equivalence_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
+        .merge(
+            runtime_topology_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
         // Enumerates NoETL instances, so gated like the topology above (item 9).
-        .merge(instance_admin_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
-        .merge(archive_read_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
+        .merge(
+            instance_admin_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
+        .merge(
+            archive_read_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
         .merge(subscription_routes)
         .merge(replay_routes)
         .merge(result_store_routes)
@@ -994,22 +1075,28 @@ fn build_router(
             "internal",
             noetl_server::auth_gate::gate,
         )))
-        .merge(object_store_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
+        .merge(
+            object_store_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
         .merge(cell_routes.layer(axum::middleware::from_fn_with_state(
             "internal",
             noetl_server::auth_gate::gate,
         )))
-        .merge(result_tier_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
-        .merge(sink_state_routes.layer(axum::middleware::from_fn_with_state(
-            "internal",
-            noetl_server::auth_gate::gate,
-        )))
+        .merge(
+            result_tier_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
+        .merge(
+            sink_state_routes.layer(axum::middleware::from_fn_with_state(
+                "internal",
+                noetl_server::auth_gate::gate,
+            )),
+        )
         .merge(ingress_routes.layer(axum::middleware::from_fn_with_state(
             "internal",
             noetl_server::auth_gate::gate,
@@ -1079,6 +1166,19 @@ fn build_router(
     // the authentication. Instances hold no internal token. Listed in
     // `tests/auth_gate_wiring.rs` PUBLIC_BY_DESIGN.
     app = app.merge(instance_routes);
+    // Catalog discovery (noetl/ai-meta#548 Phase 2). `/api/catalog/peer/resolve` is a
+    // signed envelope admitted by the instance gate (PUBLIC_BY_DESIGN, like the routes
+    // above); `/api/catalog/locate` carries the internal token in its extractor.
+    if let Some(catalog_peer_routes) = catalog_peer_routes {
+        app = app.merge(catalog_peer_routes);
+    }
+    // Cross-instance execution. `/api/catalog/peer/execute|execution` are signed
+    // envelopes admitted by the instance gate (purposes catalog.execute /
+    // catalog.execution); `/api/catalog/remote/calls/{id}` is the read surface
+    // the caller's own workers poll, like `/api/executions/{id}`.
+    if let Some(catalog_remote_routes) = catalog_remote_routes {
+        app = app.merge(catalog_remote_routes);
+    }
 
     if let Some(ehgraph_routes) = ehgraph_routes {
         app = app.nest(noetl_server::ehgraph_embedded::MOUNT, ehgraph_routes);
@@ -1246,10 +1346,15 @@ async fn main() -> anyhow::Result<()> {
     noetl_server::handlers::auth_verify::init_verify_series();
 
     // Load configuration
-    let app_config = AppConfig::from_env().unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "Failed to load app config, using defaults");
-        AppConfig::default()
-    });
+    // A malformed NOETL_* value is fatal. Every field has a default, so this
+    // only fails on a value that does not parse. Falling back to
+    // `AppConfig::default()` here would silently reset EVERY field, which is
+    // how the 2026-11-16 outage started. envy names the variable without the
+    // NOETL_ prefix ("... provided by EVENT_PUBLISH_BATCH").
+    let app_config = AppConfig::from_env().map_err(|e| {
+        tracing::error!(error = %e, "Invalid NOETL_* app config; refusing to start");
+        anyhow::anyhow!("invalid NOETL_* app config (variable NOETL_<name>): {e}")
+    })?;
 
     let db_config = DatabaseConfig::from_env().unwrap_or_else(|e| {
         tracing::warn!(error = %e, "Failed to load database config, using defaults");
@@ -1328,6 +1433,18 @@ async fn main() -> anyhow::Result<()> {
     // non-triggering straggler, so the orchestrator never permanently stalls
     // under DB backpressure (e.g. a small Cloud SQL tier behind PgBouncer).
     handlers::events::spawn_orchestrator_reconciler(state.clone());
+    // noetl/ai-meta#561: re-drive local-drive claims whose worker went away.
+    if state.config.server_advance_api && state.config.local_drive_sweep {
+        handlers::advance::spawn_claim_sweeper(state.clone());
+    }
+    // noetl/ai-meta#559 2b: resume parked awaits (wake-driven + a 5 s sweep).
+    if state.config.playbook_await_park {
+        tracing::warn!(
+            "NOETL_PLAYBOOK_AWAIT_PARK=ON — awaiting kind: playbook steps may park and free \
+             their slot; the server resumes them (noetl/ai-meta#559)"
+        );
+        noetl_server::services::await_park::spawn(state.clone());
+    }
 
     // Orphaned-command guardrail sweep (zombie-exec fix; refs #154/#161/#163):
     // terminates append-only (playbook.failed) any RUNNING execution whose head
@@ -1361,8 +1478,7 @@ async fn main() -> anyhow::Result<()> {
     // window here too means the running value is readable off /metrics instead
     // of off the Deployment spec, which is a different representation and can
     // disagree with what the process actually parsed.
-    let projection_lag_tolerance =
-        handlers::ehdb_projection_parity::parity_lag_tolerance_secs();
+    let projection_lag_tolerance = handlers::ehdb_projection_parity::parity_lag_tolerance_secs();
     noetl_server::metrics::set_ehdb_projection_parity_lag_tolerance(projection_lag_tolerance);
     handlers::ehdb_projection_mirror_queue::init(projection_lag_tolerance);
     // Publish the comparator's window so the ops alert reads the configured
@@ -1428,7 +1544,6 @@ async fn main() -> anyhow::Result<()> {
     // out-of-band migration step required for first-boot deployments.
     noetl_server::db::queries::secret_audit::ensure_table(&db_pool).await?;
 
-
     // Result-store MVP (noetl/ai-meta#70) — same idempotent startup-DDL
     // pattern as secret_audit above.  The table is server-owned end-to-end;
     // no out-of-band migration required.
@@ -1465,6 +1580,21 @@ async fn main() -> anyhow::Result<()> {
             "could not ensure noetl.catalog.archived_at (needs table ownership); \
              soft delete will report it is unavailable until an operator adds the column"
         );
+    }
+    // Content-addressed catalog tables (noetl/ai-meta#548). Best-effort create,
+    // then detect: absent tables leave every CAS flag behaving as off.
+    noetl_server::services::catalog_cas::ensure_schema(&db_pool).await;
+    noetl_server::services::catalog_remote::ensure_schema(&db_pool).await;
+    // noetl/ai-meta#559 2b: the parked-await table; only with the flag on.
+    if state.config.playbook_await_park {
+        noetl_server::services::await_park::ensure_schema(&db_pool).await;
+    }
+    if noetl_server::services::catalog_cas::ready() {
+        let pool = db_pool.clone();
+        tokio::spawn(async move {
+            let n = noetl_server::services::catalog_cas::backfill_digests(&pool, 20_000).await;
+            tracing::info!(rows = n, "catalog CAS digest backfill done");
+        });
     }
     // Seed built-in system plug-ins (noetl/ai-meta#108 slice 3) — the
     // server-owned `system/orchestrate` (+ future built-ins) compiled to wasm32
@@ -1515,6 +1645,8 @@ async fn main() -> anyhow::Result<()> {
     let keychain_service = KeychainService::new(db_pool.clone(), wallet_cipher.clone());
     let credential_service =
         CredentialService::new(db_pool.clone(), wallet_cipher, keychain_service.clone());
+    // `db://` catalog sources resolve their credential alias here (#548).
+    noetl_server::services::catalog_sources::set_credentials(credential_service.clone());
     // Phase F R4-4b: ExecutionService now takes the DbPoolMap so
     // its per-execution methods route via pool_for(execution_id)
     // and `list()` fan-outs via for_each_shard.  In single-pool

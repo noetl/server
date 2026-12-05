@@ -106,29 +106,52 @@ pub fn lookback_mins() -> i64 {
 /// rather than waiting for the next scan to notice.
 pub fn hint(execution_id: i64) {
     if let Ok(mut g) = HINTS.lock() {
-        if g.len() >= HINT_CAPACITY {
-            return;
-        }
-        g.insert(execution_id);
+        insert_hint(&mut g, execution_id);
         crate::metrics::set_ehdb_mirror_repair_pending(g.len() as u64);
     }
+}
+
+/// Insert a hint, respecting [`HINT_CAPACITY`].
+///
+/// Extracted so tests can exercise the same rules on a private set and not race
+/// the process-global [`HINTS`].
+fn insert_hint(set: &mut BTreeSet<i64>, execution_id: i64) {
+    if set.len() >= HINT_CAPACITY {
+        return;
+    }
+    set.insert(execution_id);
 }
 
 fn take_hints(limit: usize) -> Vec<i64> {
     let Ok(mut g) = HINTS.lock() else {
         return Vec::new();
     };
-    let taken: Vec<i64> = g.iter().copied().take(limit).collect();
-    for id in &taken {
-        g.remove(id);
-    }
+    let taken = take_hints_from(&mut g, limit);
     crate::metrics::set_ehdb_mirror_repair_pending(g.len() as u64);
+    taken
+}
+
+/// Drain up to `limit` hinted ids (lowest first; the set is ordered).
+fn take_hints_from(set: &mut BTreeSet<i64>, limit: usize) -> Vec<i64> {
+    let taken: Vec<i64> = set.iter().copied().take(limit).collect();
+    for id in &taken {
+        set.remove(id);
+    }
     taken
 }
 
 /// Current hint-set size — exposed for tests.
 pub fn pending_hints() -> usize {
     HINTS.lock().map(|g| g.len()).unwrap_or(0)
+}
+
+/// Is this execution currently hinted — tests only.
+#[cfg(test)]
+pub fn is_hinted(execution_id: i64) -> bool {
+    HINTS
+        .lock()
+        .map(|g| g.contains(&execution_id))
+        .unwrap_or(false)
 }
 
 /// Clear the hint set — tests only.
@@ -311,49 +334,50 @@ mod tests {
     /// ⚠ Bounded on purpose: a relay outage hints once per dropped batch, and an
     /// unbounded set would grow with the outage. Overflow is safe precisely
     /// because the hint is not the correctness mechanism.
-    /// ⚠⚠ **Every assertion about `HINTS` lives in THIS test.** Dedupe, drain,
-    /// the pass limit and the ceiling, all together. `HINTS` is a
-    /// process-global `static`, and **`cargo test` does not serialise tests** —
-    /// two tests mutating it raced and failed non-deterministically. Merging is
-    /// the fix that does not depend on scheduling.
+    ///
+    /// This exercises [`insert_hint`] / [`take_hints_from`] on a *private* set.
+    /// The previous version mutated the process-global [`HINTS`] and asserted
+    /// `pending_hints() == 7` after inserting 10 and draining 3. Other tests
+    /// (event-log drop paths) call [`hint`] in parallel, so the count was
+    /// sometimes 8. Merging every `HINTS` assertion into one test was not
+    /// enough: the drop-path tests live in another module.
     #[test]
     fn hints_dedupe_drain_and_respect_the_pass_limit() {
-        clear_hints();
-        hint(11);
-        hint(11);
-        hint(22);
-        assert_eq!(pending_hints(), 2, "the same execution must hint once");
+        let mut hints = BTreeSet::new();
+        insert_hint(&mut hints, 11);
+        insert_hint(&mut hints, 11);
+        insert_hint(&mut hints, 22);
+        assert_eq!(hints.len(), 2, "the same execution must hint once");
 
-        let taken = take_hints(10);
+        let taken = take_hints_from(&mut hints, 10);
         assert_eq!(taken.len(), 2);
-        assert_eq!(pending_hints(), 0, "taking must drain");
+        assert!(hints.is_empty(), "taking must drain");
 
         // Two-sided: draining an empty set is not an error and yields nothing.
-        assert!(take_hints(10).is_empty());
+        assert!(take_hints_from(&mut hints, 10).is_empty());
 
         // The pass limit: one pass must not exceed its budget.
         for i in 0..10 {
-            hint(i);
+            insert_hint(&mut hints, i);
         }
-        let taken = take_hints(3);
+        let taken = take_hints_from(&mut hints, 3);
         assert_eq!(taken.len(), 3, "must not exceed the pass budget");
-        assert_eq!(pending_hints(), 7, "the rest stay for the next pass");
+        assert_eq!(hints.len(), 7, "the rest stay for the next pass");
 
         // The ceiling. A relay outage hints once per dropped batch, so an
         // unbounded set would grow with the outage. Safe to bound precisely
         // because the hint is not the correctness mechanism — anything refused
         // here is still found by the scan.
-        clear_hints();
+        hints.clear();
         for i in 0..(HINT_CAPACITY as i64 + 50) {
-            hint(i);
+            insert_hint(&mut hints, i);
         }
         assert_eq!(
-            pending_hints(),
+            hints.len(),
             HINT_CAPACITY,
             "the hint set must stop at its ceiling — and must actually have \
              filled, or the bound is not what stopped it"
         );
-        clear_hints();
     }
 
     /// ⚠⚠ The terminal drop must hint the sweep.

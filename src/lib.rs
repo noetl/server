@@ -45,8 +45,8 @@
 //! }
 //! ```
 
-pub mod auth_gate;
 pub mod affinity;
+pub mod auth_gate;
 pub mod chain_advance;
 pub mod coherence;
 pub mod command_bus;
@@ -57,12 +57,13 @@ pub mod ehgraph_embedded;
 pub mod engine;
 pub mod error;
 pub mod event_bus;
+pub mod execution_wait;
 pub mod handlers;
 pub mod instances;
 pub mod metrics;
 pub mod playbook;
-pub mod runtime_registry;
 pub mod result_ext;
+pub mod runtime_registry;
 pub mod sanitize;
 pub mod secrets;
 pub mod services;

@@ -20,6 +20,18 @@ pub struct ExecuteRequest {
     /// Catalog ID (alternative to path).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_id: Option<i64>,
+    /// Version of `path`: a number, or `"latest"` (noetl/ai-meta#548).
+    ///
+    /// ⚠ Honoured only with `NOETL_CATALOG_PINNING=true`. With the flag off it
+    /// is ignored exactly as before this field existed, and the path resolves
+    /// to its latest version. That is the silent drop the RFC fixes: the
+    /// playbook tool has always sent `version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<serde_json::Value>,
+    /// `sha256:` content digest the resolved row must have (noetl/ai-meta#548).
+    /// Honoured only with `NOETL_CATALOG_PINNING=true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     /// Input payload/workload.
     #[serde(default, alias = "workload")]
     pub payload: HashMap<String, serde_json::Value>,
@@ -52,6 +64,21 @@ pub struct ExecuteRequest {
     /// is too costly, so dedup is opt-in per subscription).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dedup: Option<DedupSpec>,
+    /// Cross-instance mode for a remote reference (`noetl://<B>/…` or
+    /// `peer/<B>/…`): `import` or `delegate` (noetl/ai-meta#548 follow-up).
+    /// Ignored unless `NOETL_CATALOG_REMOTE_CALLS=true`, except that
+    /// `delegate` is then refused by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// Server-internal: the pin a delegated execution resolves inside (the
+    /// one its calling root shares on this instance). Never read from JSON.
+    #[serde(skip)]
+    pub pin_override: Option<noetl_orchestrate_core::catalog::Pin>,
+    /// noetl/ai-meta#559 2b: the parent's tool asks to park its await (free its
+    /// slot) and be resumed by the server. Honoured only under
+    /// `NOETL_PLAYBOOK_AWAIT_PARK`; ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub await_park: Option<crate::services::await_park::AwaitPark>,
 }
 
 /// Opt-in dedup directive carried on an execute request (noetl/ai-meta#90
@@ -102,6 +129,25 @@ impl CommandRouting {
     }
 }
 
+/// Resolve a configured path-prefix → pool route (`NOETL_POOL_ROUTES`,
+/// noetl/ai-meta#562). First matching prefix wins; malformed pairs and pool
+/// names outside `[a-z0-9_-]` are ignored; `system/` paths are never rerouted
+/// (the system pool owns orchestration). `None` → the path-derived default.
+pub(crate) fn route_pool_for_path(routes: &str, path: &str) -> Option<String> {
+    if routes.trim().is_empty() || path.starts_with("system/") {
+        return None;
+    }
+    routes.split(',').find_map(|pair| {
+        let (prefix, pool) = pair.trim().split_once('=')?;
+        let (prefix, pool) = (prefix.trim(), pool.trim());
+        let valid_pool = !pool.is_empty()
+            && pool
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        (!prefix.is_empty() && valid_pool && path.starts_with(prefix)).then(|| pool.to_string())
+    })
+}
+
 impl ExecuteRequest {
     /// Validate the request.
     pub fn validate(&self) -> Result<(), String> {
@@ -121,6 +167,14 @@ pub struct ExecuteResponse {
     pub status: String,
     /// Number of commands generated.
     pub commands_generated: i32,
+    /// A delegated call (`remote: delegate`): where it runs and where the
+    /// caller polls. `execution_id` is then this server's call id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::services::catalog_remote::Delegated>,
+    /// noetl/ai-meta#559 2b: `true` when the server accepted `await_park` — the
+    /// tool returns `pending_callback` and the server resumes the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<bool>,
 }
 
 /// Start playbook execution.
@@ -131,10 +185,26 @@ pub struct ExecuteResponse {
 /// All state is derived from events - no separate workflow/transition tables.
 pub async fn execute(
     State(state): State<AppState>,
-    Json(request): Json<ExecuteRequest>,
+    Json(mut request): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, AppError> {
+    let park = request.await_park.take();
     let outcome = execute_one(&state, request, "single").await?;
-    Ok(Json(outcome.into_response()))
+    let fresh_local = outcome.status == "started" && outcome.remote.is_none();
+    let child = outcome.execution_id;
+    let mut response = outcome.into_response();
+    // noetl/ai-meta#559 2b: park the parent's await. Only for a fresh local child
+    // (a delegated or deduplicated one keeps today's wait); any refusal or error
+    // leaves `parked` unset and the tool waits on its slot as before.
+    if let (true, Some(park), true) = (state.config.playbook_await_park, park, fresh_local) {
+        match crate::services::await_park::register(&state, child, park).await {
+            Ok(true) => response.parked = Some(true),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(child, %e, "await-park: register failed; the tool waits as today")
+            }
+        }
+    }
+    Ok(Json(response))
 }
 
 /// Hard cap on items in one `POST /api/execute/batch` call.  A runaway-loop
@@ -274,6 +344,7 @@ pub(crate) struct ExecuteOutcome {
     /// collapsed this delivery onto an existing execution.
     pub status: &'static str,
     pub commands_generated: i32,
+    pub remote: Option<crate::services::catalog_remote::Delegated>,
 }
 
 impl ExecuteOutcome {
@@ -282,6 +353,8 @@ impl ExecuteOutcome {
             execution_id: self.execution_id.to_string(),
             status: self.status.to_string(),
             commands_generated: self.commands_generated,
+            remote: self.remote,
+            parked: None,
         }
     }
 }
@@ -302,6 +375,38 @@ pub(crate) async fn execute_one(
         "Execute request: path={:?}, catalog_id={:?}",
         request.path, request.catalog_id
     );
+
+    // Cross-instance delegation (noetl/ai-meta#548 follow-up): a remote
+    // reference in `delegate` mode starts nothing here. The owner runs it and
+    // the caller polls this server's call id. Off → `None`, and the request
+    // continues exactly as before.
+    if let Some(path) = request.path.as_deref() {
+        use crate::services::catalog_remote as remote;
+        let ask = remote::DelegateAsk {
+            path,
+            version: request.version.as_ref(),
+            digest: request.digest.as_deref(),
+            remote: request.remote.as_deref(),
+            payload: serde_json::to_value(&request.payload).unwrap_or_default(),
+            parent_execution_id: request.parent_execution_id,
+        };
+        if let Some(target) = remote::wants_delegate(&ask)? {
+            if request.dedup.is_some() || entry == "batch" {
+                return Err(AppError::Validation(
+                    "a delegated (remote: delegate) call takes no dedup and is not batchable"
+                        .into(),
+                ));
+            }
+            let (call_id, delegated) = remote::delegate(state, &target, ask).await?;
+            crate::metrics::record_execute_outcome(entry, "delegated");
+            return Ok(ExecuteOutcome {
+                execution_id: call_id,
+                status: "started",
+                commands_generated: 0,
+                remote: Some(delegated),
+            });
+        }
+    }
 
     // Generate execution_id via the application-side snowflake
     // generator (Phase F R1.5 of noetl/ai-meta#49).  ID is
@@ -351,6 +456,7 @@ pub(crate) async fn execute_one(
                     execution_id: existing_execution_id,
                     status: "duplicate",
                     commands_generated: 0,
+                    remote: None,
                 });
             }
             DedupOutcome::Fresh => { /* reserved execution_id; proceed */ }
@@ -421,8 +527,25 @@ pub(crate) async fn execute_one(
         _ => None,
     };
     let routing = CommandRouting {
-        pool: request.execution_pool.clone().filter(|s| !s.is_empty()),
+        pool: request
+            .execution_pool
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| route_pool_for_path(&state.config.pool_routes, &path)),
         trace,
+    };
+
+    // Execution pin (noetl/ai-meta#548), written BEFORE the first event so a
+    // child — which can only be dispatched after `playbook_started` — always
+    // finds its parent's pin. Fail closed: if the pin cannot be written, the
+    // children would resolve to latest and the guarantee would be silently lost.
+    let catalog_pin = match &catalog.pin {
+        Some(pending) => {
+            let pin = pending.to_row(execution_id, request.parent_execution_id, &playbook_yaml);
+            crate::services::catalog_cas::insert_pin(state.pools.cluster(), &pin).await?;
+            Some(pin.event_json())
+        }
+        None => None,
     };
 
     // Emit playbook_started event
@@ -434,6 +557,7 @@ pub(crate) async fn execute_one(
         &workload,
         request.parent_execution_id,
         &routing,
+        catalog_pin,
     )
     .await?;
 
@@ -496,6 +620,7 @@ pub(crate) async fn execute_one(
         execution_id,
         status: "started",
         commands_generated,
+        remote: None,
     })
 }
 
@@ -631,9 +756,41 @@ pub(crate) struct ResolvedCatalog {
     pub version: i16,
     pub content: Option<String>,
     pub payload: Option<serde_json::Value>,
+    /// The pin to write for this execution, when `NOETL_CATALOG_PINNING` is
+    /// active (noetl/ai-meta#548). `None` on the legacy path.
+    pub pin: Option<crate::services::catalog_cas::PendingPin>,
+}
+
+/// Pinned resolution (noetl/ai-meta#548): the root resolves to a version and a
+/// digest under a fresh watermark. A child of a pinned execution resolves inside
+/// its parent's pin. The SQL lives in `services::catalog_cas`, not here.
+async fn resolve_pinned(state: &AppState, request: &ExecuteRequest) -> AppResult<ResolvedCatalog> {
+    let pending = crate::services::catalog_cas::resolve_execute(
+        state.pools.cluster(),
+        request.path.as_deref(),
+        request.catalog_id,
+        request.version.as_ref(),
+        request.digest.as_deref(),
+        request.parent_execution_id,
+        request.pin_override.clone(),
+    )
+    .await?;
+    let row = pending.row.clone();
+    Ok(ResolvedCatalog {
+        catalog_id: row.catalog_id,
+        path: row.path,
+        kind: row.kind,
+        version: row.version,
+        content: row.content,
+        payload: row.payload,
+        pin: Some(pending),
+    })
 }
 
 async fn resolve_catalog(state: &AppState, request: &ExecuteRequest) -> AppResult<ResolvedCatalog> {
+    if crate::services::catalog_cas::pinning_active() {
+        return resolve_pinned(state, request).await;
+    }
     if let Some(catalog_id) = request.catalog_id {
         // Lookup by catalog_id (Phase F R4-3: noetl.catalog is cluster-wide)
         let entry = sqlx::query_as::<
@@ -662,6 +819,7 @@ async fn resolve_catalog(state: &AppState, request: &ExecuteRequest) -> AppResul
             version: entry.3,
             content: entry.4,
             payload: entry.5,
+            pin: None,
         })
     } else if let Some(path) = &request.path {
         // Lookup by path (latest version; Phase F R4-3: cluster-wide)
@@ -718,6 +876,7 @@ async fn resolve_catalog(state: &AppState, request: &ExecuteRequest) -> AppResul
             version: entry.2,
             content: entry.4.clone(),
             payload: entry.5.clone(),
+            pin: None,
         };
 
         let m = crate::handlers::catalog_read::mode();
@@ -808,6 +967,7 @@ async fn load_catalog_by_id(state: &AppState, catalog_id: i64) -> AppResult<Reso
         version: entry.3,
         content: entry.4,
         payload: entry.5,
+        pin: None,
     })
 }
 
@@ -833,6 +993,7 @@ pub(crate) fn playbook_yaml_from(entry: &ResolvedCatalog) -> AppResult<String> {
 }
 
 /// Emit playbook_started event.
+#[allow(clippy::too_many_arguments)]
 async fn emit_playbook_started_event(
     state: &AppState,
     execution_id: i64,
@@ -841,15 +1002,21 @@ async fn emit_playbook_started_event(
     workload: &serde_json::Value,
     parent_execution_id: Option<i64>,
     routing: &CommandRouting,
+    catalog_pin: Option<serde_json::Value>,
 ) -> AppResult<i64> {
     let event_id = state.snowflake.generate()?;
 
-    let context = serde_json::json!({
+    let mut context = serde_json::json!({
         "catalog_id": catalog_id.to_string(),
         "execution_id": execution_id.to_string(),
         "path": path,
         "workload": workload,
     });
+    // ⚠ Under `catalog_pin`, never `version`: `WorkflowState` re-exposes a
+    // context `version` key into templates (orchestrate-core state.rs).
+    if let (Some(pin), serde_json::Value::Object(m)) = (catalog_pin, &mut context) {
+        m.insert("catalog_pin".to_string(), pin);
+    }
 
     // Persist the per-execution routing (pool segment + trace) on the
     // start event's meta so the orchestrator — which rebuilds state from
@@ -1226,6 +1393,7 @@ pub(crate) async fn persist_engine_command(
 /// and `cmd_meta` (iterator / trace / cursor metadata).
 ///
 /// Returns the number of commands persisted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_engine_commands_batch(
     state: &AppState,
     execution_id: i64,
@@ -1234,8 +1402,20 @@ pub(crate) async fn persist_engine_commands_batch(
     commands: &[crate::engine::commands::Command],
     playbook: &crate::playbook::types::Playbook,
     routing: &CommandRouting,
+    // noetl/ai-meta#561 fused ingest: orchestration events (step.enter, …) to
+    // write AHEAD of the `command.issued` rows in the same `emit_events` call.
+    // Empty unless `NOETL_EVENT_PUBLISH_BATCH`.
+    fused_events: Vec<crate::handlers::event_write::EventRow>,
 ) -> AppResult<i32> {
     if commands.is_empty() {
+        if !fused_events.is_empty() {
+            crate::handlers::event_write::emit_events(
+                state,
+                state.pools.pool_for(execution_id),
+                &fused_events,
+            )
+            .await?;
+        }
         return Ok(0);
     }
 
@@ -1357,14 +1537,21 @@ pub(crate) async fn persist_engine_commands_batch(
     // back at its fan-out origin (§4.4).  Fallback to `parent_event_id` only if
     // the chain head is somehow unset (no events yet — shouldn't happen after
     // playbook_started).
-    let issuing_event = state
-        .chain_heads
-        .head(execution_id)
-        .await
-        .unwrap_or(parent_event_id);
-    let event_rows: Vec<crate::handlers::event_write::EventRow> = prepared
-        .iter()
-        .map(|p| {
+    //
+    // Fused (noetl/ai-meta#561): the orchestration events ride in this same
+    // batch, so they have not advanced the head yet — the last of them is the
+    // head they WOULD have left, i.e. the same issuing event as unfused.
+    let issuing_event = match fused_events.last() {
+        Some(last) => last.event_id,
+        None => state
+            .chain_heads
+            .head(execution_id)
+            .await
+            .unwrap_or(parent_event_id),
+    };
+    let event_rows: Vec<crate::handlers::event_write::EventRow> = fused_events
+        .into_iter()
+        .chain(prepared.iter().map(|p| {
             crate::handlers::event_write::EventRow::new(
                 p.event_id,
                 execution_id,
@@ -1378,7 +1565,7 @@ pub(crate) async fn persist_engine_commands_batch(
             .with_context(p.cmd_context.clone())
             .with_meta(p.cmd_meta.clone())
             .with_parent_event_id(parent_event_id)
-        })
+        }))
         .collect();
     crate::handlers::event_write::emit_events(state, pool, &event_rows).await?;
 
@@ -1434,6 +1621,110 @@ pub(crate) async fn persist_engine_commands_batch(
     }
 
     Ok(prepared.len() as i32)
+}
+
+/// A command an orchestration application issued (noetl/ai-meta#558).  Collected
+/// only inside [`collect_issued_commands`]; the worker-local drive's `apply`
+/// returns them so the driving worker can claim a same-pool one directly.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct IssuedCommand {
+    pub event_id: i64,
+    pub command_id: String,
+    pub step: String,
+    /// The command-bus subject the notification was published on.
+    pub subject: String,
+    /// The pool segment of that subject (`shared`, `system`, …).
+    pub pool: String,
+}
+
+/// What one `apply` collects (noetl/ai-meta#558).
+#[derive(Default)]
+struct Collected {
+    issued: Vec<IssuedCommand>,
+    /// (worker id, subject filter) to hand the first matching command to.
+    handoff: Option<(String, String)>,
+    /// The claimed command handed off (the claim response body).
+    handed: Option<serde_json::Value>,
+}
+
+tokio::task_local! {
+    static ISSUED_COMMANDS: std::cell::RefCell<Collected>;
+}
+
+fn record_issued_command(cmd: IssuedCommand) {
+    let _ = ISSUED_COMMANDS.try_with(|v| v.borrow_mut().issued.push(cmd));
+}
+
+/// The handoff worker id when `subject` matches its filter and nothing was
+/// handed yet (consumes the handoff).
+fn take_handoff_for(subject: &str) -> Option<String> {
+    ISSUED_COMMANDS
+        .try_with(|v| {
+            let mut c = v.borrow_mut();
+            if c.handed.is_some() {
+                return None;
+            }
+            match c.handoff.as_ref() {
+                Some((_, filter)) if subject_matches(filter, subject) => {
+                    c.handoff.take().map(|(w, _)| w)
+                }
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+fn record_handoff(cmd: serde_json::Value) {
+    let _ = ISSUED_COMMANDS.try_with(|v| v.borrow_mut().handed = Some(cmd));
+}
+
+/// NATS-style subject match: `*` one token, `>` the rest (one or more).
+pub(crate) fn subject_matches(filter: &str, subject: &str) -> bool {
+    let f: Vec<&str> = filter.split('.').collect();
+    let s: Vec<&str> = subject.split('.').collect();
+    for (i, tok) in f.iter().enumerate() {
+        match *tok {
+            ">" => return s.len() > i,
+            "*" => {
+                if i >= s.len() {
+                    return false;
+                }
+            }
+            t => {
+                if s.get(i) != Some(&t) {
+                    return false;
+                }
+            }
+        }
+    }
+    f.len() == s.len()
+}
+
+/// Run `fut` and return, alongside its output, every command whose notification
+/// it published (noetl/ai-meta#558).  The collector is task-local, so only
+/// publishes made on this task — the `apply` itself, not a re-drive it spawns —
+/// are captured.
+pub(crate) async fn collect_issued_commands<F, T>(
+    handoff: Option<(String, String)>,
+    fut: F,
+) -> (T, Vec<IssuedCommand>, Option<serde_json::Value>)
+where
+    F: std::future::Future<Output = T>,
+{
+    ISSUED_COMMANDS
+        .scope(
+            std::cell::RefCell::new(Collected {
+                handoff,
+                ..Default::default()
+            }),
+            async move {
+                let out = fut.await;
+                let c = ISSUED_COMMANDS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+                (out, c.issued, c.handed)
+            },
+        )
+        .await
 }
 
 /// Dispatch the worker-driven orchestrate "meta" command (noetl/ai-meta#108
@@ -1910,6 +2201,48 @@ async fn publish_command_notification(
     let payload = serde_json::to_vec(&notification)
         .map_err(|e| AppError::Internal(format!("Serialize command notification: {e}")))?;
 
+    // noetl/ai-meta#558: inside an `advance/apply` the worker-local drive wants
+    // the commands this application issued, so it can claim a same-pool one
+    // directly instead of waiting for the feed. Outside that scope this is a
+    // no-op (the task-local is unset).
+    record_issued_command(IssuedCommand {
+        event_id,
+        command_id: command_id.to_string(),
+        step: step.to_string(),
+        subject: subject.clone(),
+        pool: pool_segment.to_string(),
+    });
+
+    // noetl/ai-meta#558: hand the first same-pool command straight to the
+    // worker that drove this step. Claimed for it here — after the command row
+    // and its `command.issued` exist, before any notification — so the feed
+    // never offers it to anyone (a feed delivery would beat the driver's own
+    // claim by milliseconds and break the chain). A failed claim publishes as
+    // usual, so a command is never left neither published nor claimed. If the
+    // driver dies after this, the command is claimed by a dead worker: exactly
+    // today's crash shape, recovered by the orphan sweep.
+    if let Some(worker_id) = take_handoff_for(&subject) {
+        let claimed = crate::handlers::events::claim_command(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(event_id),
+            axum::Json(crate::handlers::events::ClaimRequest {
+                worker_id: worker_id.clone(),
+            }),
+        )
+        .await;
+        match claimed {
+            Ok(axum::Json(cmd)) => {
+                record_handoff(serde_json::to_value(&cmd).unwrap_or_default());
+                crate::metrics::record_orchestrate_drive("local_drive_handoff");
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::warn!(execution_id, event_id, %e, "local drive handoff claim failed; publishing to the feed");
+                crate::metrics::record_orchestrate_drive("local_drive_handoff_failed");
+            }
+        }
+    }
+
     // --- EHDB command bus (L1 T4) --------------------------------------------
     // In `ehdb`/`shadow` mode, mirror the command onto the per-shard EHDB writer
     // (routed by execution_id; event_id is the sort key). In `ehdb` mode a
@@ -2002,6 +2335,29 @@ async fn publish_command_notification(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pool_routes_match_prefix_and_default_off() {
+        use super::route_pool_for_path as r;
+        assert_eq!(r("", "api_integration/auth0/check_playbook_access"), None);
+        let routes = "api_integration/auth0/=auth, bench/x=Bad!, =x";
+        assert_eq!(
+            r(routes, "api_integration/auth0/check_playbook_access").as_deref(),
+            Some("auth")
+        );
+        assert_eq!(r(routes, "api_integration/other/p"), None);
+        assert_eq!(r(routes, "bench/x/y"), None, "invalid pool name ignored");
+        assert_eq!(
+            r("system/=auth", "system/orchestrate"),
+            None,
+            "system never rerouted"
+        );
+        assert_eq!(
+            r("a/=one,a/b=two", "a/b/c").as_deref(),
+            Some("one"),
+            "first wins"
+        );
+    }
     use super::*;
     use crate::engine::commands::{CommandBuilder, IteratorMetadata};
     use crate::playbook::types::{Loop, Step, ToolDefinition, ToolKind, ToolSpec};
@@ -2203,6 +2559,8 @@ mod tests {
     #[test]
     fn test_execute_request_validation() {
         let request = ExecuteRequest {
+            version: None,
+            digest: None,
             path: None,
             catalog_id: None,
             payload: HashMap::new(),
@@ -2210,10 +2568,15 @@ mod tests {
             execution_pool: None,
             trace: None,
             dedup: None,
+            remote: None,
+            pin_override: None,
+            await_park: None,
         };
         assert!(request.validate().is_err());
 
         let request = ExecuteRequest {
+            version: None,
+            digest: None,
             path: Some("test/playbook".to_string()),
             catalog_id: None,
             payload: HashMap::new(),
@@ -2221,10 +2584,15 @@ mod tests {
             execution_pool: None,
             trace: None,
             dedup: None,
+            remote: None,
+            pin_override: None,
+            await_park: None,
         };
         assert!(request.validate().is_ok());
 
         let request = ExecuteRequest {
+            version: None,
+            digest: None,
             path: None,
             catalog_id: Some(12345),
             payload: HashMap::new(),
@@ -2232,6 +2600,9 @@ mod tests {
             execution_pool: None,
             trace: None,
             dedup: None,
+            remote: None,
+            pin_override: None,
+            await_park: None,
         };
         assert!(request.validate().is_ok());
     }
@@ -2242,6 +2613,8 @@ mod tests {
             execution_id: "12345".to_string(),
             status: "started".to_string(),
             commands_generated: 1,
+            remote: None,
+            parked: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -2349,6 +2722,7 @@ mod tests {
             execution_id: 42,
             status: "duplicate",
             commands_generated: 0,
+            remote: None,
         };
         let resp = outcome.into_response();
         assert_eq!(resp.execution_id, "42");

@@ -492,6 +492,13 @@ pub async fn handle_event(
     let event_type_for_metrics = request.0.event_type.clone();
     let started_at = std::time::Instant::now();
 
+    // noetl/ai-meta#558: the completing worker announces it will drive this
+    // execution's next step itself. Registered BEFORE ingest so the trigger the
+    // ingest (or, under publish-only, the materializer) fires for this event is
+    // suppressed. The marker rides a header, not the event body, so the event
+    // log is identical with the flag on and off.
+    claim_local_drive_if_marked(&state.0, &headers, &request.0);
+
     let result = handle_event_inner(state, request).await;
 
     let status_label = if result.is_ok() { "ok" } else { "error" };
@@ -499,6 +506,36 @@ pub async fn handle_event(
     crate::metrics::record_event_ingest(&event_type_for_metrics, status_label, duration_seconds);
 
     result
+}
+
+/// noetl/ai-meta#558 local-drive claim for a `command.completed` that carries
+/// [`LOCAL_DRIVE_HEADER`]. Shared by `/api/events` and `/api/events/seq`.
+fn claim_local_drive_if_marked(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    request: &EventRequest,
+) {
+    if state.config.server_advance_api
+        && request.event_type == "command.completed"
+        && request.step != noetl_orchestrate_core::state::WorkflowState::ORCHESTRATE_META_STEP
+        && !state.affinity.active()
+        && headers
+            .get(LOCAL_DRIVE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        if let (Ok(execution_id), Some(Ok(event_id))) = (
+            request.execution_id.parse::<i64>(),
+            request.event_id.as_deref().map(str::parse::<i64>),
+        ) {
+            state.local_drive.claim(
+                event_id,
+                execution_id,
+                std::time::Duration::from_millis(state.config.local_drive_claim_ttl_ms),
+            );
+            crate::metrics::record_orchestrate_drive("local_drive_claimed");
+        }
+    }
 }
 
 /// Inner body of [`handle_event`] — same logic, no instrumentation.
@@ -637,15 +674,6 @@ async fn handle_event_inner(
         .parse()
         .map_err(|_| AppError::Validation("Invalid execution_id".to_string()))?;
 
-    // Events that should NOT trigger engine processing
-    let skip_engine_events = [
-        "command.claimed",
-        "command.started",
-        "command.completed",
-        "command.failed",
-        "step.enter",
-    ];
-
     // For command.claimed, check if already claimed
     if request.event_type == "command.claimed" {
         if let Some(command_id) = get_command_id(&request) {
@@ -691,17 +719,7 @@ async fn handle_event_inner(
         // publish to noetl_events (gate on → materializer is the sole writer).
         // `catalog_id` is always Some here — the playbook_started event wrote
         // one before any worker event, and the column is NOT NULL.
-        let ev = crate::handlers::event_write::EventRow::new(
-            row.event_id,
-            row.execution_id,
-            row.catalog_id.unwrap_or(0),
-            row.event_type.clone(),
-            row.status.clone(),
-            row.created_at,
-        )
-        .with_node(row.node_name.clone())
-        .with_result(row.result.clone())
-        .with_meta(row.meta.clone());
+        let ev = event_row_from_normalized(&row);
         let __t = std::time::Instant::now();
         crate::handlers::event_write::emit_event(&state, state.pools.pool_for(execution_id), ev)
             .await?;
@@ -710,10 +728,56 @@ async fn handle_event_inner(
         crate::metrics::record_orchestrate_drive("event_suppressed");
     }
 
+    let commands_generated =
+        after_event_persisted(&state, &request, execution_id, event_id, row.catalog_id).await;
+
+    Ok(Json(EventResponse {
+        status: "ok".to_string(),
+        event_id,
+        commands_generated,
+    }))
+}
+
+/// Everything [`handle_event_inner`] does AFTER the row is written: the
+/// "persisted" log, the parked-completion signal, the meta-step apply and the
+/// orchestrator trigger. Shared by the per-event path and `/api/events/seq`
+/// (noetl/ai-meta#561) so a fused ingest runs byte-for-byte the same
+/// post-write logic per event, in order.
+async fn after_event_persisted(
+    state: &AppState,
+    request: &EventRequest,
+    execution_id: i64,
+    event_id: i64,
+    catalog_id: Option<i64>,
+) -> i32 {
+    // Events that should NOT trigger engine processing
+    let skip_engine_events = [
+        "command.claimed",
+        "command.started",
+        "command.completed",
+        "command.failed",
+        "step.enter",
+    ];
+    let row_catalog_id = catalog_id;
     info!(
         "Event persisted: event_id={}, execution_id={}, event_type={}",
         event_id, execution_id, request.event_type
     );
+
+    // noetl/ai-meta#559 2b: a parent's parked completion is what a resolved
+    // child waits for before resuming it.
+    if state.config.playbook_await_park && request.event_type == "command.completed" {
+        let parked = request
+            .payload
+            .get("pending_callback")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if parked {
+            if let Some(cmd) = request.payload.get("command_id").and_then(|v| v.as_str()) {
+                crate::services::await_park::parked_completion_seen(cmd);
+            }
+        }
+    }
 
     // Process through engine if applicable
     let commands_generated = if !skip_engine_events.contains(&request.event_type.as_str()) {
@@ -756,7 +820,7 @@ async fn handle_event_inner(
         // the orchestrator. Those real commands' completions re-trigger the drive
         // — the loop continues; the meta-command's own events never do.
         if request.event_type == "call.done" {
-            match apply_worker_orchestration(&state, execution_id, event_id, &request.payload).await
+            match apply_worker_orchestration(state, execution_id, event_id, &request.payload).await
             {
                 Ok(cmds) => info!(
                     execution_id,
@@ -767,7 +831,7 @@ async fn handle_event_inner(
             }
         }
     } else if (request.event_type == "command.completed" || request.event_type == "command.failed")
-        && !crate::handlers::event_write::should_publish(&state, row.catalog_id.unwrap_or(0)).await
+        && !crate::handlers::event_write::should_publish(state, row_catalog_id.unwrap_or(0)).await
     {
         // CQRS write-path cutover (#103 2d-3): when the gate is on, this event was
         // PUBLISHED, not written — `noetl.event` doesn't have it yet, so triggering
@@ -776,7 +840,7 @@ async fn handle_event_inner(
         // the row is durably inserted (read-your-writes). Gate off (default): trigger
         // inline exactly as today.
         let __t = std::time::Instant::now();
-        let __trig = trigger_orchestrator(&state, execution_id, event_id).await;
+        let __trig = trigger_orchestrator(state, execution_id, event_id).await;
         crate::metrics::record_event_ingest_phase("trigger", __t.elapsed().as_secs_f64());
         match __trig {
             Ok(cmds) => {
@@ -791,11 +855,132 @@ async fn handle_event_inner(
         }
     }
 
-    Ok(Json(EventResponse {
-        status: "ok".to_string(),
-        event_id,
-        commands_generated,
-    }))
+    commands_generated
+}
+
+/// The `EventRow` the per-event ingest writes for a normalized request. One
+/// builder for `/api/events` and `/api/events/seq`, so both write the same row.
+fn event_row_from_normalized(row: &NormalizedEventRow) -> crate::handlers::event_write::EventRow {
+    crate::handlers::event_write::EventRow::new(
+        row.event_id,
+        row.execution_id,
+        row.catalog_id.unwrap_or(0),
+        row.event_type.clone(),
+        row.status.clone(),
+        row.created_at,
+    )
+    .with_node(row.node_name.clone())
+    .with_result(row.result.clone())
+    .with_meta(row.meta.clone())
+}
+
+/// `POST /api/events/seq` body: one tool's `call.done` + `command.completed`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EventSeqRequest {
+    pub events: Vec<EventRequest>,
+}
+
+/// `POST /api/events/seq` response: the ids written, in request order.
+#[derive(Debug, Clone, Serialize)]
+pub struct EventSeqResponse {
+    pub status: String,
+    pub event_ids: Vec<i64>,
+    pub commands_generated: i32,
+}
+
+/// The only shape `/api/events/seq` accepts (noetl/ai-meta#561): exactly a
+/// single tool's `call.done` followed by its `command.completed` — same
+/// execution, same step, producer-stamped ids, not the orchestrate meta-step,
+/// not a parked completion. Anything else is refused BEFORE anything is
+/// written, so a worker that gets a 4xx can safely resend per event.
+pub(crate) fn validate_event_seq(events: &[EventRequest]) -> Result<i64, String> {
+    let [done, completed] = events else {
+        return Err(format!("expected 2 events, got {}", events.len()));
+    };
+    if done.event_type != "call.done" || completed.event_type != "command.completed" {
+        return Err(format!(
+            "expected [call.done, command.completed], got [{}, {}]",
+            done.event_type, completed.event_type
+        ));
+    }
+    if done.execution_id != completed.execution_id || done.step != completed.step {
+        return Err("events must share execution_id and step".to_string());
+    }
+    if done.step == noetl_orchestrate_core::state::WorkflowState::ORCHESTRATE_META_STEP {
+        return Err("the orchestrate meta-step is never fused".to_string());
+    }
+    if done.event_id.is_none() || completed.event_id.is_none() {
+        return Err("both events must carry a producer event_id".to_string());
+    }
+    if completed
+        .payload
+        .get("pending_callback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err("a parked completion is never fused".to_string());
+    }
+    done.execution_id
+        .parse::<i64>()
+        .map_err(|_| "Invalid execution_id".to_string())
+}
+
+/// Ingest one tool's `call.done` + `command.completed` in one request
+/// (noetl/ai-meta#561 worker lifecycle fusion). Each event is normalized and
+/// post-processed by exactly the per-event code; the two rows go through ONE
+/// `emit_events` (so `NOETL_EVENT_PUBLISH_BATCH` publishes them as one burst).
+/// The worker only calls this when `NOETL_WORKER_FUSE_LIFECYCLE` is on.
+pub async fn handle_event_seq(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<EventSeqRequest>,
+) -> Result<Json<EventSeqResponse>, AppError> {
+    let started_at = std::time::Instant::now();
+    let execution_id = validate_event_seq(&request.events).map_err(AppError::Validation)?;
+    // Affinity forwards single events to the owning replica; the fused form is
+    // not forwarded — refuse it so the worker resends per event.
+    if state.affinity.active() {
+        return Err(AppError::Conflict(
+            "events/seq is not served under execution affinity".to_string(),
+        ));
+    }
+    let result = async {
+        claim_local_drive_if_marked(&state, &headers, &request.events[1]);
+        let __t = std::time::Instant::now();
+        let mut normalized = Vec::with_capacity(request.events.len());
+        for ev in &request.events {
+            normalized.push(normalize_event_to_row(&state, ev).await?);
+        }
+        crate::metrics::record_event_ingest_phase("normalize", __t.elapsed().as_secs_f64());
+        let rows: Vec<_> = normalized.iter().map(event_row_from_normalized).collect();
+        let __t = std::time::Instant::now();
+        crate::handlers::event_write::emit_events(
+            &state,
+            state.pools.pool_for(execution_id),
+            &rows,
+        )
+        .await?;
+        crate::metrics::record_event_ingest_phase("emit_seq", __t.elapsed().as_secs_f64());
+        let mut event_ids = Vec::with_capacity(normalized.len());
+        let mut commands_generated = 0;
+        for (ev, row) in request.events.iter().zip(normalized.iter()) {
+            commands_generated =
+                after_event_persisted(&state, ev, execution_id, row.event_id, row.catalog_id).await;
+            event_ids.push(row.event_id);
+        }
+        Ok::<_, AppError>(EventSeqResponse {
+            status: "ok".to_string(),
+            event_ids,
+            commands_generated,
+        })
+    }
+    .await;
+    let status_label = if result.is_ok() { "ok" } else { "error" };
+    let duration_seconds = started_at.elapsed().as_secs_f64();
+    for ev in &request.events {
+        crate::metrics::record_event_ingest(&ev.event_type, status_label, duration_seconds);
+    }
+    result.map(Json)
 }
 
 /// Resolve an offloaded command context back to its full `{tool_config, args,
@@ -1045,17 +1230,20 @@ pub async fn claim_command(
         ));
     }
 
-    // If execution already cancelled, reject claim.
+    // If execution already cancelled, reject claim.  Match every cancel
+    // spelling: the cancel API writes `playbook_cancelled`, and checking only
+    // `execution.cancelled` left queued commands claimable after a cancel.
     let cancelled_row = sqlx::query(
         r#"
         SELECT 1
         FROM noetl.event
         WHERE execution_id = $1
-          AND event_type = 'execution.cancelled'
+          AND event_type = ANY($2)
         LIMIT 1
         "#,
     )
     .bind(execution_id)
+    .bind(&crate::db::queries::event::CANCELLED_EVENT_TYPES[..])
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -1679,6 +1867,35 @@ fn build_result_object(request: &EventRequest, status: &str) -> serde_json::Valu
     serde_json::Value::Object(result)
 }
 
+/// The playbook for a drive (dispatch, in-process trigger, worker apply).
+///
+/// Under `NOETL_PLAYBOOK_PARSE_CACHE` the parse is shared per immutable
+/// `catalog_id` (noetl/ai-meta#561 slice 2); off, it is read and parsed fresh,
+/// exactly as before.
+async fn load_playbook_for_drive(
+    state: &AppState,
+    catalog_id: i64,
+) -> AppResult<std::sync::Arc<crate::playbook::types::Playbook>> {
+    if state.config.playbook_parse_cache {
+        crate::metrics::record_orchestrate_drive("playbook_cache_lookup");
+        return crate::handlers::advance::load_playbook(state, catalog_id).await;
+    }
+    // Phase F R4-3: noetl.catalog is a cluster-wide table.
+    let playbook_yaml: String =
+        sqlx::query_scalar("SELECT content FROM noetl.catalog WHERE catalog_id = $1")
+            .bind(catalog_id)
+            .fetch_one(state.pools.cluster())
+            .await
+            .map_err(|e| {
+                AppError::Internal(format!(
+                    "drive: load playbook for catalog_id {catalog_id}: {e}"
+                ))
+            })?;
+    Ok(std::sync::Arc::new(
+        crate::playbook::parser::parse_playbook(&playbook_yaml)?,
+    ))
+}
+
 /// Get catalog_id for an execution.
 ///
 /// Reads `noetl.event` first (authoritative when present), then falls back to
@@ -1727,6 +1944,16 @@ async fn get_catalog_id(state: &AppState, execution_id: i64, site: &str) -> AppR
         .fetch_optional(pool)
         .await?;
         return Ok(row.map(|(id,)| id));
+    }
+    // noetl/ai-meta#561 slice 2: the same warm-descriptor read under event_scan,
+    // and nothing else from audit_only. A cold descriptor scans as before.
+    if state.config.ingest_catalog_from_descriptor {
+        if let Some(desc) = state.exec_descriptors.get(execution_id).await {
+            if desc.catalog_id != 0 {
+                crate::metrics::record_event_hotpath_read(site, "served_descriptor");
+                return Ok(Some(desc.catalog_id));
+            }
+        }
     }
     crate::metrics::record_event_hotpath_read(site, "scan");
 
@@ -2881,8 +3108,44 @@ pub(crate) async fn trigger_orchestrator(
     execution_id: i64,
     trigger_event_id: i64,
 ) -> AppResult<i32> {
+    // noetl/ai-meta#558: the worker that produced this completion is driving it
+    // (or has). Only event-specific triggers are suppressed; the reconcile
+    // poller (`trigger_orchestrator_inner` with `i64::MAX`) is untouched and
+    // stays the safety net for a worker that dies mid-drive.
+    if state.config.server_advance_api
+        && state.local_drive.suppresses(
+            trigger_event_id,
+            std::time::Duration::from_millis(state.config.local_drive_claim_ttl_ms),
+        )
+    {
+        crate::metrics::record_orchestrate_drive("local_drive_suppressed");
+        debug!(
+            execution_id,
+            trigger_event_id, "trigger suppressed: the completing worker drives this step"
+        );
+        return Ok(0);
+    }
     trigger_orchestrator_inner(state, execution_id, trigger_event_id, false).await
 }
+
+/// Request header a worker sets on its `command.completed` when it will drive
+/// the next step itself (noetl/ai-meta#558).
+/// Request-body cap for the execution routes (`/api/events`, `/api/events/seq`,
+/// `/api/events/batch`, `/api/execute`, `/api/executions/{id}/advance`).
+///
+/// adiona/frontend#122: these routes inherited axum's 2 MB default. The worker
+/// keeps the `__orchestrate__` drive result inline by design (worker
+/// `executor/command.rs`, noetl/ai-meta#154/#155 — offloading it wedged runs), and
+/// that result carries the accumulated context base64-encoded, so it is several
+/// times the size of the largest step result in it. A parked playbook step whose
+/// child returned ~300 KB+ (Duffel offers ~1.2 MB, HotelBeds hotels ~0.8 MB)
+/// produced a drive `call.done` over 2 MB; the server answered 413, the worker
+/// retried three times and gave up, the in-flight guard expired and re-drove, and
+/// the execution stayed RUNNING forever. Match the 64 MB cap the result-store and
+/// object-store routes already use for the same payloads.
+pub const EXECUTION_ROUTES_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
+pub const LOCAL_DRIVE_HEADER: &str = "x-noetl-local-drive";
 
 /// Background reconcile poller (noetl/ai-meta#101 block b — small-tier
 /// resilience).  Guarantees the orchestrator never permanently stalls.
@@ -2966,7 +3229,7 @@ pub(crate) const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::
 /// occurs it is precisely the unbounded case being eliminated: a guard whose age
 /// cannot be known is one that can never be shown to be stale. It is counted
 /// separately so the impossible case is visible rather than silent.
-fn in_flight_guard_holds(cache: &crate::state::ExecOrchState) -> bool {
+pub(crate) fn in_flight_guard_holds(cache: &crate::state::ExecOrchState) -> bool {
     if !cache.orchestrate_in_flight {
         return false;
     }
@@ -2977,7 +3240,7 @@ fn in_flight_guard_holds(cache: &crate::state::ExecOrchState) -> bool {
 }
 
 /// Release an expired guard and record why, so the expiry is never silent.
-fn expire_in_flight_guard(cache: &mut crate::state::ExecOrchState, execution_id: i64) {
+pub(crate) fn expire_in_flight_guard(cache: &mut crate::state::ExecOrchState, execution_id: i64) {
     let age = cache
         .orchestrate_in_flight_since
         .map(|t| t.elapsed().as_secs())
@@ -3345,17 +3608,7 @@ async fn dispatch_offserver_stateless_drive(
 
     // Playbook content — PK lookup on the cluster `noetl.catalog` table (not a
     // `noetl.event` read).
-    let playbook_yaml: String =
-        sqlx::query_scalar("SELECT content FROM noetl.catalog WHERE catalog_id = $1")
-            .bind(catalog_id)
-            .fetch_one(state.pools.cluster())
-            .await
-            .map_err(|e| {
-                AppError::Internal(format!(
-                    "stateless drive: load playbook for catalog_id {catalog_id}: {e}"
-                ))
-            })?;
-    let playbook = crate::playbook::parser::parse_playbook(&playbook_yaml)?;
+    let playbook = load_playbook_for_drive(state, catalog_id).await?;
 
     // noetl/ai-meta#156: attach the per-execution event tail the server just
     // published so the worker advances its WAL index to `expected_head`
@@ -3428,7 +3681,7 @@ async fn dispatch_offserver_stateless_drive(
 /// non-triggering straggler and therefore stopped emitting events, leaving no
 /// trigger to retry on — is reconciled and advanced.  The poller passes
 /// `trigger_event_id = i64::MAX` so the immediate-straggler shortcut is skipped.
-async fn trigger_orchestrator_inner(
+pub(crate) async fn trigger_orchestrator_inner(
     state: &AppState,
     execution_id: i64,
     trigger_event_id: i64,
@@ -3869,17 +4122,7 @@ async fn trigger_orchestrator_inner(
         .await;
 
     // Phase F R4-3: noetl.catalog is a cluster-wide table.
-    let playbook_yaml: String =
-        sqlx::query_scalar("SELECT content FROM noetl.catalog WHERE catalog_id = $1")
-            .bind(catalog_id)
-            .fetch_one(state.pools.cluster())
-            .await
-            .map_err(|e| {
-                AppError::Internal(format!(
-                    "Failed to load playbook for catalog_id {catalog_id}: {e}"
-                ))
-            })?;
-    let playbook = crate::playbook::parser::parse_playbook(&playbook_yaml)?;
+    let playbook = load_playbook_for_drive(state, catalog_id).await?;
 
     // 3. Resolve over-budget cursor claim references into inline rows before the
     //    drive reads them (noetl/ai-meta#101 phase 2) — a referenced claim has
@@ -4121,6 +4364,13 @@ async fn apply_orchestration_result(
 ) -> AppResult<i32> {
     // 4. Emit pure events (step.enter etc.) before issuing new
     //    commands so the causal chain is correct.
+    //
+    // noetl/ai-meta#561 fused ingest (`NOETL_EVENT_PUBLISH_BATCH`): instead of one
+    // acknowledged publish per event, hand them to the command batch below, which
+    // writes them AHEAD of its `command.issued` rows in one `emit_events` call —
+    // same rows, same order, one pipelined burst.
+    let fuse = state.config.event_publish_batch;
+    let mut fused: Vec<crate::handlers::event_write::EventRow> = Vec::new();
     for emit in &result.events_to_emit {
         let event_id = state.snowflake.generate()?;
         let event_status = if emit.status.is_empty() {
@@ -4154,6 +4404,10 @@ async fn apply_orchestration_result(
         if let Some(n) = emit.node_name.as_deref() {
             ev = ev.with_node(n);
         }
+        if fuse {
+            fused.push(ev);
+            continue;
+        }
         crate::handlers::event_write::emit_event(state, state.pools.pool_for(execution_id), ev)
             .await?;
     }
@@ -4171,6 +4425,7 @@ async fn apply_orchestration_result(
         &result.commands,
         playbook,
         routing,
+        fused,
     )
     .await?;
 
@@ -4359,7 +4614,7 @@ fn decode_orchestrate_error(b64: Option<&str>) -> Option<String> {
 /// completion, then emit events + issue commands via `apply_orchestration_result`
 /// — the same emission the in-process drive uses. Always clears the per-execution
 /// in-flight guard so the next trigger can dispatch again.
-async fn apply_worker_orchestration(
+pub(crate) async fn apply_worker_orchestration(
     state: &AppState,
     execution_id: i64,
     trigger_event_id: i64,
@@ -4637,15 +4892,7 @@ async fn apply_worker_orchestration(
     };
 
     // Phase F R4-3: noetl.catalog is a cluster-wide table.
-    let playbook_yaml: String =
-        sqlx::query_scalar("SELECT content FROM noetl.catalog WHERE catalog_id = $1")
-            .bind(catalog_id)
-            .fetch_one(state.pools.cluster())
-            .await
-            .map_err(|e| {
-                AppError::Internal(format!("worker-driven: load playbook {catalog_id}: {e}"))
-            })?;
-    let playbook = crate::playbook::parser::parse_playbook(&playbook_yaml)?;
+    let playbook = load_playbook_for_drive(state, catalog_id).await?;
 
     let commands_generated = apply_orchestration_result(
         state,
@@ -6308,7 +6555,11 @@ mod reconcile_cap_tests {
                 break;
             }
         }
-        assert_eq!(fired_at, Some(8), "1800 s of streak is 7 ticks after the first no-op");
+        assert_eq!(
+            fired_at,
+            Some(8),
+            "1800 s of streak is 7 ticks after the first no-op"
+        );
     }
 
     /// At the designed 8 s tick the time cap never fires before the poll cap —
@@ -6330,9 +6581,24 @@ mod reconcile_cap_tests {
         use std::time::Duration;
         let forever = Duration::from_secs(10 * 24 * 3600);
         let min = MIN_POLLS_BEFORE_TIMED_GIVE_UP;
-        assert!(!reconcile_give_up_by_time(225, min - 1, forever, RECONCILE_INTERVAL));
-        assert!(reconcile_give_up_by_time(225, min, forever, RECONCILE_INTERVAL));
-        assert!(!reconcile_give_up_by_time(0, 1000, forever, RECONCILE_INTERVAL));
+        assert!(!reconcile_give_up_by_time(
+            225,
+            min - 1,
+            forever,
+            RECONCILE_INTERVAL
+        ));
+        assert!(reconcile_give_up_by_time(
+            225,
+            min,
+            forever,
+            RECONCILE_INTERVAL
+        ));
+        assert!(!reconcile_give_up_by_time(
+            0,
+            1000,
+            forever,
+            RECONCILE_INTERVAL
+        ));
     }
 
     /// The streak's start survives increments and is cleared with the budget.
@@ -6588,5 +6854,116 @@ mod wal_snapshot_double_apply_tests {
             canonical_state_digest(&fold_after_snapshot(snap, 0, &[])),
             want
         );
+    }
+}
+
+/// The claim path must refuse a claim for every cancel spelling, not one of
+/// them.  CI has no Postgres, so this guards the wiring from source; the
+/// end-to-end proof is `tests/claim_refused_after_cancel_postgres.rs`.
+#[cfg(test)]
+mod claim_cancel_check_tests {
+    fn claim_command_body() -> &'static str {
+        let src = include_str!("events.rs");
+        let start = src
+            .find("pub async fn claim_command(")
+            .expect("claim_command exists");
+        let rest = &src[start..];
+        let end = rest[1..]
+            .find("\npub async fn ")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn claim_checks_the_shared_cancelled_event_list() {
+        let body = claim_command_body();
+        assert!(
+            body.contains("CANCELLED_EVENT_TYPES"),
+            "claim_command must bind CANCELLED_EVENT_TYPES for its cancel check"
+        );
+        assert!(
+            !body.contains("event_type = 'execution.cancelled'"),
+            "claim_command must not check a single cancel spelling: the cancel \
+             API writes `playbook_cancelled`"
+        );
+    }
+}
+
+#[cfg(test)]
+mod event_seq_tests {
+    use super::*;
+
+    fn ev(t: &str, step: &str, id: Option<&str>, payload: serde_json::Value) -> EventRequest {
+        serde_json::from_value(serde_json::json!({
+            "execution_id": "42", "step": step, "event_type": t,
+            "payload": payload, "event_id": id,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn accepts_only_one_tools_done_then_completed() {
+        let ok = vec![
+            ev("call.done", "s", Some("1"), serde_json::json!({})),
+            ev("command.completed", "s", Some("2"), serde_json::json!({})),
+        ];
+        assert_eq!(validate_event_seq(&ok), Ok(42));
+        // order, arity, step, meta-step, ids and parked completions are refused
+        let rev = vec![ok[1].clone(), ok[0].clone()];
+        assert!(validate_event_seq(&rev).is_err());
+        assert!(validate_event_seq(&ok[..1]).is_err());
+        let three = vec![ok[0].clone(), ok[0].clone(), ok[1].clone()];
+        assert!(validate_event_seq(&three).is_err());
+        let other_step = vec![
+            ok[0].clone(),
+            ev("command.completed", "t", Some("2"), serde_json::json!({})),
+        ];
+        assert!(validate_event_seq(&other_step).is_err());
+        let meta = noetl_orchestrate_core::state::WorkflowState::ORCHESTRATE_META_STEP;
+        let m = vec![
+            ev("call.done", meta, Some("1"), serde_json::json!({})),
+            ev("command.completed", meta, Some("2"), serde_json::json!({})),
+        ];
+        assert!(validate_event_seq(&m).is_err());
+        let no_id = vec![
+            ev("call.done", "s", None, serde_json::json!({})),
+            ok[1].clone(),
+        ];
+        assert!(validate_event_seq(&no_id).is_err());
+        let parked = vec![
+            ok[0].clone(),
+            ev(
+                "command.completed",
+                "s",
+                Some("2"),
+                serde_json::json!({"pending_callback": true}),
+            ),
+        ];
+        assert!(validate_event_seq(&parked).is_err());
+        let failed = vec![
+            ok[0].clone(),
+            ev("command.failed", "s", Some("2"), serde_json::json!({})),
+        ];
+        assert!(validate_event_seq(&failed).is_err());
+    }
+
+    #[test]
+    fn seq_reuses_the_per_event_row_and_post_write_code() {
+        let src = include_str!("events.rs");
+        let inner = &src[src.find("async fn handle_event_inner(").unwrap()..];
+        let inner = &inner[..inner.find("\n}\n").unwrap()];
+        assert!(inner.contains("event_row_from_normalized(&row)"));
+        assert!(inner.contains("after_event_persisted("));
+        let seq = &src[src.find("pub async fn handle_event_seq(").unwrap()..];
+        let seq = &seq[..seq.find("\n}\n").unwrap()];
+        for needle in [
+            "normalize_event_to_row(",
+            "event_row_from_normalized",
+            "after_event_persisted(",
+            "claim_local_drive_if_marked(",
+        ] {
+            assert!(seq.contains(needle), "seq must reuse {needle}");
+        }
     }
 }

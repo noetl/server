@@ -69,7 +69,10 @@ fn auth_pools() -> &'static Mutex<HashMap<String, PgPool>> {
 }
 
 /// Resolve `credential` to a cached auth-DB pool, building it on first use.
-pub(crate) async fn resolve_auth_pool(cred: &CredentialService, credential: &str) -> AppResult<PgPool> {
+pub(crate) async fn resolve_auth_pool(
+    cred: &CredentialService,
+    credential: &str,
+) -> AppResult<PgPool> {
     if let Some(pool) = auth_pools().lock().await.get(credential).cloned() {
         return Ok(pool);
     }
@@ -136,7 +139,7 @@ pub(crate) async fn resolve_auth_pool(cred: &CredentialService, credential: &str
 /// can bind user-scoped playbook variables to the authenticated caller instead
 /// of trusting a client-supplied id. Omitted when unknown, never sent blank.
 pub(crate) fn session_user_json(
-    user_id: i32,
+    user_id: i64,
     email: String,
     display_name: Option<String>,
     roles: serde_json::Value,
@@ -243,10 +246,17 @@ async fn validate_session_inner(
     // invalid; else valid).  Parameterised bind replaces the playbook's
     // jsonb-escaped literal — same match semantics, safer quoting.
     #[allow(clippy::type_complexity)] // one-off sqlx query-row tuple
-    let row: Option<(i32, Option<String>, String, Option<String>, bool, Option<String>)> = sqlx::query_as(
+    let row: Option<(
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+    )> = sqlx::query_as(
         r#"
         SELECT
-            s.user_id,
+            s.user_id::bigint,
             s.expires_at::text AS expires_at,
             u.email,
             u.display_name,
@@ -502,7 +512,7 @@ async fn login_create_session(
     // granted to it.
     // Parameterised binds replace the playbook's jsonb-escaped literals.
     #[allow(clippy::type_complexity)] // one-off sqlx query-row tuple
-    let row: Option<(String, i32, Option<String>, String, Option<String>, serde_json::Value)> =
+    let row: Option<(String, i64, Option<String>, String, Option<String>, serde_json::Value)> =
         sqlx::query_as(
             r#"
             WITH upserted_user AS (
@@ -555,7 +565,7 @@ async fn login_create_session(
             )
             SELECT
               s.session_token AS sess_ref,
-              s.user_id,
+              s.user_id::bigint,
               s.expires_at::text AS expires_at,
               u.email,
               u.display_name,
@@ -582,7 +592,13 @@ async fn login_create_session(
         });
     };
 
-    let user = session_user_json(user_id, email, display_name, roles, Some(claims.sub.as_str()));
+    let user = session_user_json(
+        user_id,
+        email,
+        display_name,
+        roles,
+        Some(claims.sub.as_str()),
+    );
 
     Ok(LoginResponse {
         status: "success".into(),
@@ -732,9 +748,9 @@ async fn check_playbook_access_inner(
     // (is_active AND expires_at > NOW() AND user is_active) — replicated exactly,
     // not the `auth0_validate_session` CASE variant.  No row → denied (no
     // session); the drive path's send_denied_callback returns allowed=false.
-    let session: Option<(i32, String, Option<String>)> = sqlx::query_as(
+    let session: Option<(i64, String, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT s.user_id, u.email, u.display_name
+        SELECT s.user_id::bigint, u.email, u.display_name
         FROM auth.sessions s
         JOIN auth.users u ON s.user_id = u.user_id
         WHERE s.session_token = $1
@@ -805,7 +821,13 @@ mod session_user_tests {
 
     #[test]
     fn carries_the_auth0_subject() {
-        let u = session_user_json(7, "a@b.com".into(), Some("Ann".into()), json!(["user"]), Some("auth0|abc"));
+        let u = session_user_json(
+            7,
+            "a@b.com".into(),
+            Some("Ann".into()),
+            json!(["user"]),
+            Some("auth0|abc"),
+        );
         assert_eq!(u["auth0_id"], "auth0|abc");
         assert_eq!(u["user_id"], 7);
         assert_eq!(u["email"], "a@b.com");
@@ -825,6 +847,14 @@ mod session_user_tests {
     fn display_name_falls_back_to_email() {
         let u = session_user_json(7, "a@b.com".into(), None, json!([]), None);
         assert_eq!(u["display_name"], "a@b.com");
+    }
+
+    #[test]
+    fn user_id_above_i32_max_is_preserved_as_a_json_number() {
+        let id: i64 = (i32::MAX as i64) + 1;
+        let u = session_user_json(id, "a@b.com".into(), Some("Ann".into()), json!([]), None);
+        assert_eq!(u["user_id"], json!(id));
+        assert_eq!(u["user_id"].as_i64(), Some(id));
     }
 }
 
@@ -885,7 +915,11 @@ mod tests {
             "exp": future_exp(),
             "sub": "auth0|abc",
         }));
-        assert!(!decode_and_validate_token(&jwt, "tenant.us.auth0.com").unwrap().email_verified);
+        assert!(
+            !decode_and_validate_token(&jwt, "tenant.us.auth0.com")
+                .unwrap()
+                .email_verified
+        );
     }
 
     /// ⚠ The login CTE copies same-email roles only for a verified, non-blank
@@ -894,11 +928,23 @@ mod tests {
     #[test]
     fn same_email_role_copy_requires_a_verified_email() {
         let src = include_str!("auth.rs");
-        let code = src.split_once("\n#[cfg(test)]").map(|(a, _)| a).unwrap_or(src);
+        let code = src
+            .split_once("\n#[cfg(test)]")
+            .map(|(a, _)| a)
+            .unwrap_or(src);
         let at = code.find("copied_roles AS (").expect("copied_roles CTE");
-        let cte = &code[at..at + code[at..].find("RETURNING role_id").expect("end of copied_roles")];
-        assert!(cte.contains("WHERE $6::bool"), "role copy is not gated on email_verified:\n{cte}");
-        assert!(cte.contains("u.email <> ''"), "role copy can match a blank email:\n{cte}");
+        let cte = &code[at..at
+            + code[at..]
+                .find("RETURNING role_id")
+                .expect("end of copied_roles")];
+        assert!(
+            cte.contains("WHERE $6::bool"),
+            "role copy is not gated on email_verified:\n{cte}"
+        );
+        assert!(
+            cte.contains("u.email <> ''"),
+            "role copy can match a blank email:\n{cte}"
+        );
         assert!(
             code.contains(".bind(claims.email_verified)"),
             "$6 must be bound to the token's email_verified"

@@ -290,6 +290,25 @@ pub async fn get_all_step_results(
         .collect())
 }
 
+/// The event type `POST /api/executions/{id}/cancel` writes
+/// (`ExecutionService::cancel`).
+pub const CANCEL_API_EVENT_TYPE: &str = "playbook_cancelled";
+
+/// Every event type that means "this execution is cancelled".
+///
+/// Three spellings exist: the cancel API writes the underscore form
+/// ([`CANCEL_API_EVENT_TYPE`]), the orchestrator's terminal path uses the
+/// dotted form, and `execution.cancelled` is the status-projection form
+/// (noetl/ai-meta#227).  Any check that asks "is this execution cancelled?"
+/// must match all three.  The claim path once matched only
+/// `execution.cancelled`, so a queued command stayed claimable after an API
+/// cancel; it now binds this list.
+pub const CANCELLED_EVENT_TYPES: [&str; 3] = [
+    CANCEL_API_EVENT_TYPE,
+    "playbook.cancelled",
+    "execution.cancelled",
+];
+
 /// Check if an event type exists for an execution.
 pub async fn has_event_type(pool: &DbPool, execution_id: i64, event_type: &str) -> AppResult<bool> {
     let row: Option<(i32,)> = sqlx::query_as(
@@ -302,6 +321,24 @@ pub async fn has_event_type(pool: &DbPool, execution_id: i64, event_type: &str) 
     )
     .bind(execution_id)
     .bind(event_type)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.is_some())
+}
+
+/// Has any [`CANCELLED_EVENT_TYPES`] event been written for this execution?
+pub async fn is_execution_cancelled(pool: &DbPool, execution_id: i64) -> AppResult<bool> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        r#"
+        SELECT 1
+        FROM noetl.event
+        WHERE execution_id = $1 AND event_type = ANY($2)
+        LIMIT 1
+        "#,
+    )
+    .bind(execution_id)
+    .bind(&CANCELLED_EVENT_TYPES[..])
     .fetch_optional(pool)
     .await?;
 
@@ -383,8 +420,9 @@ pub async fn get_execution_status(pool: &DbPool, execution_id: i64) -> AppResult
         return Ok("COMPLETED".to_string());
     }
 
-    // Check for cancellation
-    if has_event_type(pool, execution_id, "playbook.cancelled").await? {
+    // Check for cancellation.  Any spelling counts: the cancel API writes
+    // `playbook_cancelled`, which a dotted-only check never saw (noetl/server#581).
+    if is_execution_cancelled(pool, execution_id).await? {
         return Ok("CANCELLED".to_string());
     }
 
@@ -496,5 +534,52 @@ mod tests {
             after.contains("has_errored_step"),
             "the COMPLETED branch itself must consult step outcomes"
         );
+    }
+}
+
+#[cfg(test)]
+mod cancelled_event_types_tests {
+    use super::{CANCELLED_EVENT_TYPES, CANCEL_API_EVENT_TYPE};
+
+    /// The event the cancel API writes must be one the "is cancelled?"
+    /// checks recognise.  This is the exact mismatch that let a queued
+    /// command be claimed after a cancel.
+    #[test]
+    fn the_cancel_api_event_is_a_cancelled_event() {
+        assert!(CANCELLED_EVENT_TYPES.contains(&CANCEL_API_EVENT_TYPE));
+    }
+
+    #[test]
+    fn every_known_spelling_is_listed() {
+        for t in [
+            "playbook_cancelled",
+            "playbook.cancelled",
+            "execution.cancelled",
+        ] {
+            assert!(CANCELLED_EVENT_TYPES.contains(&t), "missing {t}");
+        }
+    }
+
+    /// `get_execution_status` must ask the shared list, not one spelling.
+    #[test]
+    fn execution_status_uses_the_shared_cancel_list() {
+        let src = include_str!("event.rs");
+        let body = src
+            .split_once("pub async fn get_execution_status(")
+            .map(|(_, rest)| rest.split_once("\n}\n").map(|(b, _)| b).unwrap_or(rest))
+            .expect("get_execution_status present");
+        assert!(
+            body.contains("is_execution_cancelled("),
+            "status must use is_execution_cancelled"
+        );
+        assert!(
+            !body.contains("\"playbook.cancelled\""),
+            "status must not check a single cancel spelling"
+        );
+        let checker = src
+            .split_once("pub async fn is_execution_cancelled(")
+            .map(|(_, rest)| rest.split_once("\n}\n").map(|(b, _)| b).unwrap_or(rest))
+            .expect("is_execution_cancelled present");
+        assert!(checker.contains("CANCELLED_EVENT_TYPES"));
     }
 }

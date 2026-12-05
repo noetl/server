@@ -105,6 +105,118 @@ pub struct AppConfig {
     #[serde(default)]
     pub orch_retrigger_on_clear: bool,
 
+    /// Worker-local drive: the advance API (noetl/ai-meta#558, Stage 1 of the
+    /// latency-reduction plan, RFC #556).  Envy maps `NOETL_SERVER_ADVANCE_API`.
+    ///
+    /// When true, a worker that completed a step may drive the execution's
+    /// next step ITSELF instead of the server dispatching `__orchestrate__` to
+    /// the system pool: it marks its `command.completed` with the
+    /// `x-noetl-local-drive` header, the server suppresses the normal trigger
+    /// for that event, and the worker calls `POST /api/executions/{id}/advance`
+    /// (`begin` → the same drive input the system pool would get; `apply` →
+    /// the same `apply_worker_orchestration` the system pool's `call.done`
+    /// reaches; `abort` → today's dispatch).  Every refusal falls back to the
+    /// normal path, so the worst case is today's behaviour plus one round trip.
+    ///
+    /// **Default false.** With the flag off the route is not mounted, the
+    /// header is ignored, and nothing else changes.  **Revert:** set to `false`.
+    /// Requires `NOETL_STATE_BUILDER=offserver` + publish-only ingest (the
+    /// stateless off-server drive); on any other topology `begin` falls back.
+    #[serde(default)]
+    pub server_advance_api: bool,
+
+    /// Event-tail ring depth kept per execution for the worker-local drive
+    /// (noetl/ai-meta#558).  Envy maps `NOETL_LOCAL_DRIVE_TAIL_CAP`.  The ring
+    /// is the linked `noetl_events` payloads the server published; `begin`
+    /// hands it to the driving worker, whose execution-scoped index walks the
+    /// spine from `expected_head`.  An execution longer than the ring can still
+    /// drive locally on a worker that has been chaining it (its index holds the
+    /// head of the spine); a worker that cannot complete the walk aborts to the
+    /// normal path.  Only read when `server_advance_api` is on.  Default 256.
+    #[serde(default = "default_local_drive_tail_cap")]
+    pub local_drive_tail_cap: usize,
+
+    /// How long a `command.completed` marked for local drive suppresses the
+    /// normal trigger before `begin` arrives (noetl/ai-meta#558).  Envy maps
+    /// `NOETL_LOCAL_DRIVE_CLAIM_TTL_MS`.  Past it the claim lapses and the next
+    /// trigger (or the 8 s reconcile poller) drives normally, so a worker that
+    /// dies between its completion and `begin` costs at most one poll interval.
+    /// Default 5000.
+    #[serde(default = "default_local_drive_claim_ttl_ms")]
+    pub local_drive_claim_ttl_ms: u64,
+    /// Re-drive abandoned local-drive claims promptly (noetl/ai-meta#561).  Envy
+    /// maps `NOETL_LOCAL_DRIVE_SWEEP`; default true, only active with
+    /// `NOETL_SERVER_ADVANCE_API`.  Without it a claim whose worker died (rollout,
+    /// scale-down) lapses passively and waits for the 8 s reconcile poller; kind
+    /// pod churn measured 11/400 runs stalled 2-5 s.
+    #[serde(default = "default_true_sweep")]
+    pub local_drive_sweep: bool,
+    /// How long a `begin`-taken (Driving) local drive may run before the sweeper
+    /// treats it as abandoned, clears its in-flight guard and drives normally.
+    /// Envy maps `NOETL_LOCAL_DRIVE_DRIVE_DEADLINE_MS`; default 5000.  A late
+    /// `apply` from a slow-but-alive worker is then refused (`not_driving`), so a
+    /// step is never issued twice.
+    #[serde(default = "default_local_drive_drive_deadline_ms")]
+    pub local_drive_drive_deadline_ms: u64,
+    /// Serve the per-event `catalog_id` from the warm execute-time descriptor
+    /// under the default `event_scan` read path too (noetl/ai-meta#561 slice 2).
+    /// Envy maps `NOETL_INGEST_CATALOG_FROM_DESCRIPTOR`; default false.
+    ///
+    /// Every worker event paid a `noetl.event` read for its execution's
+    /// `catalog_id` — 12.6 ms mean in prod, 76k lookups against 8.5k written
+    /// events, because the `__orchestrate__` meta-events (whose rows are then
+    /// discarded) pay it too. An execution's `catalog_id` never changes, so a
+    /// warm descriptor is authoritative; a cold one falls through to the scan.
+    /// Unlike `NOETL_EVENT_READ_PATH=audit_only` this changes nothing else.
+    #[serde(default)]
+    pub ingest_catalog_from_descriptor: bool,
+    /// Reuse the parsed playbook (keyed by immutable `catalog_id`) on the
+    /// orchestration dispatch and apply paths (noetl/ai-meta#561 slice 2).
+    /// Envy maps `NOETL_PLAYBOOK_PARSE_CACHE`; default false. Off, every drive
+    /// re-reads `noetl.catalog.content` and re-parses the YAML.
+    #[serde(default)]
+    pub playbook_parse_cache: bool,
+    /// Path-prefix → command-pool routes (noetl/ai-meta#562 auth isolation).
+    /// Envy maps `NOETL_POOL_ROUTES`: comma-separated `prefix=pool` pairs, e.g.
+    /// `api_integration/auth0/=auth`. An execution whose catalog path starts with
+    /// a prefix (and that carries no explicit `execution_pool`) is routed to
+    /// `noetl.commands.<pool>.<eid>` for its whole life, so a dedicated worker
+    /// pool serves it and it cannot queue behind the shared pool. Empty (the
+    /// default) = today's routing. `system/` paths are never rerouted.
+    #[serde(default)]
+    pub pool_routes: String,
+    /// Publish a multi-row event batch onto the EHDB events feed as ONE
+    /// pipelined burst instead of one acknowledged round-trip per row
+    /// (noetl/ai-meta#561 fused ingest). Envy maps `NOETL_EVENT_PUBLISH_BATCH`;
+    /// default false. The writer already group-commits whatever is queued on a
+    /// connection (one fsync, acks in request order — noetl/ai-meta#205), so no
+    /// writer change is needed: the rows land in the same order with the same
+    /// durable-ack contract, and a failure falls back to the per-row retry loop
+    /// from the first unacknowledged row on.
+    #[serde(default)]
+    pub event_publish_batch: bool,
+    /// Push completion to waiters (noetl/ai-meta#559, Stage 2a of RFC #556).
+    /// Envy maps `NOETL_EXECUTION_WAIT`. When true the server serves
+    /// `GET /api/executions/{id}/wait?timeout=s`, a long poll woken when a
+    /// terminal row for the execution is written, so an awaiting `kind:
+    /// playbook` step learns of its child's completion at once instead of on
+    /// its next 2 s poll. **Default false**: the route is not mounted and the
+    /// tool keeps polling. **Revert:** set to `false`.
+    #[serde(default)]
+    pub execution_wait: bool,
+
+    /// Park an awaiting `kind: playbook` step and free its worker slot
+    /// (noetl/ai-meta#559 2b). Envy maps `NOETL_PLAYBOOK_AWAIT_PARK`. When true,
+    /// `/api/execute` accepts an `await_park` request from the parent's tool,
+    /// records it in `noetl.execution_await_park`, and the server resumes the
+    /// parent step with the child's result when the child is terminal
+    /// (`services::await_park`). **Default false**: `await_park` is ignored and
+    /// the tool waits on its slot as today. **Revert:** set to `false` (open
+    /// parks still resolve: the resolver keeps running for rows it already holds
+    /// only while the flag is on, so drain before reverting).
+    #[serde(default)]
+    pub playbook_await_park: bool,
+
     /// CQRS write-path cutover (noetl/ai-meta#103 phase 2d-3).  When true, every
     /// server-originated `noetl.event` write goes through the `emit_event`
     /// chokepoint as a **publish** to the `noetl_events` JetStream stream
@@ -1072,6 +1184,22 @@ fn default_nonconvergence_sweep_scan_limit() -> i64 {
     500
 }
 
+fn default_local_drive_tail_cap() -> usize {
+    256
+}
+
+fn default_local_drive_claim_ttl_ms() -> u64 {
+    5_000
+}
+
+fn default_true_sweep() -> bool {
+    true
+}
+
+fn default_local_drive_drive_deadline_ms() -> u64 {
+    5_000
+}
+
 fn default_offserver_tail_cap() -> usize {
     // 64 events — far more than the 1–3 event tail between consecutive hops, so a
     // worker index that fell a few hops behind still completes from the attached
@@ -1085,7 +1213,20 @@ impl AppConfig {
     ///
     /// Environment variables are prefixed with `NOETL_`.
     pub fn from_env() -> Result<Self, envy::Error> {
-        envy::prefixed("NOETL_").from_env::<AppConfig>()
+        Self::from_vars(std::env::vars())
+    }
+
+    /// Load configuration from an iterator of `(name, value)` pairs.
+    ///
+    /// An empty value is treated as unset, so the field takes its default.
+    /// `NOETL_EVENT_PUBLISH_BATCH=''` once failed to parse as a bool, and
+    /// because the caller then fell back to `AppConfig::default()` for every
+    /// field, the server came up without its command bus (2026-11-16 outage).
+    pub fn from_vars(
+        vars: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, envy::Error> {
+        envy::prefixed("NOETL_")
+            .from_iter::<_, AppConfig>(vars.into_iter().filter(|(_, v)| !v.is_empty()))
     }
 
     /// Get the server bind address as a string suitable for `TcpListener::bind`.
@@ -1138,6 +1279,19 @@ impl Default for AppConfig {
             orchestrate_plugin_drive: true,
             // noetl/ai-meta#155: opt-in; 8s-poller recovery stays the default.
             orch_retrigger_on_clear: false,
+            // noetl/ai-meta#558: worker-local drive is opt-in.
+            server_advance_api: false,
+            local_drive_tail_cap: default_local_drive_tail_cap(),
+            local_drive_claim_ttl_ms: default_local_drive_claim_ttl_ms(),
+            local_drive_sweep: default_true_sweep(),
+            local_drive_drive_deadline_ms: default_local_drive_drive_deadline_ms(),
+            ingest_catalog_from_descriptor: false,
+            playbook_parse_cache: false,
+            pool_routes: String::new(),
+            event_publish_batch: false,
+            // noetl/ai-meta#559: the wait long poll is opt-in.
+            execution_wait: false,
+            playbook_await_park: false,
             // noetl/ai-meta#103 2d-3: synchronous INSERT path by default.
             event_ingest_publish_only: false,
             auto_recreate_runtime: true,
@@ -1235,6 +1389,41 @@ impl Default for AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// 2026-11-16: `NOETL_EVENT_PUBLISH_BATCH=''` failed to parse, and the whole
+    /// config fell back to defaults, which dropped `NOETL_COMMAND_BUS`. An empty
+    /// value must mean "unset" for that field only.
+    #[test]
+    fn empty_bool_var_does_not_discard_other_fields() {
+        let cfg = AppConfig::from_vars(vars(&[
+            ("NOETL_EVENT_PUBLISH_BATCH", ""),
+            ("NOETL_COMMAND_BUS", "postgres"),
+            ("NOETL_PORT", "9123"),
+        ]))
+        .expect("an empty value must not be a parse error");
+        assert_eq!(
+            cfg.event_publish_batch,
+            AppConfig::default().event_publish_batch
+        );
+        assert_eq!(cfg.command_bus.as_deref(), Some("postgres"));
+        assert_eq!(cfg.port, 9123);
+    }
+
+    /// A value that is present but malformed is still an error. main() makes it
+    /// fatal, and the message must name the variable.
+    #[test]
+    fn malformed_var_is_an_error_naming_the_variable() {
+        let err = AppConfig::from_vars(vars(&[("NOETL_EVENT_PUBLISH_BATCH", "yes please")]))
+            .expect_err("a non-bool value must not parse");
+        assert!(err.to_string().contains("EVENT_PUBLISH_BATCH"), "{err}");
+    }
 
     #[test]
     fn test_default_config() {
