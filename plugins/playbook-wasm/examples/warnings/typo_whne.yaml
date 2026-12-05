@@ -1,0 +1,20 @@
+# A valid, pure playbook with a control-flow typo: `whne` for `when` on a
+# router arc. The parser drops the unknown key (so the arc is unconditional)
+# and reports an `unknown_key` warning. ci/hot_reload.sh proves the default
+# build compiles it and prints the warning, and that NOETL_PBC_STRICT=1 refuses
+# it (noetl/server#621). Kept out of examples/*.yaml, which orchestrate-core
+# mirrors as compile-check fixtures; its core-side twin is the inline
+# `compile_check_returns_parser_warnings` test.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: typo_whne, path: compiled/typo_whne }
+workload: { a: 2, b: 3 }
+workflow:
+  - step: start
+    tool: { kind: noop, result: { total: "{{ workload.a + workload.b }}" } }
+    next:
+      arcs:
+        - step: end
+          whne: "{{ false }}"
+  - step: end
+    tool: { kind: noop, result: { answer: "{{ start.total }}" } }
