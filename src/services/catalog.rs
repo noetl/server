@@ -526,16 +526,6 @@ pub(crate) fn registration_identity(
 /// The registration-time checks, in registration order, first failure wins —
 /// exactly what [`CatalogService::register`] enforces before it inserts.
 pub(crate) fn registration_checks(yaml: &serde_yaml::Value, kind: &str) -> AppResult<()> {
-    registration_checks_with(yaml, kind, retired_tool_kinds_allowed())
-}
-
-/// [`registration_checks`] with the retired-kind escape hatch passed in, so the DSL
-/// validator and tests can run the same checks without touching the environment.
-pub(crate) fn registration_checks_with(
-    yaml: &serde_yaml::Value,
-    kind: &str,
-    allow_retired: bool,
-) -> AppResult<()> {
     // A `kind: Subscription` entry is a first-class catalog type
     // (noetl/ai-meta#90 Phase 2) — it is never dispatched as a step
     // DAG, so it is validated against the source/mode/dispatch schema
@@ -557,7 +547,7 @@ pub(crate) fn registration_checks_with(
     //
     // The failure now lands on the author at registration instead of on a
     // user at invocation.
-    validate_tool_kinds_with(yaml, allow_retired)?;
+    validate_tool_kinds(yaml)?;
 
     // noetl/ai-meta#455 P5 — a catalog entry names a secret by REFERENCE; the material
     // lives in the keychain. Refuse inline material here because registration is the
@@ -772,14 +762,6 @@ fn collect_workbook_tool_kinds(yaml: &serde_yaml::Value, out: &mut Vec<(String, 
     }
 }
 
-/// Is the retired-kind escape hatch (`NOETL_TOOL_KIND_ALLOW_RETIRED=true`) set?
-///
-/// Read per call and only on the admission paths (registration and
-/// `/api/dsl/validate`); execute-time decoding never consults it (product-fix plan #7).
-pub(crate) fn retired_tool_kinds_allowed() -> bool {
-    noetl_orchestrate_core::playbook::retired_tool_kinds_allowed_from(|k| std::env::var(k).ok())
-}
-
 /// Why one authored `tool.kind` is refused at admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolKindRefusal {
@@ -803,13 +785,11 @@ pub(crate) struct ToolKindOffender {
 
 /// Every refused `tool.kind` in `yaml`'s workflow and top-level `workbook[]`, one
 /// per (step, kind), in walk order. The single source for both
-/// [`validate_tool_kinds_with`] and the DSL
-/// validator, so the two cannot disagree on what is refused or how it is worded.
-/// Gated and retired messages come from `ToolKind::admission_error`.
-fn collect_tool_kind_offenders(
-    yaml: &serde_yaml::Value,
-    allow_retired: bool,
-) -> Vec<ToolKindOffender> {
+/// [`validate_tool_kinds`] and the DSL validator, so the two cannot disagree on
+/// what is refused or how it is worded. Gated and retired messages come from
+/// `ToolKind::admission_error`. Retired kinds are always refused; there is no
+/// override (product-fix plan #7).
+pub(crate) fn tool_kind_offenders(yaml: &serde_yaml::Value) -> Vec<ToolKindOffender> {
     use noetl_orchestrate_core::playbook::{ToolKind, ToolKindGates};
     let Some(workflow) = yaml.get("workflow") else {
         return Vec::new();
@@ -830,7 +810,7 @@ fn collect_tool_kind_offenders(
                     message,
                 });
             };
-            let message = kind.admission_error(&step, gates, allow_retired)?;
+            let message = kind.admission_error(&step, gates)?;
             let refusal = match kind.gate_env().filter(|_| !gates.allows(&kind)) {
                 Some(env) => ToolKindRefusal::Gated(env),
                 None => ToolKindRefusal::Retired(kind.retirement().unwrap_or_default()),
@@ -849,18 +829,14 @@ fn collect_tool_kind_offenders(
 
 /// Reject a playbook whose workflow names a tool kind this server will not admit:
 /// one that does not exist (noetl/ai-meta#256), a flag-gated kind whose flag is
-/// off, or a retired kind no worker executes (product-fix plan #7) unless
-/// `NOETL_TOOL_KIND_ALLOW_RETIRED=true`.
+/// off, or a retired kind no worker executes (product-fix plan #7).
 ///
 /// Fail-closed: a refused kind is a 4xx naming the offending step, the kind, and
 /// the valid set. `ToolKind::parse_ungated` uses serde as the oracle, so this
 /// cannot drift from the enum the executor actually deserialises against — a
 /// second hand-written list would be a second chance to disagree.
-///
-/// `allow_retired` is the escape hatch, passed in (registration reads it from the
-/// environment via [`registration_checks`]) so tests never touch the process env.
-fn validate_tool_kinds_with(yaml: &serde_yaml::Value, allow_retired: bool) -> AppResult<()> {
-    let offenders = collect_tool_kind_offenders(yaml, allow_retired);
+fn validate_tool_kinds(yaml: &serde_yaml::Value) -> AppResult<()> {
+    let offenders = tool_kind_offenders(yaml);
     if offenders.is_empty() {
         return Ok(());
     }
@@ -884,17 +860,6 @@ fn validate_tool_kinds_with(yaml: &serde_yaml::Value, allow_retired: bool) -> Ap
          (noetl/ai-meta#256 — registering an unknown kind used to succeed and fail \
          only at execute, leaving the playbook permanently unexecutable.)",
     )))
-}
-
-/// Every refused `tool.kind`, one entry per (step, kind), for the DSL validator,
-/// with the retired-kind escape hatch passed in. Same walk and same messages as
-/// [`validate_tool_kinds_with`]; this only keeps the items apart instead of joining
-/// them into one message.
-pub(crate) fn tool_kind_offenders_with(
-    yaml: &serde_yaml::Value,
-    allow_retired: bool,
-) -> Vec<ToolKindOffender> {
-    collect_tool_kind_offenders(yaml, allow_retired)
 }
 
 pub(crate) fn validate_subscription_spec(yaml: &serde_yaml::Value) -> AppResult<()> {
@@ -1282,11 +1247,6 @@ fn validate_push_ingress(spec: &serde_yaml::Value) -> AppResult<()> {
 mod tool_kind_validation_tests {
     use super::*;
 
-    /// Env-reading form, for the older tests that predate the escape hatch.
-    fn validate_tool_kinds(yaml: &serde_yaml::Value) -> AppResult<()> {
-        validate_tool_kinds_with(yaml, retired_tool_kinds_allowed())
-    }
-
     fn yaml(src: &str) -> serde_yaml::Value {
         serde_yaml::from_str(src).expect("test yaml parses")
     }
@@ -1456,23 +1416,19 @@ mod tool_kind_validation_tests {
     }
 
     /// product-fix plan #7: a retired kind (no worker executes it) is refused with the
-    /// replacement and the escape hatch named, and admitted when the hatch is set.
+    /// replacement named. There is no override.
     #[test]
-    fn a_retired_kind_is_refused_unless_the_escape_hatch_is_set() {
+    fn a_retired_kind_is_always_refused() {
         let y = yaml("workflow:\n  - step: walk\n    tool:\n      kind: iterator\n");
-        let e = validate_tool_kinds_with(&y, false).unwrap_err();
+        let e = validate_tool_kinds(&y).unwrap_err();
         assert!(matches!(e, AppError::Validation(_)), "{e:?}");
         let e = e.to_string();
         assert!(e.contains("retired") && e.contains("loop:"), "{e}");
-        assert!(
-            e.contains("walk") && e.contains("NOETL_TOOL_KIND_ALLOW_RETIRED=true"),
-            "{e}"
-        );
+        assert!(e.contains("step 'walk'"), "{e}");
+        assert!(!e.contains("accepts it"), "{e}");
         assert!(!e.contains("unknown tool kind"), "{e}");
         let valid = e.split("Valid kinds: ").nth(1).expect("valid set offered");
         assert!(!valid.contains("iterator"), "{valid}");
-
-        assert!(validate_tool_kinds_with(&y, true).is_ok());
 
         // Every retired kind is refused, each naming its replacement.
         for k in noetl_orchestrate_core::playbook::ToolKind::ALL
@@ -1482,17 +1438,16 @@ mod tool_kind_validation_tests {
             let y = yaml(&format!(
                 "workflow:\n  - step: s\n    tool:\n      kind: {k}\n"
             ));
-            let e = validate_tool_kinds_with(&y, false).unwrap_err().to_string();
+            let e = validate_tool_kinds(&y).unwrap_err().to_string();
             assert!(e.contains(k.retirement().unwrap()), "{e}");
-            assert!(validate_tool_kinds_with(&y, true).is_ok(), "{k}");
         }
     }
 
     /// Retired kinds are found in every tool shape registration admits: nested
     /// (label-as-key) pipeline items, top-level `workbook[].tool` (which a
     /// `kind: workbook` step or pipeline item is replaced by at execute), and
-    /// `workbook[].tool` written as a pipeline. Checked through `registration_checks_with`,
-    /// the function `CatalogService::register` runs, with and without the hatch.
+    /// `workbook[].tool` written as a pipeline. Checked through `registration_checks`,
+    /// the function `CatalogService::register` runs.
     #[test]
     fn retired_kinds_are_refused_in_nested_pipelines_and_workbook_tools() {
         let cases: [(&str, &str, &str); 4] = [
@@ -1549,30 +1504,23 @@ mod tool_kind_validation_tests {
         ];
         for (what, src, label) in cases {
             let y = yaml(src);
-            let e = registration_checks_with(&y, "playbook", false)
+            let e = registration_checks(&y, "playbook")
                 .expect_err(what)
                 .to_string();
             assert!(e.contains("retired tool kind(s)"), "{what}: {e}");
             assert!(!e.contains(".."), "{what}: {e}");
             assert!(e.contains(&format!("step '{label}'")), "{what}: {e}");
-            let off = tool_kind_offenders_with(&y, false);
+            let off = tool_kind_offenders(&y);
             assert_eq!(off.len(), 1, "{what}: {off:?}");
             assert_eq!(off[0].step, label, "{what}");
             assert!(
                 matches!(off[0].refusal, ToolKindRefusal::Retired(_)),
                 "{what}"
             );
-            // The hatch admits them, at registration and in the offender list.
-            assert!(
-                registration_checks_with(&y, "playbook", true).is_ok(),
-                "{what}"
-            );
-            assert!(tool_kind_offenders_with(&y, true).is_empty(), "{what}");
         }
     }
 
-    /// The new shapes are walked for unknown kinds too, and the hatch does not
-    /// admit those.
+    /// The new shapes are walked for unknown kinds too.
     #[test]
     fn unknown_kinds_in_nested_pipelines_and_workbook_tools_are_refused() {
         let y = yaml(
@@ -1586,9 +1534,7 @@ mod tool_kind_validation_tests {
              \x20     - fetch:\n\
              \x20         kind: bogus_nested\n",
         );
-        let e = registration_checks_with(&y, "playbook", true)
-            .unwrap_err()
-            .to_string();
+        let e = registration_checks(&y, "playbook").unwrap_err().to_string();
         assert!(
             e.contains("unknown tool kind")
                 && e.contains("step 'fetch' has kind 'bogus_nested'")
@@ -1609,13 +1555,13 @@ mod tool_kind_validation_tests {
              \x20     - name: wb\n\
              \x20       kind: workbook\n",
         );
-        assert!(registration_checks_with(&ok, "playbook", false).is_ok());
+        assert!(registration_checks(&ok, "playbook").is_ok());
     }
 
-    /// The hatch admits retired kinds only: an unknown kind next to a retired one
-    /// is still refused, and the DSL offenders agree with registration.
+    /// An unknown kind next to a retired one: both are refused, the joined message
+    /// takes the unknown-kind framing, and the DSL offenders agree with registration.
     #[test]
-    fn the_escape_hatch_does_not_admit_unknown_kinds() {
+    fn an_unknown_kind_next_to_a_retired_one_refuses_both() {
         let y = yaml(
             "workflow:\n\
              \x20 - step: a\n\
@@ -1625,12 +1571,14 @@ mod tool_kind_validation_tests {
              \x20   tool:\n\
              \x20     kind: totally_bogus_kind\n",
         );
-        let e = validate_tool_kinds_with(&y, true).unwrap_err().to_string();
+        let e = validate_tool_kinds(&y).unwrap_err().to_string();
         assert!(
-            e.contains("totally_bogus_kind") && !e.contains("secrets"),
+            e.contains("unknown tool kind(s)")
+                && e.contains("totally_bogus_kind")
+                && e.contains("step 'a' uses tool kind 'secrets'"),
             "{e}"
         );
-        let off = tool_kind_offenders_with(&y, false);
+        let off = tool_kind_offenders(&y);
         assert_eq!(off.len(), 2);
         assert_eq!(off[0].step, "a");
         assert_eq!(
@@ -1638,9 +1586,7 @@ mod tool_kind_validation_tests {
             ToolKindRefusal::Retired("use a `keychain:` entry")
         );
         assert_eq!(off[1].refusal, ToolKindRefusal::Unknown);
-        let on = tool_kind_offenders_with(&y, true);
-        assert_eq!(on.len(), 1);
-        assert_eq!(on[0].kind, "totally_bogus_kind");
+        assert_eq!(off[1].kind, "totally_bogus_kind");
     }
 
     /// A playbook with no workflow (a Subscription, a resource) is not a step DAG

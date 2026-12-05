@@ -228,16 +228,6 @@ fn validate_input(headers: &HeaderMap, body: &[u8]) -> Result<String, String> {
 ///   today (it runs at execute): a document can register and still be
 ///   unexecutable, and the validator says so.
 pub fn validate_document(kb: &DslKb, content: &str) -> Value {
-    validate_document_with(
-        kb,
-        content,
-        crate::services::catalog::retired_tool_kinds_allowed(),
-    )
-}
-
-/// [`validate_document`] with the retired-kind escape hatch passed in, so tests
-/// never touch the process environment.
-fn validate_document_with(kb: &DslKb, content: &str, allow_retired: bool) -> Value {
     use crate::services::catalog as cat;
     let mut findings: Vec<Value> = Vec::new();
 
@@ -252,7 +242,7 @@ fn validate_document_with(kb: &DslKb, content: &str, allow_retired: bool) -> Val
             ("reject", None, None)
         }
         Ok((yaml, path, kind)) => {
-            let verdict = match cat::registration_checks_with(&yaml, &kind, allow_retired) {
+            let verdict = match cat::registration_checks(&yaml, &kind) {
                 Ok(()) => "accept",
                 Err(_) => "reject",
             };
@@ -261,7 +251,7 @@ fn validate_document_with(kb: &DslKb, content: &str, allow_retired: bool) -> Val
                     findings.push(finding("subscription_spec", e.to_string(), None, None));
                 }
             }
-            for o in cat::tool_kind_offenders_with(&yaml, allow_retired) {
+            for o in cat::tool_kind_offenders(&yaml) {
                 // Gated and retired messages are the registration error's, verbatim.
                 let (rule, msg) = match o.refusal {
                     cat::ToolKindRefusal::Gated(_) => ("gated_tool_kind", o.message),
@@ -579,12 +569,12 @@ mod tests {
             .contains("NOETL_TOOL_KIND_MCP=true"));
     }
 
-    /// product-fix plan #7: a retired kind is an offender with the replacement and the
-    /// escape hatch named, and registration would refuse it.
+    /// product-fix plan #7: a retired kind is an offender with the replacement named,
+    /// and registration always refuses it.
     #[test]
     fn retired_kinds_are_named_per_step_and_reject_registration() {
         let doc = GOOD.replace("kind: python\n    code: \"result = 1\"", "kind: iterator");
-        let r = validate_document_with(kb(ToolKindGates::OFF), &doc, false);
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
         assert_eq!(r["register_verdict"], "reject", "{r}");
         let f = r["findings"].as_array().unwrap();
         let retired = f
@@ -596,13 +586,13 @@ mod tests {
         assert_eq!(
             msg,
             "step 'start' uses tool kind 'iterator', which no worker executes (retired); \
-             use `loop:` on the step. NOETL_TOOL_KIND_ALLOW_RETIRED=true accepts it."
+             use `loop:` on the step."
         );
     }
 
     /// product-fix plan #7: retired kinds hidden in a nested (label-as-key) pipeline
     /// item or in a top-level `workbook[].tool` reached through `kind: workbook` are
-    /// findings too, and the register verdict agrees; the escape hatch admits them.
+    /// findings too, and the register verdict agrees.
     #[test]
     fn retired_kinds_in_nested_pipelines_and_workbook_tools_are_findings() {
         let nested = GOOD.replace(
@@ -632,7 +622,7 @@ mod tests {
             (&workbook, "workbook.load", "gateway"),
             (&workbook_item, "workbook.load", "snowflake_transfer"),
         ] {
-            let r = validate_document_with(kb(ToolKindGates::OFF), doc, false);
+            let r = validate_document(kb(ToolKindGates::OFF), doc);
             assert_eq!(r["register_verdict"], "reject", "{kind}: {r}");
             let f = r["findings"].as_array().unwrap();
             let retired: Vec<&Value> = f
@@ -643,17 +633,12 @@ mod tests {
             assert_eq!(retired[0]["step"], step, "{kind}");
             let msg = retired[0]["message"].as_str().unwrap();
             assert!(
-                msg.contains(&format!("tool kind '{kind}'"))
-                    && msg.contains("NOETL_TOOL_KIND_ALLOW_RETIRED=true"),
+                msg.contains(&format!("tool kind '{kind}'")) && msg.contains("(retired)"),
                 "{msg}"
             );
-
-            let r = validate_document_with(kb(ToolKindGates::OFF), doc, true);
-            assert_eq!(r["register_verdict"], "accept", "{kind}: {r}");
-            assert!(!rules(&r).iter().any(|x| x == "retired_tool_kind"), "{r}");
         }
         let retired_msg = |doc: &str| {
-            let r = validate_document_with(kb(ToolKindGates::OFF), doc, false);
+            let r = validate_document(kb(ToolKindGates::OFF), doc);
             r["findings"]
                 .as_array()
                 .unwrap()

@@ -110,16 +110,6 @@ pub const TOOL_KIND_MCP_ENV: &str = "NOETL_TOOL_KIND_MCP";
 pub const TOOL_KIND_AGENT_ENV: &str = "NOETL_TOOL_KIND_AGENT";
 /// Worker-side flag that registers the agent tool (noetl/worker `AGENT_TOOL_ENV`).
 pub const WORKER_AGENT_TOOL_ENV: &str = "NOETL_WORKER_AGENT_TOOL";
-/// Escape hatch that lets registration admit a retired tool kind (see
-/// [`ToolKind::retirement`]). Strict `== "true"`, read only on the server's admission
-/// paths (registration, `/api/dsl/validate`). It does not make the kind runnable: no
-/// worker registers a tool for it, so the step still fails at execute.
-pub const TOOL_KIND_ALLOW_RETIRED_ENV: &str = "NOETL_TOOL_KIND_ALLOW_RETIRED";
-
-/// Is [`TOOL_KIND_ALLOW_RETIRED_ENV`] set to exactly `"true"` in `get`?
-pub fn retired_tool_kinds_allowed_from(get: impl Fn(&str) -> Option<String>) -> bool {
-    get(TOOL_KIND_ALLOW_RETIRED_ENV).as_deref() == Some("true")
-}
 
 /// Which flag-gated tool kinds this server accepts in an authored playbook.
 ///
@@ -384,9 +374,9 @@ impl ToolKind {
     /// noetl-tools has no `gcs`, `gateway`, `iterator`, `secrets`, `snowflake_transfer`
     /// or `playbooks` tool, so a step using one fails at execute with "Tool not
     /// found". The server therefore refuses them where a playbook is admitted
-    /// (registration, `/api/dsl/validate`) unless [`TOOL_KIND_ALLOW_RETIRED_ENV`] is
-    /// set, and leaves them out of the advertised vocabulary (valid set, schema,
-    /// enabled kinds). product-fix plan #7.
+    /// (registration, `/api/dsl/validate`, `/api/dsl/tools`) with no override, and
+    /// leaves them out of the advertised vocabulary (valid set, schema, enabled
+    /// kinds). product-fix plan #7.
     pub fn retirement(&self) -> Option<&'static str> {
         match self {
             ToolKind::Iterator => Some("use `loop:` on the step"),
@@ -420,13 +410,8 @@ impl ToolKind {
     ///
     /// The one message both registration and `/api/dsl/validate` print for a kind
     /// that exists but is not accepted here: a gated kind whose flag is off, or a
-    /// retired kind while `allow_retired` is false.
-    pub fn admission_error(
-        &self,
-        step: &str,
-        gates: ToolKindGates,
-        allow_retired: bool,
-    ) -> Option<String> {
+    /// retired kind (always refused; no worker registers a tool for it).
+    pub fn admission_error(&self, step: &str, gates: ToolKindGates) -> Option<String> {
         if !gates.allows(self) {
             return Some(format!(
                 "step '{step}' uses tool kind '{self}', which is recognised but disabled on \
@@ -434,13 +419,12 @@ impl ToolKind {
                 self.gate_env().unwrap_or("?")
             ));
         }
-        match self.retirement() {
-            Some(hint) if !allow_retired => Some(format!(
+        self.retirement().map(|hint| {
+            format!(
                 "step '{step}' uses tool kind '{self}', which no worker executes (retired); \
-                 {hint}. {TOOL_KIND_ALLOW_RETIRED_ENV}=true accepts it."
-            )),
-            _ => None,
-        }
+                 {hint}."
+            )
+        })
     }
 
     /// The valid set, sorted, for an error message. Gated-off and retired kinds are
@@ -2254,44 +2238,38 @@ mod tool_kind_tests {
     }
 
     #[test]
-    fn the_admission_error_names_the_replacement_and_the_flag() {
+    fn the_admission_error_always_refuses_a_retired_kind_with_its_replacement() {
         let e = ToolKind::Iterator
-            .admission_error("x", ToolKindGates::OFF, false)
+            .admission_error("x", ToolKindGates::OFF)
             .expect("refused");
         assert_eq!(
             e,
             "step 'x' uses tool kind 'iterator', which no worker executes (retired); \
-             use `loop:` on the step. NOETL_TOOL_KIND_ALLOW_RETIRED=true accepts it."
+             use `loop:` on the step."
         );
         for k in ToolKind::ALL.iter().filter(|k| k.is_retired()) {
-            let e = k.admission_error("s", ToolKindGates::OFF, false).unwrap();
-            assert!(e.contains(k.retirement().unwrap()), "{e}");
-            assert!(e.contains(TOOL_KIND_ALLOW_RETIRED_ENV), "{e}");
-            assert_eq!(k.admission_error("s", ToolKindGates::OFF, true), None);
+            for gates in [ToolKindGates::OFF, ToolKindGates::ALL_ON] {
+                let e = k.admission_error("s", gates).expect("retired kind refused");
+                assert!(e.contains(k.retirement().unwrap()), "{e}");
+                assert!(!e.contains("accepts it"), "{e}");
+            }
         }
+        let gcs = ToolKind::Gcs
+            .admission_error("s", ToolKindGates::OFF)
+            .unwrap();
+        assert!(
+            gcs.contains("no worker implements it; no direct replacement"),
+            "{gcs}"
+        );
         // A live kind is admitted; a gated-off kind names its gate, not retirement.
         assert_eq!(
-            ToolKind::Http.admission_error("s", ToolKindGates::OFF, false),
+            ToolKind::Http.admission_error("s", ToolKindGates::OFF),
             None
         );
         let gated = ToolKind::Mcp
-            .admission_error("s", ToolKindGates::OFF, true)
+            .admission_error("s", ToolKindGates::OFF)
             .unwrap();
         assert!(gated.contains("NOETL_TOOL_KIND_MCP=true") && !gated.contains("retired"));
-    }
-
-    #[test]
-    fn the_retired_escape_hatch_is_strict() {
-        assert!(!retired_tool_kinds_allowed_from(|_| None));
-        for v in ["1", "TRUE", "yes", " true", ""] {
-            assert!(
-                !retired_tool_kinds_allowed_from(|_| Some(v.to_string())),
-                "{v:?}"
-            );
-        }
-        assert!(retired_tool_kinds_allowed_from(|k| (k
-            == TOOL_KIND_ALLOW_RETIRED_ENV)
-            .then(|| "true".into())));
     }
 
     /// The two gates are independent: opening `mcp` must not open `agent`. This is

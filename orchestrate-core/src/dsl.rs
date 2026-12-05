@@ -57,7 +57,7 @@ pub struct ToolKindEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_env: Option<&'static str>,
     /// Should an author use it: the gate is open and the kind is not retired?
-    /// Matches what registration admits with no escape hatch set.
+    /// Matches exactly what registration admits.
     pub enabled: bool,
     /// No worker executes this kind; registration refuses it (product-fix plan #7).
     pub retired: bool,
@@ -665,7 +665,7 @@ mod tests {
                 assert_eq!(
                     k.enabled,
                     ToolKind::parse_with(&k.name, gates)
-                        .is_some_and(|t| t.admission_error("s", gates, false).is_none()),
+                        .is_some_and(|t| t.admission_error("s", gates).is_none()),
                     "{} under {gates:?}",
                     k.name
                 );
