@@ -99,6 +99,9 @@ pub struct Task {
     /// Bumped on every change; the durable store keeps only the newest revision.
     #[serde(skip)]
     pub rev: u64,
+    /// Held back from claims until its submit is durable ([`Board::submit_held`]).
+    #[serde(skip)]
+    pub held: bool,
 }
 
 /// A task as the durable store keeps it: everything but the callback token.
@@ -162,6 +165,8 @@ impl From<Stored> for Task {
             ended_ms: s.ended_ms,
             reply: None,
             rev: s.rev,
+            // A stored row was durable, so it is claimable again.
+            held: false,
         }
     }
 }
@@ -259,7 +264,17 @@ impl Board {
         }
     }
 
+    /// Queue a task that is claimable at once (no durable store to wait for).
     pub fn submit(&mut self, t: NewTask, now: i64) -> Result<String, BoardError> {
+        let id = self.submit_held(t, now)?;
+        self.unhold(&id);
+        Ok(id)
+    }
+
+    /// Queue a task but hold it back from claims until [`Board::unhold`]: the submit
+    /// handler unholds it only once its row is durable, so a task whose write fails is
+    /// never handed to the target. It counts against the inbox limits while held.
+    pub fn submit_held(&mut self, t: NewTask, now: i64) -> Result<String, BoardError> {
         if t.playbook.path.is_empty()
             || t.playbook.path.len() > 512
             || t.playbook.path.contains("..")
@@ -319,6 +334,7 @@ impl Board {
                 ended_ms: None,
                 reply: t.reply,
                 rev: 1,
+                held: true,
             },
         );
         self.changed.insert(id.clone());
@@ -340,7 +356,7 @@ impl Board {
             };
             let free =
                 t.state == State::Queued || (t.state == State::Claimed && t.lease_until_ms <= now);
-            if !free || now >= t.deadline_ms {
+            if t.held || !free || now >= t.deadline_ms {
                 continue;
             }
             let claim = new_id("claim");
@@ -368,7 +384,8 @@ impl Board {
         let t = self.tasks.get_mut(task_id)?;
         let free =
             t.state == State::Queued || (t.state == State::Claimed && t.lease_until_ms <= now);
-        if t.to != instance || !free || now >= t.deadline_ms {
+        // A held task (its submit is not durable yet) is never pushed either.
+        if t.held || t.to != instance || !free || now >= t.deadline_ms {
             return None;
         }
         let claim = new_id("claim");
@@ -410,7 +427,8 @@ impl Board {
     pub fn has_work(&self, instance: &str, now: i64) -> bool {
         self.inbox.get(instance).is_some_and(|q| {
             q.iter().filter_map(|id| self.tasks.get(id)).any(|t| {
-                now < t.deadline_ms
+                !t.held
+                    && now < t.deadline_ms
                     && (t.state == State::Queued
                         || (t.state == State::Claimed && t.lease_until_ms <= now))
             })
@@ -538,7 +556,26 @@ impl Board {
         self.removed.extend(c.removed.iter().cloned());
     }
 
-    /// Forget a task outright (a submit whose write failed). Not recorded as a change.
+    /// Make a held task claimable. False when it is no longer on the board.
+    pub fn unhold(&mut self, task_id: &str) -> bool {
+        match self.tasks.get_mut(task_id) {
+            Some(t) => {
+                t.held = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Does this task still have a change no write has stored? After a flush has run
+    /// (flushes are serialised), false means its newest revision is durable.
+    pub fn needs_write(&self, task_id: &str) -> bool {
+        self.changed.contains(task_id)
+    }
+
+    /// Forget a task outright (a submit whose write failed). Recorded as a delete, so a row
+    /// a write did land (an acknowledgement lost after commit) is removed with the next
+    /// write rather than coming back as an orphan after a restart.
     pub fn discard(&mut self, task_id: &str) {
         if let Some(t) = self.tasks.remove(task_id) {
             if let Some(q) = self.inbox.get_mut(&t.to) {
@@ -546,6 +583,19 @@ impl Board {
             }
         }
         self.changed.remove(task_id);
+        self.removed.insert(task_id.to_string());
+    }
+
+    /// Drop the change tracking without building rows: with no durable store nobody takes
+    /// the changes, and the pruned ids would otherwise pile up for the life of the process.
+    pub fn clear_changes(&mut self) {
+        self.changed.clear();
+        self.removed.clear();
+    }
+
+    /// How many ids are waiting for a write (changed plus removed). For tests and metrics.
+    pub fn pending_changes(&self) -> usize {
+        self.changed.len() + self.removed.len()
     }
 
     /// Rebuild the working set from the store at start. Tasks already on the board win;
@@ -805,11 +855,88 @@ mod tests {
     }
 
     #[test]
-    fn discard_drops_a_task_without_a_change() {
+    fn discard_drops_a_task_and_records_its_delete() {
         let mut b = Board::new(1000);
         let t = new(&mut b, 0);
         b.discard(&t);
-        assert!(b.take_changes().is_empty());
+        let ch = b.take_changes();
+        assert!(ch.upserts.is_empty(), "nothing to upsert");
+        assert_eq!(
+            ch.removed,
+            vec![t],
+            "a row a lost-ack write landed is deleted"
+        );
         assert!(b.claim(B, 1, 1).is_empty());
+    }
+
+    fn held(b: &mut Board, now: i64) -> String {
+        b.submit_held(
+            NewTask {
+                from: A.into(),
+                to: B.into(),
+                playbook: PlaybookRef {
+                    path: "playbooks/x".into(),
+                    sha256: None,
+                },
+                payload: json!({}),
+                deadline_ms: None,
+                reply: None,
+            },
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_held_task_is_not_claimable_until_unheld() {
+        let mut b = Board::new(1000);
+        let t = held(&mut b, 0);
+        assert!(!b.has_work(B, 1), "held: no wake-up");
+        assert!(b.claim(B, 4, 1).is_empty(), "held: not claimable");
+        assert!(b.needs_write(&t), "its row is not written yet");
+        let ch = b.take_changes();
+        assert_eq!(ch.upserts.len(), 1, "but its row is written");
+        assert!(!b.needs_write(&t));
+        assert!(b.unhold(&t));
+        assert!(b.has_work(B, 2));
+        assert_eq!(b.claim(B, 4, 2).len(), 1);
+    }
+
+    #[test]
+    fn a_held_task_counts_against_the_inbox_limit() {
+        let mut b = Board::new(1000);
+        for _ in 0..MAX_QUEUED_PER_TARGET {
+            held(&mut b, 0);
+        }
+        let over = b.submit_held(
+            NewTask {
+                from: A.into(),
+                to: B.into(),
+                playbook: PlaybookRef {
+                    path: "playbooks/x".into(),
+                    sha256: None,
+                },
+                payload: json!({}),
+                deadline_ms: None,
+                reply: None,
+            },
+            0,
+        );
+        assert_eq!(over.unwrap_err().status, 429);
+    }
+
+    #[test]
+    fn clear_changes_bounds_tracking_without_a_store() {
+        let mut b = Board::new(1000);
+        for i in 0..100 {
+            let t = new(&mut b, i);
+            let c = b.claim(B, 1, i);
+            b.complete(B, &t, &c[0].claim_id, Ok(json!(1)), i).unwrap();
+        }
+        b.prune(100 + KEEP_DONE_MS);
+        assert!(b.pending_changes() >= 100, "pruned ids were tracked");
+        b.clear_changes();
+        assert_eq!(b.pending_changes(), 0);
+        assert!(b.take_changes().is_empty());
     }
 }

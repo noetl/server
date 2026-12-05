@@ -118,6 +118,9 @@ pub struct InstanceState {
     pub enrollments: Option<Arc<dyn enroll::EnrollStore>>,
     /// Push delivery: the origins a push may reach. `None` = push off.
     pub push: Option<CallbackPolicy>,
+    /// Serialises [`InstanceState::flush`]: take, write and put-back run as one step, so
+    /// a flush that finds nothing to take knows every earlier write has finished.
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl InstanceState {
@@ -139,6 +142,7 @@ impl InstanceState {
             clock: Arc::new(now_ms),
             store: None,
             enrollments: None,
+            flush_lock: Arc::default(),
             push: None,
         }
     }
@@ -221,30 +225,50 @@ impl InstanceState {
     /// Write the board's changes through to the durable store. True when there is no store,
     /// nothing changed, or the write landed; on failure the changes are kept for the next
     /// write.
+    ///
+    /// Flushes are serialised. Without that, one flush could take a task's change and still
+    /// be writing it when a second flush found nothing to take and reported success, so a
+    /// submit was acknowledged before (or without) its row being stored. Holding the lock
+    /// across take, write and put-back means: when a flush returns, every change taken
+    /// before it is either stored or back on the board ([`Board::needs_write`]).
     pub async fn flush(&self) -> bool {
+        self.flush_then(|_| ()).await.0
+    }
+
+    /// [`InstanceState::flush`], then `after` on the board while the flush lock is still
+    /// held, so no other write can take or put back a change in between. The submit handler
+    /// uses it to decide, per task, whether its row is durable.
+    pub async fn flush_then<R>(&self, after: impl FnOnce(&mut Board) -> R) -> (bool, R) {
         let Some(store) = self.store.clone() else {
-            return true;
+            // Nobody takes the changes without a store: drop them so they cannot pile up.
+            let mut board = self.board.lock().unwrap_or_else(|p| p.into_inner());
+            board.clear_changes();
+            return (true, after(&mut board));
         };
+        let _serial = self.flush_lock.lock().await;
         let changes = self
             .board
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take_changes();
-        if changes.is_empty() {
-            return true;
-        }
-        match store.write(&changes).await {
-            Ok(()) => true,
-            Err(e) => {
-                crate::metrics::record_instance("store_failed");
-                tracing::warn!(error = %e, "instance task store write failed; retrying with the next write");
-                self.board
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .retry_changes(&changes);
-                false
+        let ok = if changes.is_empty() {
+            true
+        } else {
+            match store.write(&changes).await {
+                Ok(()) => true,
+                Err(e) => {
+                    crate::metrics::record_instance("store_failed");
+                    tracing::warn!(error = %e, "instance task store write failed; retrying with the next write");
+                    self.board
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .retry_changes(&changes);
+                    false
+                }
             }
-        }
+        };
+        let r = after(&mut self.board.lock().unwrap_or_else(|p| p.into_inner()));
+        (ok, r)
     }
 
     /// Rebuild the board from the durable store. Returns how many tasks came back.
@@ -637,17 +661,22 @@ async fn submit(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
         },
     };
     let token = reply.as_ref().map(|(_, t)| t.clone());
-    let submitted = s.board.lock().unwrap_or_else(|p| p.into_inner()).submit(
-        NewTask {
-            from: a.instance_id.clone(),
-            to: to.clone(),
-            playbook: b.playbook.clone(),
-            payload: b.payload,
-            deadline_ms: b.deadline_ms,
-            reply,
-        },
-        now,
-    );
+    // Held: not claimable until its row is durable (or at once, with no store).
+    let submitted = s
+        .board
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .submit_held(
+            NewTask {
+                from: a.instance_id.clone(),
+                to: to.clone(),
+                playbook: b.playbook.clone(),
+                payload: b.payload,
+                deadline_ms: b.deadline_ms,
+                reply,
+            },
+            now,
+        );
     let task_id = match submitted {
         Ok(id) => id,
         Err(e) => {
@@ -657,12 +686,23 @@ async fn submit(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
             )
         }
     };
-    if !s.flush().await {
-        // Not durable, so not accepted: drop it and let the submitter retry.
-        s.board
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .discard(&task_id);
+    // Per task, not per write: a concurrent flush may have stored this row already (then
+    // ours finds nothing to take), or ours may fail on someone else's row after this one
+    // landed. So ask the board, per task, once our flush has run.
+    // The check runs under the flush lock, so no other write is in flight when it looks.
+    let (_, durable) = s
+        .flush_then(|board| {
+            if board.needs_write(&task_id) {
+                // Not durable, so not accepted. It was never claimable; drop it and record
+                // a delete, in case a write landed but its acknowledgement was lost.
+                board.discard(&task_id);
+                false
+            } else {
+                board.unhold(&task_id)
+            }
+        })
+        .await;
+    if !durable {
         return refused(
             StatusCode::SERVICE_UNAVAILABLE,
             "the task could not be stored; retry".into(),
@@ -816,6 +856,21 @@ async fn status(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
         Ok(t) => Json(t.view()).into_response(),
         Err(e) => error(StatusCode::NOT_FOUND, e.reason),
     }
+}
+
+/// `NOETL_INSTANCE_STORE` asked for durability the server cannot give. Starting anyway would
+/// accept tasks that a restart loses (and hide the tasks already stored), so refuse to start.
+fn store_startup_failed(why: &str) -> ! {
+    tracing::error!(
+        error = %why,
+        "instance inbox: {}=postgres is set but the durable store is unavailable; refusing to start (unset it to run the inbox in memory)",
+        store::STORE_ENV
+    );
+    eprintln!(
+        "noetl-server: {}: {why}; refusing to start (unset it to run the instance inbox in memory)",
+        store::STORE_ENV
+    );
+    std::process::exit(1)
 }
 
 /// The signed instance routes. Their own authentication; see the module docs.
@@ -985,30 +1040,29 @@ pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState
         return (Router::new(), Router::new(), None);
     }
     let mut state = InstanceState::from_env();
-    if store::postgres_store_enabled() {
+    let mode = match store::store_mode(std::env::var(store::STORE_ENV).ok().as_deref()) {
+        Ok(m) => m,
+        Err(e) => store_startup_failed(&e),
+    };
+    if mode == store::StoreMode::Postgres {
         let pool = pool.clone();
         let opened = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(store::PgTaskStore::new(pool))
         });
-        match opened {
-            Ok(st) => {
-                state.store = Some(Arc::new(st));
-                let s2 = state.clone();
-                match tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(s2.restore())
-                }) {
-                    Ok(n) => tracing::info!(
-                        restored = n,
-                        "instance inbox: durable (noetl.instance_tasks)"
-                    ),
-                    Err(e) => {
-                        tracing::error!(error = %e, "instance inbox: could not read noetl.instance_tasks; starting empty, writes continue")
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "instance inbox: NOETL_INSTANCE_STORE=postgres but the table could not be prepared; the inbox is IN MEMORY")
-            }
+        let st = match opened {
+            Ok(st) => st,
+            Err(e) => store_startup_failed(&format!("the table could not be prepared: {e}")),
+        };
+        state.store = Some(Arc::new(st));
+        let s2 = state.clone();
+        match tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(s2.restore())
+        }) {
+            Ok(n) => tracing::info!(
+                restored = n,
+                "instance inbox: durable (noetl.instance_tasks)"
+            ),
+            Err(e) => store_startup_failed(&format!("noetl.instance_tasks could not be read: {e}")),
         }
     }
     if state.gate.enroll {
@@ -1018,10 +1072,11 @@ pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState
                 tokio::runtime::Handle::current().block_on(enroll::PgEnroll::new(pool))
             }) {
                 Ok(p) => Arc::new(p),
-                Err(e) => {
-                    tracing::error!(error = %e, "instance enrollment: tables could not be prepared; enrollments are IN MEMORY");
-                    Arc::new(enroll::MemEnroll::default())
-                }
+                // Same rule as the task store: postgres was asked for, so no silent
+                // fall-back to memory (enrolled ids would vanish on the next restart).
+                Err(e) => store_startup_failed(&format!(
+                    "the enrollment tables could not be prepared: {e}"
+                )),
             }
         } else {
             Arc::new(enroll::MemEnroll::default())

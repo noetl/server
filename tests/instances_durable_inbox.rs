@@ -2,17 +2,18 @@
 //! written through to a store and rebuilt from it, so a control-plane restart loses no queued
 //! task, keeps a claim valid, and keeps a finished result readable. Exercised against the real
 //! router on a TCP port with [`MemStore`], which has the Postgres store's contract (rev guard,
-//! deletes). `instances_durable_inbox_pg` covers the same flow on a real Postgres when
-//! `NOETL_TEST_PG_URL` is set.
+//! deletes). The Postgres SQL itself (`PgTaskStore`) is not exercised here; it needs a
+//! database, which this suite does not have.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use noetl_server::instances::gate::{payload, Gate, Trust};
 use noetl_server::instances::identity::InstanceKey;
 use noetl_server::instances::registry::Registry;
 use noetl_server::instances::store::{MemStore, TaskStore};
-use noetl_server::instances::tasks::Board;
+use noetl_server::instances::tasks::{Board, Changes, NewTask, PlaybookRef, Stored};
 use noetl_server::instances::{admin_routes_for, routes_for, InstanceState};
 use serde_json::{json, Value};
 
@@ -172,7 +173,6 @@ async fn a_restart_keeps_queued_and_claimed_tasks_and_results() {
         v.get("claim_id").is_none(),
         "the submitter never sees the claim id"
     );
-    let _ = cp2.state.clone();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -204,4 +204,331 @@ async fn a_submit_that_cannot_be_stored_is_refused_and_not_queued() {
         "nothing half-accepted"
     );
     assert!(store.load().await.unwrap().is_empty());
+}
+
+/// A store whose writes can be slowed, held at a gate, made to fail, or made to "lose the
+/// acknowledgement" (write the rows, then report failure), on top of [`MemStore`].
+#[derive(Default)]
+struct TestStore {
+    inner: MemStore,
+    calls: AtomicUsize,
+    /// Each write sleeps this long first.
+    delay_ms: AtomicU64,
+    /// The first write waits for this before it finishes.
+    gate: Option<Arc<tokio::sync::Notify>>,
+    /// Fail the next N writes without storing anything.
+    fail_next: AtomicUsize,
+    /// Store the rows of the next N writes, then report failure.
+    lose_ack_next: AtomicUsize,
+}
+
+fn take_one(n: &AtomicUsize) -> bool {
+    let mut cur = n.load(Ordering::SeqCst);
+    while cur > 0 {
+        match n.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
+    false
+}
+
+#[async_trait::async_trait]
+impl TaskStore for TestStore {
+    async fn write(&self, changes: &Changes) -> Result<(), String> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let d = self.delay_ms.load(Ordering::SeqCst);
+        if d > 0 {
+            tokio::time::sleep(Duration::from_millis(d)).await;
+        }
+        if call == 0 {
+            if let Some(g) = &self.gate {
+                g.notified().await;
+            }
+        }
+        if take_one(&self.fail_next) {
+            return Err("injected store failure".into());
+        }
+        if take_one(&self.lose_ack_next) {
+            self.inner.write(changes).await?;
+            return Err("injected lost acknowledgement".into());
+        }
+        self.inner.write(changes).await
+    }
+
+    async fn load(&self) -> Result<Vec<Stored>, String> {
+        self.inner.load().await
+    }
+}
+
+fn submit_body(b: &InstanceKey) -> Value {
+    json!({"target": {"instance_id": b.id()}, "playbook": {"path": "edge/hello"}, "payload": {}})
+}
+
+fn task_count(v: &Value) -> usize {
+    v["tasks"].as_array().map(|a| a.len()).unwrap_or(usize::MAX)
+}
+
+/// Finding 1: while a submit's write is in flight its task is not claimable, so a write that
+/// then fails can never have been handed to the target (a new claim and an armed long poll
+/// both come back empty).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_is_not_claimable_while_its_failing_write_is_in_flight() {
+    let (sa, sb) = ([34u8; 32], [35u8; 32]);
+    let a = InstanceKey::from_seed(sa);
+    let b = InstanceKey::from_seed(sb);
+    let store: Arc<TestStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let cp = Arc::new(start(&[&a, &b], store.clone(), clock).await);
+    cp.register(&a, false).await;
+    cp.register(&b, true).await;
+
+    // B is long-polling before the submit arrives.
+    let cpp = cp.clone();
+    let poller = tokio::spawn(async move {
+        let bk = InstanceKey::from_seed(sb);
+        cpp.call(
+            &bk,
+            "/api/instances/inbox",
+            "inbox.claim",
+            json!({"max": 4, "wait_ms": 1500}),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    store.delay_ms.store(600, Ordering::SeqCst);
+    store.fail_next.store(1, Ordering::SeqCst);
+    let cps = cp.clone();
+    let submit = tokio::spawn(async move {
+        let (ak, bk) = (InstanceKey::from_seed(sa), InstanceKey::from_seed(sb));
+        cps.call(
+            &ak,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            submit_body(&bk),
+        )
+        .await
+    });
+    // Mid-write: a fresh claim must not see the task.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, v) = cp
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+        .await;
+    assert_eq!(task_count(&v), 0, "claimed mid-write: {v}");
+
+    let (s, v) = submit.await.unwrap();
+    assert_eq!(s, 503, "{v}");
+    store.delay_ms.store(0, Ordering::SeqCst);
+    let (_, v) = poller.await.unwrap();
+    assert_eq!(task_count(&v), 0, "the long poll got it: {v}");
+    assert!(cp.state.flush().await);
+    assert!(store.load().await.unwrap().is_empty(), "no row left behind");
+}
+
+/// Finding 1, orphans: a write that lands but whose acknowledgement is lost refuses the
+/// submit, and the row is deleted by the next write, so a restart does not bring back a task
+/// the submitter was told to retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_submit_leaves_no_orphan_row_across_a_restart() {
+    let a = InstanceKey::from_seed([36; 32]);
+    let b = InstanceKey::from_seed([37; 32]);
+    let store: Arc<TestStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let cp1 = start(&[&a, &b], store.clone(), clock.clone()).await;
+    cp1.register(&a, false).await;
+    cp1.register(&b, true).await;
+    store.lose_ack_next.store(1, Ordering::SeqCst);
+    let (s, v) = cp1
+        .call(
+            &a,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            submit_body(&b),
+        )
+        .await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(
+        store.load().await.unwrap().len(),
+        1,
+        "the lost-ack write did land"
+    );
+    assert!(cp1.state.flush().await, "the next write carries the delete");
+    assert!(store.load().await.unwrap().is_empty());
+
+    let cp2 = start(&[&a, &b], store.clone(), clock).await;
+    cp2.register(&a, false).await;
+    cp2.register(&b, true).await;
+    let (_, v) = cp2
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+        .await;
+    assert_eq!(task_count(&v), 0, "orphan came back: {v}");
+}
+
+fn bare_state() -> InstanceState {
+    InstanceState::new(
+        Gate::new(Trust::Allowlist(Default::default()), AUDIENCE, 120_000),
+        Registry::new(60_000, 100),
+        Board::new(30_000),
+    )
+}
+
+fn held_task(state: &InstanceState, to: &str) -> String {
+    state
+        .board
+        .lock()
+        .unwrap()
+        .submit_held(
+            NewTask {
+                from: "ni-0000000000000000000000000000000a".into(),
+                to: to.into(),
+                playbook: PlaybookRef {
+                    path: "edge/hello".into(),
+                    sha256: None,
+                },
+                payload: json!({}),
+                deadline_ms: None,
+                reply: None,
+            },
+            noetl_server::instances::now_ms(),
+        )
+        .unwrap()
+}
+
+/// Finding 2: a flush that finds nothing to take while another flush is still writing (and
+/// then fails) must not report success. Flushes are serialised, so the second one waits,
+/// writes the put-back changes, and only then returns, with the rows really stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_concurrent_flush_does_not_confirm_a_write_still_in_flight() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(TestStore {
+        gate: Some(gate.clone()),
+        fail_next: AtomicUsize::new(1),
+        ..Default::default()
+    });
+    let mut state = bare_state();
+    state.store = Some(store.clone());
+    let to = "ni-0000000000000000000000000000000b";
+    let t1 = held_task(&state, to);
+    let t2 = held_task(&state, to);
+
+    // Flush 1 takes both changes and blocks in its write.
+    let s1 = state.clone();
+    let f1 = tokio::spawn(async move { s1.flush().await });
+    while store.calls.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Flush 2 has nothing to take; it must still wait for flush 1.
+    let s2 = state.clone();
+    let (t1c, t2c) = (t1.clone(), t2.clone());
+    let f2 = tokio::spawn(async move {
+        s2.flush_then(|b| (b.needs_write(&t1c), b.needs_write(&t2c)))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !f2.is_finished(),
+        "flush 2 confirmed while flush 1 was still writing"
+    );
+
+    // Flush 1's write fails: its changes go back, and flush 2 writes them.
+    gate.notify_one();
+    assert!(!f1.await.unwrap());
+    let (ok, pending) = f2.await.unwrap();
+    assert!(ok);
+    assert_eq!(
+        pending,
+        (false, false),
+        "both rows durable when flush 2 returns"
+    );
+    let mut ids: Vec<String> = store
+        .load()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.task_id)
+        .collect();
+    ids.sort();
+    let mut want = vec![t1, t2];
+    want.sort();
+    assert_eq!(ids, want);
+}
+
+/// Finding 2, end to end: submits whose writes overlap are each acknowledged only once their
+/// own row is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_submits_are_acknowledged_only_once_stored() {
+    let (sa, sb) = ([38u8; 32], [39u8; 32]);
+    let a = InstanceKey::from_seed(sa);
+    let b = InstanceKey::from_seed(sb);
+    let store: Arc<TestStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let cp = Arc::new(start(&[&a, &b], store.clone(), clock).await);
+    cp.register(&a, false).await;
+    cp.register(&b, true).await;
+    store.delay_ms.store(150, Ordering::SeqCst);
+    // The first two writes fail, so some flushes put changes back for a later one.
+    store.fail_next.store(2, Ordering::SeqCst);
+    let mut hs = Vec::new();
+    for _ in 0..6 {
+        let cp = cp.clone();
+        hs.push(tokio::spawn(async move {
+            let (ak, bk) = (InstanceKey::from_seed(sa), InstanceKey::from_seed(sb));
+            cp.call(
+                &ak,
+                "/api/instances/tasks/submit",
+                "task.submit",
+                submit_body(&bk),
+            )
+            .await
+        }));
+    }
+    let mut accepted = 0;
+    for h in hs {
+        let (s, v) = h.await.unwrap();
+        match s {
+            202 => {
+                accepted += 1;
+                let id = v["task_id"].as_str().unwrap();
+                assert!(
+                    store.load().await.unwrap().iter().any(|r| r.task_id == id),
+                    "{id} acknowledged but not stored"
+                );
+            }
+            503 => {}
+            other => panic!("unexpected {other}: {v}"),
+        }
+    }
+    assert!(accepted > 0, "some submits went through");
+    // Everything acknowledged is claimable; nothing refused is.
+    store.delay_ms.store(0, Ordering::SeqCst);
+    assert!(cp.state.flush().await);
+    let (_, v) = cp
+        .call(
+            &b,
+            "/api/instances/inbox",
+            "inbox.claim",
+            json!({"max": 16}),
+        )
+        .await;
+    assert_eq!(task_count(&v), accepted, "{v}");
+    assert_eq!(
+        store.load().await.unwrap().len(),
+        accepted,
+        "no orphan rows"
+    );
+}
+
+/// Finding 3: with no store, the change tracking is dropped on every flush rather than
+/// growing with every task ever pruned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_store_change_tracking_stays_bounded() {
+    let state = bare_state();
+    let to = "ni-0000000000000000000000000000000b";
+    for _ in 0..50 {
+        held_task(&state, to);
+    }
+    assert!(state.board.lock().unwrap().pending_changes() >= 50);
+    assert!(state.flush().await);
+    assert_eq!(state.board.lock().unwrap().pending_changes(), 0);
 }
