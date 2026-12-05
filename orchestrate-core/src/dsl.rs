@@ -361,7 +361,7 @@ pub fn manifest(gates: ToolKindGates) -> Value {
         "executable": "not_reported",
         "executable_note": "enabled_tool_kinds is the default admission/advertised set: \
                             live kinds whose feature gate (if any) is on; retired kinds are \
-                            excluded and refused at registration by default. Execution \
+                            excluded and always refused at registration. Execution \
                             decoding still accepts retired variants. Which kinds a live worker \
                             can execute is reported by workers (RFC dsl-knowledge-base Phase 3) and is not \
                             known to this process.",

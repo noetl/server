@@ -791,12 +791,12 @@ pub(crate) struct ToolKindOffender {
 /// override (product-fix plan #7).
 pub(crate) fn tool_kind_offenders(yaml: &serde_yaml::Value) -> Vec<ToolKindOffender> {
     use noetl_orchestrate_core::playbook::{ToolKind, ToolKindGates};
-    let Some(workflow) = yaml.get("workflow") else {
-        return Vec::new();
-    };
     let gates = ToolKindGates::current();
     let mut found = Vec::new();
-    collect_tool_kinds(workflow, None, &mut found);
+    // A playbook need not have a `workflow:` to carry `workbook[]` tools.
+    if let Some(workflow) = yaml.get("workflow") {
+        collect_tool_kinds(workflow, None, &mut found);
+    }
     collect_workbook_tool_kinds(yaml, &mut found);
     let mut out: Vec<ToolKindOffender> = found
         .into_iter()
@@ -1518,6 +1518,24 @@ mod tool_kind_validation_tests {
                 "{what}"
             );
         }
+    }
+
+    /// `workflow:` is optional at registration; `workbook[]` tools are still walked.
+    #[test]
+    fn workbook_only_playbooks_are_checked_too() {
+        let y = yaml(
+            "workbook:\n\
+             \x20 - name: load\n\
+             \x20   tool:\n\
+             \x20     kind: iterator\n",
+        );
+        let e = registration_checks(&y, "playbook").unwrap_err().to_string();
+        assert!(
+            e.contains("retired tool kind") && e.contains("step 'workbook.load'"),
+            "{e}"
+        );
+        let ok = yaml("workbook:\n  - name: load\n    tool:\n      kind: python\n");
+        assert!(registration_checks(&ok, "playbook").is_ok());
     }
 
     /// The new shapes are walked for unknown kinds too.
