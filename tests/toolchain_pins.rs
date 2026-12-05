@@ -31,5 +31,6 @@ fn only_the_playbook_wasm_pin_names_the_wasm32_target() {
         !include_str!("../rust-toolchain.toml").contains("wasm32"),
         "the root toolchain must not provision wasm32 for every build"
     );
-    assert!(include_str!("../plugins/playbook-wasm/rust-toolchain.toml").contains("wasm32-unknown-unknown"));
+    assert!(include_str!("../plugins/playbook-wasm/rust-toolchain.toml")
+        .contains("wasm32-unknown-unknown"));
 }
