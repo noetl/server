@@ -259,7 +259,36 @@ pub struct StepInfo {
     /// Per-frame progress, keyed by frame index.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cursor_frames: std::collections::BTreeMap<i64, CursorFrame>,
+    /// `(max_rows, row_concurrency)` resolved once at cursor-loop entry and
+    /// carried on the `step.enter` context under [`CURSOR_FRAME_LIMITS_KEY`]
+    /// (written only by the orchestrator), so templated frame limits keep the value
+    /// they rendered to against the entry context (transition `args`, arc
+    /// `set`) on every later drive pass (noetl/server#617). `None` for a
+    /// `step.enter` written before these keys existed.
+    ///
+    /// The orchestrator writes the key only when a frame limit is a template,
+    /// so for every literal-limit loop this stays `None` and is not serialised:
+    /// its `StepInfo` JSON and `canonical_state_digest` are byte-identical to
+    /// a build without the field (`cursor_frame_limits_never_move_the_digest`).
+    /// For a templated-limit loop it is serialised, so the serialised
+    /// `WorkflowState` handed to the orchestrate plugin and snapshot restores
+    /// keep the entry-resolved limits; a refold from the WAL rebuilds the same
+    /// value, so the digest still matches the live state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_frame_limits: Option<(i64, usize)>,
 }
+
+/// The `step.enter` context key carrying a cursor loop's entry-resolved frame
+/// limits, `{"max_rows": N, "row_concurrency": M}` (noetl/server#617).
+///
+/// The cursor `step.enter` context starts from the transition's `next[].args`,
+/// so any key in it can be user-supplied. This one is owned by the
+/// orchestrator: it removes a user-supplied value under this name before
+/// writing its own (only for templated limits), and the fold reads frame
+/// limits from nowhere else. User args named `__frame_max_rows` /
+/// `__frame_row_concurrency` are therefore ignored and cannot replace a
+/// loop's limits or move its digest (review r5).
+pub(crate) const CURSOR_FRAME_LIMITS_KEY: &str = "__cursor_frame_limits";
 
 /// Per-frame progress of a `mode: cursor` loop (noetl/ai-meta#100).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -301,6 +330,7 @@ impl StepInfo {
             cursor_issued: std::collections::HashMap::new(),
             cursor_completed: std::collections::BTreeSet::new(),
             cursor_frames: std::collections::BTreeMap::new(),
+            cursor_frame_limits: None,
         }
     }
 
@@ -667,6 +697,27 @@ impl WorkflowState {
                         step.cursor_issued.clear();
                         step.cursor_completed.clear();
                         step.cursor_frames.clear();
+                        // noetl/server#617: the frame limits resolved at
+                        // entry (same dual-shape read). Read only from the
+                        // orchestrator-owned key, never from user-named
+                        // `next[].args` keys such as `__frame_max_rows`
+                        // (review r5); see `CURSOR_FRAME_LIMITS_KEY`.
+                        let limits = event
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.get("context"))
+                            .and_then(|c| c.get(CURSOR_FRAME_LIMITS_KEY))
+                            .or_else(|| {
+                                event
+                                    .context
+                                    .as_ref()
+                                    .and_then(|c| c.get(CURSOR_FRAME_LIMITS_KEY))
+                            });
+                        let limit =
+                            |key: &str| limits.and_then(|l| l.get(key)).and_then(|v| v.as_i64());
+                        step.cursor_frame_limits = limit("max_rows")
+                            .zip(limit("row_concurrency"))
+                            .map(|(rows, conc)| (rows.max(1), conc.max(1) as usize));
                     }
                 }
             }
@@ -2999,5 +3050,84 @@ mod digest_invariance_tests {
             d1 == d2
         );
         assert_eq!(d1, d2, "duplicated replay changed the canonical digest");
+    }
+
+    /// A literal-limit cursor loop's WAL: `step.enter` (with or without the
+    /// noetl/server#617 frame-limits key) then the frame-0 claim.
+    fn cursor_wal(with_frame_keys: bool) -> Vec<Event> {
+        let mut enter_ctx = serde_json::json!({ "__cursor_loop": true });
+        if with_frame_keys {
+            enter_ctx[CURSOR_FRAME_LIMITS_KEY] =
+                serde_json::json!({ "max_rows": 5, "row_concurrency": 2 });
+        }
+        let mut enter = ev("step.enter", "cur", "e0", 2);
+        enter.result = Some(serde_json::json!({ "status": "ok", "context": enter_ctx }));
+        let mut claim = ev("command.issued", "cur", "c0", 3);
+        claim.meta = Some(serde_json::json!({
+            "command_id": "c0", "cursor": { "phase": "claim", "frame": 0 }
+        }));
+        vec![ev("playbook_started", "start", "s0", 1), enter, claim]
+    }
+
+    /// noetl/server#617 review r3/r4: `cursor_frame_limits` must not move the
+    /// canonical digest of a literal-limit cursor loop. The pinned digest is
+    /// what origin/main (before the field and the frame-limits step.enter key
+    /// existed) computes for the same cursor execution. A literal-limit loop's
+    /// step.enter carries no frame-limits key (the orchestrator writes it
+    /// only for templated limits; `literal_frame_limits_leave_step_enter_as_before`),
+    /// so its fold leaves the field `None` and unserialised.
+    ///
+    /// Review r5: user `next[].args` that collide with the claim-render names
+    /// (`__frame_max_rows`, `__frame_row_concurrency`) land on the same
+    /// step.enter context; the fold ignores them, so the digest is unchanged.
+    #[test]
+    fn cursor_frame_limits_never_move_the_digest() {
+        // Computed on origin/main 5d1cd6fd by folding `cursor_wal(false)`.
+        const MAIN_DIGEST: &str =
+            "2f4cb7b82a6b516bc19d60bf364869786ffb2ef4327c7879361f0a50f4a79753";
+        const MAIN_STEP_JSON: &str = r#"{"name":"cur","state":"command_issued","entered_at":"1970-01-01T00:00:00Z","attempt":0,"is_cursor":true,"cursor_issued":{"c0":["claim",0]},"cursor_frames":{"0":{"claim_completed":false,"claim_rows":[],"body_issued":0,"body_completed":0}}}"#;
+        let mut colliding = cursor_wal(false);
+        colliding[1].result.as_mut().unwrap()["context"]["__frame_max_rows"] =
+            serde_json::json!(50);
+        colliding[1].result.as_mut().unwrap()["context"]["__frame_row_concurrency"] =
+            serde_json::json!(10);
+        for (wal, how) in [
+            (cursor_wal(false), "no args"),
+            (colliding, "colliding args"),
+        ] {
+            let old = WorkflowState::from_events(&wal).expect("fold");
+            assert_eq!(old.steps["cur"].cursor_frame_limits, None, "{how}");
+            assert!(old.steps["cur"].is_cursor);
+            assert_eq!(
+                serde_json::to_string(&old.steps["cur"]).unwrap(),
+                MAIN_STEP_JSON,
+                "{how}: literal-limit StepInfo JSON moved"
+            );
+            assert_eq!(canonical_state_digest(&old), MAIN_DIGEST, "{how}");
+        }
+    }
+
+    /// noetl/server#617 review r4: a templated-limit loop's entry-resolved
+    /// limits are serialised, so they survive a `WorkflowState` JSON round
+    /// trip (worker-driven handoff, snapshot restore), and the refold from
+    /// the WAL hashes the same as the restored state.
+    #[test]
+    fn templated_cursor_frame_limits_survive_serialisation() {
+        let live = WorkflowState::from_events(&cursor_wal(true)).expect("fold");
+        assert_eq!(live.steps["cur"].cursor_frame_limits, Some((5, 2)));
+        let json = serde_json::to_string(&live.steps["cur"]).unwrap();
+        assert!(json.contains(r#""cursor_frame_limits":[5,2]"#), "{json}");
+        let restored: WorkflowState =
+            serde_json::from_str(&serde_json::to_string(&live).unwrap()).unwrap();
+        assert_eq!(restored.steps["cur"].cursor_frame_limits, Some((5, 2)));
+        assert_eq!(
+            canonical_state_digest(&restored),
+            canonical_state_digest(&live)
+        );
+        // A snapshot without the field (a literal-limit state) reads as None.
+        let mut v = serde_json::to_value(&live.steps["cur"]).unwrap();
+        v.as_object_mut().unwrap().remove("cursor_frame_limits");
+        let step: StepInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(step.cursor_frame_limits, None);
     }
 }
