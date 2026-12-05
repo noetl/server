@@ -937,19 +937,25 @@ pub enum NextSpec {
 // attribute above), so the wire and schema forms are unchanged.
 //
 // The shape buffer is `next_buffer::Content`, not `serde_json::Value`
-// (reviews r4, r5). `Value` maps a non-finite float to `null` and keeps only
-// the last of duplicate map keys, so buffering through it made `when: .nan` an
-// unconditional transition and let `arcs:`/`step:`/`when:`/`set:` written
-// twice silently resolve to the last copy. `Content` keeps every key in order
-// and every float as written. Its deserializer then rejects, only for values a
-// field actually *reads*:
+// (reviews r4, r5, r6). `Value` maps a non-finite float to `null` and keeps
+// only the last of duplicate map keys, so buffering through it made
+// `when: .nan` an unconditional transition and let `arcs:`/`step:`/`when:`/
+// `set:` written twice silently resolve to the last copy. `Content` keeps
+// every key in order and every float as written, and it buffers anything YAML
+// can express: a non-string map key (`? [a, b] : v`) and a tagged value
+// (`!tag v`) are held opaquely instead of failing the buffer. Its deserializer
+// then rejects, only for values a field actually *reads*:
 // - a non-finite float (YAML `.nan`, `.inf`, `-.inf`), which a JSON value
-//   cannot hold, and
-// - a map with a duplicate key.
+//   cannot hold,
+// - a map with a duplicate key,
+// - a non-string map key where a string key is read (`set`, `args`), and
+// - a tagged value.
 // Ignored fields (router-arc `args`) and unknown fields are skipped through
 // `deserialize_ignored_any` without inspection, so they stay warning-only
-// whatever they contain. Map keys are read as strings, exactly as `Value` read
-// them, so scalar keys behave as before.
+// whatever they contain. A non-string key in a struct position is read as a
+// field name that no field matches, so it is an unknown field like any other.
+// String keys are kept exactly; other scalar keys (`200`, `true`) are read as
+// their canonical text, so `{200: ok, true: yes}` decodes as before.
 impl<'de> Deserialize<'de> for NextSpec {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -963,8 +969,9 @@ impl<'de> Deserialize<'de> for NextSpec {
 /// A lossless, owned buffer for one `next` value, and a deserializer over it.
 mod next_buffer {
     use serde::de::{
-        self, value::MapDeserializer, value::SeqDeserializer, Deserialize, Deserializer,
-        IntoDeserializer, MapAccess, SeqAccess, Visitor,
+        self, value::MapDeserializer, value::SeqDeserializer, Deserialize, DeserializeSeed,
+        Deserializer, EnumAccess, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess,
+        VariantAccess, Visitor,
     };
     use std::collections::HashSet;
     use std::fmt;
@@ -972,9 +979,20 @@ mod next_buffer {
     pub(super) const NON_FINITE: &str = "invalid type: non-finite float (.nan/.inf/-.inf); \
          `next` values must be JSON-representable";
     pub(super) const DUPLICATE_KEY: &str = "duplicate key";
+    pub(super) const NON_STRING_KEY: &str = "invalid type: non-string map key in `next`; \
+         keys of `next` maps must be strings";
+    pub(super) const TAGGED: &str = "invalid type: YAML tag in `next`; \
+         `next` values must be JSON-representable";
+
+    /// The field name a non-string key presents to a struct. No `next` field
+    /// has this name, so the entry is an unknown field and its value is
+    /// skipped unread.
+    const OPAQUE_KEY_NAME: &str = "\u{0}<non-string key>";
 
     /// A buffered value. Maps keep every entry in input order, duplicates
     /// included, and floats keep their exact value, non-finite included.
+    /// Non-string keys and tagged values are kept, not rejected, so a value
+    /// that no field reads can hold anything YAML can express.
     #[derive(Debug, Clone)]
     pub(super) enum Content {
         Unit,
@@ -987,12 +1005,115 @@ mod next_buffer {
         Str(String),
         Bytes(Vec<u8>),
         Seq(Vec<Content>),
-        Map(Vec<(String, Content)>),
+        Map(Vec<(Key, Content)>),
+        /// A YAML-tagged value (`!tag value`), by its tag. The value itself
+        /// is consumed unread: no field may read a tagged value.
+        Tagged(String),
+    }
+
+    /// A buffered map key.
+    #[derive(Debug, Clone)]
+    pub(super) enum Key {
+        /// A string key as written, or a scalar key (`200`, `true`) as its
+        /// canonical text.
+        Str(String),
+        /// A sequence, map, tagged or bytes key, consumed unread: it can
+        /// only ever name an unknown field.
+        Opaque,
+    }
+
+    impl Key {
+        pub(super) fn as_str(&self) -> Option<&str> {
+            match self {
+                Key::Str(s) => Some(s),
+                Key::Opaque => None,
+            }
+        }
     }
 
     impl Content {
         pub(super) fn is_non_finite(&self) -> bool {
             matches!(self, Content::F64(x) if !x.is_finite())
+        }
+    }
+
+    /// Canonical text of a float key, in YAML spelling for non-finite values.
+    fn float_key(x: f64) -> String {
+        if x.is_nan() {
+            ".nan".to_owned()
+        } else if x.is_infinite() {
+            if x > 0.0 { ".inf" } else { "-.inf" }.to_owned()
+        } else {
+            format!("{x:?}")
+        }
+    }
+
+    struct KeyVisitor;
+
+    impl<'de> Visitor<'de> for KeyVisitor {
+        type Value = Key;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a map key")
+        }
+        fn visit_bool<E: de::Error>(self, x: bool) -> Result<Key, E> {
+            Ok(Key::Str(x.to_string()))
+        }
+        fn visit_i64<E: de::Error>(self, x: i64) -> Result<Key, E> {
+            Ok(Key::Str(x.to_string()))
+        }
+        fn visit_u64<E: de::Error>(self, x: u64) -> Result<Key, E> {
+            Ok(Key::Str(x.to_string()))
+        }
+        fn visit_i128<E: de::Error>(self, x: i128) -> Result<Key, E> {
+            Ok(Key::Str(x.to_string()))
+        }
+        fn visit_u128<E: de::Error>(self, x: u128) -> Result<Key, E> {
+            Ok(Key::Str(x.to_string()))
+        }
+        fn visit_f64<E: de::Error>(self, x: f64) -> Result<Key, E> {
+            Ok(Key::Str(float_key(x)))
+        }
+        fn visit_str<E: de::Error>(self, x: &str) -> Result<Key, E> {
+            Ok(Key::Str(x.to_owned()))
+        }
+        fn visit_string<E: de::Error>(self, x: String) -> Result<Key, E> {
+            Ok(Key::Str(x))
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Key, E> {
+            Ok(Key::Str("null".to_owned()))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Key, E> {
+            Ok(Key::Str("null".to_owned()))
+        }
+        fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Key, E> {
+            Ok(Key::Opaque)
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
+            d.deserialize_any(KeyVisitor)
+        }
+        fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
+            d.deserialize_any(KeyVisitor)
+        }
+        // Complex keys are consumed with `IgnoredAny`, which accepts any
+        // structure, so nothing inside them can fail the buffer.
+        fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<Key, A::Error> {
+            IgnoredAny.visit_seq(a).map(|_| Key::Opaque)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<Key, A::Error> {
+            IgnoredAny.visit_map(a).map(|_| Key::Opaque)
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, a: A) -> Result<Key, A::Error> {
+            IgnoredAny.visit_enum(a).map(|_| Key::Opaque)
+        }
+    }
+
+    struct KeySeed;
+
+    impl<'de> DeserializeSeed<'de> for KeySeed {
+        type Value = Key;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
+            d.deserialize_any(KeyVisitor)
         }
     }
 
@@ -1062,13 +1183,18 @@ mod next_buffer {
         }
         fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Content, A::Error> {
             let mut entries = Vec::with_capacity(a.size_hint().unwrap_or(0).min(4096));
-            while let Some(key) = a.next_key::<String>()? {
+            while let Some(key) = a.next_key_seed(KeySeed)? {
                 entries.push((key, a.next_value::<Content>()?));
             }
             Ok(Content::Map(entries))
         }
-        // `visit_enum` (YAML tags) keeps the default rejection, as with
-        // `serde_json::Value`.
+        // A YAML tag (`!tag value`) arrives as an enum: tag, then value. The
+        // value is consumed with `IgnoredAny`, which accepts any structure.
+        fn visit_enum<A: EnumAccess<'de>>(self, a: A) -> Result<Content, A::Error> {
+            let (tag, variant) = a.variant::<String>()?;
+            variant.newtype_variant::<IgnoredAny>()?;
+            Ok(Content::Tagged(tag))
+        }
     }
 
     /// Error raised while decoding typed values out of a [`Content`].
@@ -1079,7 +1205,10 @@ mod next_buffer {
         /// Errors that name the real defect and must not be replaced by the
         /// generic "did not match any variant" text.
         pub(super) fn is_specific(&self) -> bool {
-            self.0.contains(NON_FINITE) || self.0.starts_with(DUPLICATE_KEY)
+            self.0.contains(NON_FINITE)
+                || self.0.starts_with(DUPLICATE_KEY)
+                || self.0.contains(NON_STRING_KEY)
+                || self.0.contains(TAGGED)
         }
     }
 
@@ -1127,7 +1256,11 @@ mod next_buffer {
                 }
                 Content::Map(entries) => {
                     let mut seen = HashSet::with_capacity(entries.len());
-                    if let Some((dup, _)) = entries.iter().find(|(k, _)| !seen.insert(k.as_str())) {
+                    if let Some(dup) = entries
+                        .iter()
+                        .filter_map(|(k, _)| k.as_str())
+                        .find(|k| !seen.insert(*k))
+                    {
                         return Err(DecodeError(format!(
                             "{DUPLICATE_KEY} `{dup}` in `next`; each key may appear once"
                         )));
@@ -1137,6 +1270,7 @@ mod next_buffer {
                     map.end()?;
                     Ok(out)
                 }
+                Content::Tagged(tag) => Err(DecodeError(format!("{TAGGED} (`!{tag}`)"))),
             }
         }
 
@@ -1167,13 +1301,51 @@ mod next_buffer {
             identifier
         }
     }
+
+    impl<'de> IntoDeserializer<'de, DecodeError> for Key {
+        type Deserializer = Key;
+        fn into_deserializer(self) -> Key {
+            self
+        }
+    }
+
+    /// A key read as a string (a `set`/`args` map key, or anything else that
+    /// is not a struct field name) must be a string; a key read as a field
+    /// name may be anything, and a non-string one names no field.
+    impl<'de> Deserializer<'de> for Key {
+        type Error = DecodeError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DecodeError> {
+            match self {
+                Key::Str(s) => v.visit_string(s),
+                Key::Opaque => Err(DecodeError(NON_STRING_KEY.to_owned())),
+            }
+        }
+
+        fn deserialize_identifier<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DecodeError> {
+            match self {
+                Key::Str(s) => v.visit_string(s),
+                Key::Opaque => v.visit_str(OPAQUE_KEY_NAME),
+            }
+        }
+
+        fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, DecodeError> {
+            v.visit_unit()
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum
+        }
+    }
 }
 
 /// The shape dispatch proper, over a buffer that holds the input exactly.
 fn decode_next_content(
     content: next_buffer::Content,
 ) -> Result<NextSpec, next_buffer::DecodeError> {
-    use next_buffer::{Content, DecodeError, NON_FINITE};
+    use next_buffer::{Content, DecodeError, NON_FINITE, TAGGED};
 
     // Same text the untagged derive emitted, so error messages for
     // malformed `next` values keep their established wording.
@@ -1217,8 +1389,10 @@ fn decode_next_content(
         Content::Map(entries) => {
             for (key, value) in &entries {
                 match (key.as_str(), value) {
-                    ("spec", Content::Seq(_)) => return Err(no_match()),
-                    ("arcs", Content::Seq(arcs)) if !all_maps(arcs) => return Err(bad_items(arcs)),
+                    (Some("spec"), Content::Seq(_)) => return Err(no_match()),
+                    (Some("arcs"), Content::Seq(arcs)) if !all_maps(arcs) => {
+                        return Err(bad_items(arcs))
+                    }
                     _ => {}
                 }
             }
@@ -1227,6 +1401,7 @@ fn decode_next_content(
                 .map_err(specific)
         }
         c if c.is_non_finite() => Err(non_finite()),
+        Content::Tagged(tag) => Err(DecodeError(format!("{TAGGED} (`!{tag}`)"))),
         _ => Err(no_match()),
     }
 }
