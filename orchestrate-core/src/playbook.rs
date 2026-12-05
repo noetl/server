@@ -367,7 +367,68 @@ impl ToolKind {
         }
     }
 
-    /// The valid set, sorted, for an error message. Gated-off kinds are not advertised.
+    /// Why this kind is retired, as a replacement hint, or `None` if it is live.
+    ///
+    /// A retired kind still decodes (it stays in the enum, so catalog entries and
+    /// commands that name it keep parsing), but no worker registers a tool for it:
+    /// noetl-tools has no `gcs`, `gateway`, `iterator`, `secrets`, `snowflake_transfer`
+    /// or `playbooks` tool, so a step using one fails at execute with "Tool not
+    /// found". The server therefore refuses them where a playbook is admitted
+    /// (registration, `/api/dsl/validate`, `/api/dsl/tools`) with no override, and
+    /// leaves them out of the advertised vocabulary (valid set, schema, enabled
+    /// kinds). product-fix plan #7.
+    pub fn retirement(&self) -> Option<&'static str> {
+        match self {
+            ToolKind::Iterator => Some("use `loop:` on the step"),
+            ToolKind::Playbooks => Some("use `kind: playbook`"),
+            ToolKind::Secrets => Some("use a `keychain:` entry"),
+            ToolKind::SnowflakeTransfer => Some("use `kind: transfer`"),
+            // `kind: http` is admitted and executed by workers.
+            ToolKind::Gateway => Some("use `kind: http`"),
+            // No honest one-line replacement exists for gcs. `kind: provider` is a
+            // noetl-tools tool but not a kind this server admits, and `output.store`
+            // is dropped by the server, so neither is recommended until the owner
+            // decides which to admit.
+            ToolKind::Gcs => Some("no worker implements it; no direct replacement"),
+            _ => None,
+        }
+    }
+
+    /// Is this kind retired? See [`ToolKind::retirement`].
+    pub fn is_retired(&self) -> bool {
+        self.retirement().is_some()
+    }
+
+    /// Is this kind advertised as usable under `gates`: gate open and not retired?
+    /// The single answer behind the valid set, the schema enum and the manifest's
+    /// `enabled` flag.
+    pub fn advertised(&self, gates: ToolKindGates) -> bool {
+        gates.allows(self) && !self.is_retired()
+    }
+
+    /// The admission refusal for this kind on `step`, or `None` if it is admitted.
+    ///
+    /// The one message both registration and `/api/dsl/validate` print for a kind
+    /// that exists but is not accepted here: a gated kind whose flag is off, or a
+    /// retired kind (always refused; no worker registers a tool for it).
+    pub fn admission_error(&self, step: &str, gates: ToolKindGates) -> Option<String> {
+        if !gates.allows(self) {
+            return Some(format!(
+                "step '{step}' uses tool kind '{self}', which is recognised but disabled on \
+                 this server; {}=true enables it",
+                self.gate_env().unwrap_or("?")
+            ));
+        }
+        self.retirement().map(|hint| {
+            format!(
+                "step '{step}' uses tool kind '{self}', which no worker executes (retired); \
+                 {hint}."
+            )
+        })
+    }
+
+    /// The valid set, sorted, for an error message. Gated-off and retired kinds are
+    /// not advertised.
     pub fn valid_set() -> String {
         Self::valid_set_with(ToolKindGates::current())
     }
@@ -376,7 +437,7 @@ impl ToolKind {
     pub fn valid_set_with(gates: ToolKindGates) -> String {
         let mut v: Vec<String> = Self::ALL
             .iter()
-            .filter(|k| gates.allows(k))
+            .filter(|k| k.advertised(gates))
             .map(|k| k.to_string())
             .collect();
         v.sort();
@@ -2599,6 +2660,88 @@ mod tool_kind_tests {
         let on = ToolKind::valid_set_with(ToolKindGates::ALL_ON);
         assert!(on.split(", ").any(|k| k == "mcp"), "{on}");
         assert!(on.split(", ").any(|k| k == "agent"), "{on}");
+    }
+
+    const RETIRED: [&str; 6] = [
+        "gateway",
+        "gcs",
+        "iterator",
+        "playbooks",
+        "secrets",
+        "snowflake_transfer",
+    ];
+
+    /// Exactly the six kinds no worker registers a tool for are retired
+    /// (product-fix plan #7). A seventh retired by accident would vanish from the schema.
+    #[test]
+    fn retirement_covers_exactly_the_six_kinds_without_a_worker_tool() {
+        let mut retired: Vec<String> = ToolKind::ALL
+            .iter()
+            .filter(|k| k.is_retired())
+            .map(|k| k.to_string())
+            .collect();
+        retired.sort();
+        assert_eq!(retired, RETIRED);
+        // Every hint that names a `kind:` names one this server admits.
+        for k in ToolKind::ALL.iter().filter(|k| k.is_retired()) {
+            let hint = k.retirement().unwrap();
+            for part in hint.split("`kind: ").skip(1) {
+                let named = part.split('`').next().unwrap();
+                let live = ToolKind::parse_with(named, ToolKindGates::OFF)
+                    .is_some_and(|t| !t.is_retired());
+                assert!(live, "{k} hint names '{named}', which is not a live kind");
+            }
+        }
+        // Retired kinds still decode: existing catalog entries keep parsing.
+        for k in RETIRED {
+            assert!(ToolKind::parse_with(k, ToolKindGates::OFF).is_some(), "{k}");
+        }
+    }
+
+    #[test]
+    fn the_valid_set_leaves_out_retired_kinds() {
+        for gates in [ToolKindGates::OFF, ToolKindGates::ALL_ON] {
+            let set = ToolKind::valid_set_with(gates);
+            for k in RETIRED {
+                assert!(!set.split(", ").any(|s| s == k), "{k} in {set}");
+            }
+            assert!(set.split(", ").any(|s| s == "playbook"), "{set}");
+        }
+    }
+
+    #[test]
+    fn the_admission_error_always_refuses_a_retired_kind_with_its_replacement() {
+        let e = ToolKind::Iterator
+            .admission_error("x", ToolKindGates::OFF)
+            .expect("refused");
+        assert_eq!(
+            e,
+            "step 'x' uses tool kind 'iterator', which no worker executes (retired); \
+             use `loop:` on the step."
+        );
+        for k in ToolKind::ALL.iter().filter(|k| k.is_retired()) {
+            for gates in [ToolKindGates::OFF, ToolKindGates::ALL_ON] {
+                let e = k.admission_error("s", gates).expect("retired kind refused");
+                assert!(e.contains(k.retirement().unwrap()), "{e}");
+                assert!(!e.contains("accepts it"), "{e}");
+            }
+        }
+        let gcs = ToolKind::Gcs
+            .admission_error("s", ToolKindGates::OFF)
+            .unwrap();
+        assert!(
+            gcs.contains("no worker implements it; no direct replacement"),
+            "{gcs}"
+        );
+        // A live kind is admitted; a gated-off kind names its gate, not retirement.
+        assert_eq!(
+            ToolKind::Http.admission_error("s", ToolKindGates::OFF),
+            None
+        );
+        let gated = ToolKind::Mcp
+            .admission_error("s", ToolKindGates::OFF)
+            .unwrap();
+        assert!(gated.contains("NOETL_TOOL_KIND_MCP=true") && !gated.contains("retired"));
     }
 
     /// The two gates are independent: opening `mcp` must not open `agent`. This is
