@@ -230,8 +230,8 @@ fn validate_input(headers: &HeaderMap, body: &[u8]) -> Result<String, String> {
 pub fn validate_document(kb: &DslKb, content: &str) -> Value {
     use crate::services::catalog as cat;
     let mut findings: Vec<Value> = Vec::new();
-    // Advice that does not change either verdict (and so does not affect `valid`).
-    let mut warnings: Vec<Value> = Vec::new();
+    // Retry advice that does not change either verdict (and so does not affect `valid`).
+    let mut retry_warnings: Vec<Value> = Vec::new();
 
     let (register_verdict, kind, path) = match cat::registration_identity(content, "playbook") {
         Err(e) => {
@@ -270,7 +270,7 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
                 let item = finding(f.rule, f.message, Some(f.step), None);
                 match f.severity {
                     cat::RetrySeverity::Error => findings.push(item),
-                    cat::RetrySeverity::Warning => warnings.push(item),
+                    cat::RetrySeverity::Warning => retry_warnings.push(item),
                 }
             }
             for f in crate::services::secret_material::scan(&yaml).findings {
@@ -300,16 +300,17 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
     // shared core parser so the CLI shows the same list; they never change
     // `valid` or either verdict. This is the only warning walk for the request:
     // `parse_verdict` goes through `parse_playbook`, which does no warning work.
-    let warnings: Vec<Value> = match (kind.as_deref(), serde_yaml::from_str(content)) {
-        (Some("playbook"), Ok(doc)) => noetl_orchestrate_core::parse::playbook_warnings(&doc)
-            .into_iter()
-            .map(|w| finding(w.rule, w.message, w.step, Some(w.path)))
-            .collect(),
-        _ => Vec::new(),
-    };
+    // The tool-retry advice (e.g. retry on an append transfer) is listed first.
+    let mut warnings: Vec<Value> = retry_warnings;
+    if let (Some("playbook"), Ok(doc)) = (kind.as_deref(), serde_yaml::from_str(content)) {
+        warnings.extend(
+            noetl_orchestrate_core::parse::playbook_warnings(&doc)
+                .into_iter()
+                .map(|w| finding(w.rule, w.message, w.step, Some(w.path))),
+        );
+    }
     json!({
         "valid": findings.is_empty(),
-        "warnings": warnings,
         "register_verdict": register_verdict,
         "execute_verdict": execute_verdict,
         "kind": kind,
