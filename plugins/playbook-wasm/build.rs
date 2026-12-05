@@ -1,6 +1,7 @@
 //! Compile step: validate the playbook and embed it. A playbook that the shared
 //! parser refuses, or that is not pure (RFC §7.2), fails the BUILD, so neither
-//! an invalid nor an impure module can exist.
+//! an invalid nor an impure module can exist. Parser warnings are printed as
+//! cargo warnings; they do not fail the build.
 use std::{env, fs, path::PathBuf};
 
 fn main() {
@@ -14,9 +15,16 @@ fn main() {
     println!("cargo:rerun-if-changed={src}");
     let yaml = fs::read_to_string(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
     // The shared parser (what the server runs), then purity: a playbook the
-    // server would refuse, or one that is not pure, fails the build.
-    let value = noetl_orchestrate_core::catalog::compile_check(&yaml)
+    // server would refuse, or one that is not pure, fails the build. Parser
+    // warnings (unknown keys, ignored fields) are printed as cargo warnings and
+    // never fail it (review r14).
+    let compiled = noetl_orchestrate_core::catalog::compile_check(&yaml)
         .unwrap_or_else(|e| panic!("{src} cannot be compiled to WASM: {e}"));
+    for w in &compiled.warnings {
+        let line = format!("{src}: {} at {}: {}", w.rule, w.path, w.message);
+        println!("cargo:warning={}", line.replace(['\r', '\n'], " "));
+    }
+    let value = compiled.value;
     let digest = noetl_orchestrate_core::dsl::digest(&value);
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(

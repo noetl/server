@@ -706,11 +706,28 @@ pub fn purity(v: &Value) -> Result<(), Impure> {
 /// non-finite float in `next` (`when: .nan`) into JSON `null`, an unconditional
 /// transition, and a target-shaped `next` map compiled and failed only when
 /// the module was invoked (review r10). Then the value must be [`purity`]-clean.
-pub fn compile_check(yaml: &str) -> Result<Value, String> {
-    crate::parse::parse_playbook(yaml).map_err(|e| format!("it does not parse: {e}"))?;
+///
+/// The parser's warnings (unknown keys, ignored fields) are returned with the
+/// value, never turned into errors, so the caller can surface them (review r14:
+/// `build.rs` prints them as cargo warnings). Without them a typo such as
+/// `next.arcs[].whne` compiled silently into an unconditional transition.
+pub fn compile_check(yaml: &str) -> Result<CompiledPlaybook, String> {
+    let parsed = crate::parse::parse_playbook_with(yaml, &crate::parse::ParseOptions::default())
+        .map_err(|e| format!("it does not parse: {e}"))?;
     let value = playbook_value(yaml).map_err(|e| e.to_string())?;
     purity(&value).map_err(|e| e.to_string())?;
-    Ok(value)
+    Ok(CompiledPlaybook {
+        value,
+        warnings: parsed.warnings,
+    })
+}
+
+/// What [`compile_check`] admits: the JSON value to embed, plus the shared
+/// parser's warnings for the playbook.
+#[derive(Debug, Clone)]
+pub struct CompiledPlaybook {
+    pub value: Value,
+    pub warnings: Vec<crate::parse::ParseWarning>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,12 +1250,13 @@ mod tests {
         };
         for ok in ["sum.yaml", "sum_v2.yaml"] {
             let yaml = read(ok);
-            let v = compile_check(&yaml).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            let c = compile_check(&yaml).unwrap_or_else(|e| panic!("{ok}: {e}"));
             assert_eq!(
-                v,
+                c.value,
                 playbook_value(&yaml).unwrap(),
                 "{ok}: embeds the same value"
             );
+            assert!(c.warnings.is_empty(), "{ok}: {:#?}", c.warnings);
         }
         let err = compile_check(&read("nonfinite.yaml")).unwrap_err();
         assert!(
@@ -1260,6 +1278,38 @@ mod tests {
         let dangling = format!("{PB}    next: nowhere\n");
         let err = compile_check(&dangling).unwrap_err();
         assert!(err.contains("unknown step 'nowhere'"), "{err}");
+    }
+
+    /// Review r14: a playbook the parser accepts with warnings still compiles,
+    /// and the warnings come back with it. A control-flow typo (`whne` for
+    /// `when`) on a router arc is dropped by the decoder, so the arc becomes
+    /// unconditional; the admission path must keep the `unknown_key` warning.
+    #[test]
+    fn compile_check_returns_parser_warnings() {
+        let yaml = format!(
+            "{PB}    next:\n      arcs:\n        - step: end\n          whne: \"{{{{ false }}}}\"\n  \
+             - step: end\n    tool: {{kind: noop}}\n"
+        );
+        let c = compile_check(&yaml).expect("warnings never fail the compile check");
+        assert_eq!(c.value, playbook_value(&yaml).unwrap());
+        let got: Vec<_> = c
+            .warnings
+            .iter()
+            .map(|w| (w.rule, w.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(
+                crate::parse::RULE_UNKNOWN_KEY,
+                "workflow[0].next.arcs[0].whne"
+            )]
+        );
+        // Same verdict and warnings as the server's warnings path.
+        let server =
+            crate::parse::parse_playbook_with(&yaml, &crate::parse::ParseOptions::default())
+                .unwrap()
+                .warnings;
+        assert_eq!(server, c.warnings);
     }
 
     /// Fixtures for the compile check, inside the crate (packaged with it).
