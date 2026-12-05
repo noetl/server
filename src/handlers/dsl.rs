@@ -230,6 +230,8 @@ fn validate_input(headers: &HeaderMap, body: &[u8]) -> Result<String, String> {
 pub fn validate_document(kb: &DslKb, content: &str) -> Value {
     use crate::services::catalog as cat;
     let mut findings: Vec<Value> = Vec::new();
+    // Advice that does not change either verdict (and so does not affect `valid`).
+    let mut warnings: Vec<Value> = Vec::new();
 
     let (register_verdict, kind, path) = match cat::registration_identity(content, "playbook") {
         Err(e) => {
@@ -264,6 +266,13 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
                 };
                 findings.push(finding(rule, msg, Some(step), None));
             }
+            for f in cat::tool_retry_findings(&yaml) {
+                let item = finding(f.rule, f.message, Some(f.step), None);
+                match f.severity {
+                    cat::RetrySeverity::Error => findings.push(item),
+                    cat::RetrySeverity::Warning => warnings.push(item),
+                }
+            }
             for f in crate::services::secret_material::scan(&yaml).findings {
                 findings.push(finding(
                     "inline_secret",
@@ -293,6 +302,7 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
         "kind": kind,
         "path": path,
         "findings": findings,
+        "warnings": warnings,
         "schema_digest": kb.schema_digest,
         "api_version": dsl::API_VERSION,
         "note": "Dry run: nothing was registered, stored or executed.",
@@ -517,6 +527,50 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("NOETL_TOOL_KIND_MCP=true"));
+    }
+
+    /// product-fix plan #8: a malformed tool `retry:` is a finding that rejects
+    /// registration; a legacy shape is accepted.
+    #[test]
+    fn tool_retry_shape_is_validated() {
+        let ok = GOOD.replace(
+            "    code: \"result = 1\"\n",
+            "    code: \"result = 1\"\n    retry:\n      max_attempts: 2\n      retry_on: [\"timeout\"]\n      backoff: 5\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &ok);
+        assert_eq!(r["valid"], true, "{r}");
+        assert_eq!(r["warnings"], json!([]));
+
+        let bad = GOOD.replace(
+            "    code: \"result = 1\"\n",
+            "    code: \"result = 1\"\n    retry:\n      max_attempts: 2\n      max_retries: 1\n      retry_onn: [\"timeout\"]\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &bad);
+        assert_eq!(r["register_verdict"], "reject", "{r}");
+        let f = r["findings"].as_array().unwrap();
+        let unknown = f
+            .iter()
+            .find(|x| x["rule"] == "retry_unknown_key")
+            .expect("unknown key");
+        assert_eq!(unknown["step"], "start");
+        assert!(unknown["message"].as_str().unwrap().contains("retry_onn"));
+        assert!(f.iter().any(|x| x["rule"] == "retry_count_conflict"), "{r}");
+    }
+
+    /// `retry:` on an append transfer is advice, not a rejection.
+    #[test]
+    fn retry_on_append_transfer_is_a_warning() {
+        let doc = GOOD.replace(
+            "    kind: python\n    code: \"result = 1\"\n",
+            "    kind: transfer\n    retry:\n      max_attempts: 2\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["register_verdict"], "accept", "{r}");
+        assert!(!rules(&r).iter().any(|x| x.starts_with("retry")), "{r}");
+        let w = r["warnings"].as_array().unwrap();
+        assert_eq!(w.len(), 1, "{r}");
+        assert_eq!(w[0]["rule"], "retry_on_append_transfer");
+        assert_eq!(w[0]["step"], "start");
     }
 
     #[test]

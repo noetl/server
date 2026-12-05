@@ -99,9 +99,9 @@ fn step_kinds() -> Value {
             "text": "The worker sets no wall-clock timeout per command. A step is bounded only by its own tool's timeout; kinds listed with timeout none can hold a slot indefinitely unless the step sets one.",
             "source": src(T, "src/registry.rs:241-259")
         },
-        "retry_config_inert": {
+        "tool_retry": {
             "label": "DEFAULT",
-            "text": "ToolConfig.retry (max_retries 3, 500 ms initial, x2, 10 s max) is parsed but no executor applies it; do not budget for automatic tool retries.",
+            "text": "A tool's retry: block is applied by the tools registry (noetl-tools >= next release; older workers parse it but run the tool once). The server validates its shape at registration and in /api/dsl/validate: retry: must be a mapping (not true or an integer) with keys max_retries | max_attempts (max_attempts = total runs), initial_delay_ms | initial_delay | backoff_seconds | numeric backoff (seconds), backoff strategy (exponential, linear, fixed), max_delay_ms | max_delay (seconds), backoff_multiplier (>= 1), retry_on_status (HTTP codes), retry_on (timeout, http, database, io, process, execution, connection, connection_error); at most one key per | group, the same rules noetl-tools applies. The worker caps max_retries at 10 and max_delay at 60 s. retry: is refused on kind playbook and agent (it would dispatch a second child execution) and warned on append-mode transfer (a retry after a partial write duplicates rows). Budget each retried step as up to max_attempts full tool runs plus backoff, all holding the slot.",
             "source": src(T, "src/registry.rs:36-68")
         },
         "kinds": [
