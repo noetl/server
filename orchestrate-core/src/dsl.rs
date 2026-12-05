@@ -24,7 +24,7 @@
 //!   because [`ToolKind`] is one. This is the correction to the CLI-generated
 //!   schema, whose `kind` is an open string.
 //! - **Semantic rules are not in it.** A `start` step, unique step names,
-//!   `next` targets that exist: those live in the server's `validate_playbook`
+//!   `next` targets that exist: those live in [`crate::parse::validate_playbook`]
 //!   and are enforced by running it (RFC Phase 2 `POST /api/dsl/validate`), not
 //!   by describing it here.
 //! - **"Accepted" is not "executable".** This is the parser's vocabulary. Which
@@ -375,7 +375,8 @@ pub fn playbook_schema(gates: ToolKindGates) -> Value {
                  in noetl-orchestrate-core {CORE_VERSION}. Permissive like the parser (unknown \
                  keys are not rejected); `tool.kind` is closed to the kinds this server \
                  accepts. Semantic rules (a `start` step, unique step names, existing `next` \
-                 targets) are enforced by the server's validator, not by this schema."
+                 targets) are enforced by the shared validator (noetl-orchestrate-core \
+                 `parse`, used by the server and the CLI), not by this schema."
             )),
         );
         if let Some(defs) = obj.get_mut("$defs").and_then(Value::as_object_mut) {

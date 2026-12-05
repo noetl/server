@@ -275,7 +275,7 @@ pub async fn submit(batch: MirrorBatch) {
                 "async mirror queue is closed — the drain task is gone; mirroring inline"
             );
             super::ehdb_eventlog_mirror::deliver(&b).await;
-        super::ehdb_eventlog_mirror::settle_inflight(&b);
+            super::ehdb_eventlog_mirror::settle_inflight(&b);
             return;
         }
         Err(mpsc::error::TrySendError::Full(b)) => b,
@@ -305,7 +305,7 @@ pub async fn submit(batch: MirrorBatch) {
         Ok(Err(_closed)) => {
             crate::metrics::record_ehdb_eventlog_mirror_queue("queue_closed_inline", n);
             super::ehdb_eventlog_mirror::deliver(&batch).await;
-        super::ehdb_eventlog_mirror::settle_inflight(&batch);
+            super::ehdb_eventlog_mirror::settle_inflight(&batch);
         }
         Err(_elapsed) => {
             // Rung 3 — the queue stayed full for the whole timeout. Deliver it
@@ -321,7 +321,7 @@ pub async fn submit(batch: MirrorBatch) {
                  same execution (noetl/ai-meta#155)."
             );
             super::ehdb_eventlog_mirror::deliver(&batch).await;
-        super::ehdb_eventlog_mirror::settle_inflight(&batch);
+            super::ehdb_eventlog_mirror::settle_inflight(&batch);
         }
     }
 }
@@ -482,14 +482,19 @@ fn account(n: usize, secs: f64) {
 /// Settle one batch's bookkeeping and return its accounting.
 fn finish(batch: &MirrorBatch) -> (usize, f64) {
     super::ehdb_eventlog_mirror::settle_inflight(batch);
-    (batch.records.len(), batch.enqueued_at.elapsed().as_secs_f64())
+    (
+        batch.records.len(),
+        batch.enqueued_at.elapsed().as_secs_f64(),
+    )
 }
 
 /// The drain's per-execution delivery: first attempt here, retries on a lane.
 ///
 /// `None` means the batch now belongs to a retry lane, which accounts it.
 async fn deliver_or_lane(batch: MirrorBatch) -> Option<(usize, f64)> {
-    use super::ehdb_eventlog_mirror::{deliver, deliver_first_attempt, deliver_from, DeliveryResult};
+    use super::ehdb_eventlog_mirror::{
+        deliver, deliver_first_attempt, deliver_from, DeliveryResult,
+    };
     if configured_retry_lanes() == 0 {
         deliver(&batch).await;
         return Some(finish(&batch));
@@ -499,7 +504,10 @@ async fn deliver_or_lane(batch: MirrorBatch) -> Option<(usize, f64)> {
             Ok(()) => None,
             Err(batch) => {
                 // Lane cap reached: retry in place, the pre-#444 behaviour.
-                crate::metrics::record_ehdb_eventlog_mirror_queue("retry_inline", batch.records.len());
+                crate::metrics::record_ehdb_eventlog_mirror_queue(
+                    "retry_inline",
+                    batch.records.len(),
+                );
                 deliver_from(&batch, 1).await;
                 Some(finish(&batch))
             }
@@ -642,7 +650,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = vec![0u8; 65536];
@@ -702,7 +712,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(lanes::open_lanes(), 0, "the lane must close once empty");
-        assert!(lanes::join(mb(&bad, 444_101, 4)).is_some(), "no lane, no queueing");
+        assert!(
+            lanes::join(mb(&bad, 444_101, 4)).is_some(),
+            "no lane, no queueing"
+        );
         std::env::remove_var("NOETL_EHDB_EVENTLOG_MIRROR_MAX_RETRIES");
         std::env::remove_var("NOETL_EHDB_EVENTLOG_MIRROR_RETRY_BACKOFF_MS");
     }

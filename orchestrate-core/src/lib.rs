@@ -24,6 +24,7 @@ pub mod evaluator;
 pub mod event;
 pub mod input_binding;
 pub mod orchestrator;
+pub mod parse;
 pub mod playbook;
 pub mod resource_model;
 pub mod state;

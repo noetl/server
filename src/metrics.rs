@@ -7344,10 +7344,14 @@ mod tests {
             // mirrors. Its value is process-global, and the queue's retry-lane
             // tests (noetl/ehdb#444) drive real deliveries in this same test
             // binary, so asserting `0` here raced them on CI.
-            let series = expected.rsplit_once(' ').map(|(s, _)| s).unwrap_or(expected);
+            let series = expected
+                .rsplit_once(' ')
+                .map(|(s, _)| s)
+                .unwrap_or(expected);
             assert!(
-                text.lines().any(|l| l.starts_with(series)
-                    && l[series.len()..].trim().parse::<f64>().is_ok()),
+                text.lines()
+                    .any(|l| l.starts_with(series)
+                        && l[series.len()..].trim().parse::<f64>().is_ok()),
                 "pinned async-mirror series missing from /metrics: {series}"
             );
         }

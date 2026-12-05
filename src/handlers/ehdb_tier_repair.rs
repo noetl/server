@@ -434,7 +434,11 @@ mod tests {
     fn unmirrorable_ids_are_split_out_of_the_repair_set() {
         let (u, m) = split_unmirrorable(&[5, 6, 7, 8], |id| id == 6 || id == 8);
         assert_eq!(u, vec![6, 8], "the oversize ids are named");
-        assert_eq!(m, vec![5, 7], "only the rest is fetched and re-mirrored, in order");
+        assert_eq!(
+            m,
+            vec![5, 7],
+            "only the rest is fetched and re-mirrored, in order"
+        );
         let (u, m) = split_unmirrorable(&[1, 2], |_| false);
         assert!(u.is_empty());
         assert_eq!(m, vec![1, 2]);
