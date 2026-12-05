@@ -801,6 +801,386 @@ pub enum LoopMode {
     Cursor,
 }
 
+/// A numeric `loop.spec` / `loop.spec.frame` field: a literal number, or a
+/// Jinja template string resolved at render time (noetl/server#617), e.g.
+/// `max_rows: "{{ workload.batch }}"`.
+///
+/// Serialises back to what was written: a literal as the same number it
+/// always serialised to, a template as its string. Deserialising a literal
+/// goes through `T`'s own `Deserialize`, so literals accept and reject exactly
+/// what the plain `T` field did (range, integer vs float). A string must
+/// contain template syntax (`{{ ... }}` or `{% ... %}`); any other string, and
+/// any other type, is a parse error. A template that renders to something
+/// that is not a valid `T` is a runtime error ([`Self::resolve`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum NumberOrTemplate<T> {
+    /// A literal number.
+    Number(T),
+    /// A Jinja template string, rendered when the field is read.
+    Template(String),
+}
+
+impl<T> From<T> for NumberOrTemplate<T> {
+    fn from(n: T) -> Self {
+        NumberOrTemplate::Number(n)
+    }
+}
+
+/// The numeric types a [`NumberOrTemplate`] can hold, with how a rendered
+/// template string is read back as one.
+pub trait TemplatedNumber: Copy + Sized {
+    /// The type as named in runtime error messages.
+    const KIND: &'static str;
+    /// Parse a rendered template (already trimmed). `None` = not a valid value.
+    fn from_rendered(s: &str) -> Option<Self>;
+
+    // Literal parity (review r1). A literal is read with `deserialize_any`,
+    // which is the only way to see a template string, but serde_yaml then
+    // classifies the scalar itself rather than parsing it as `T`, as a plain
+    // `T` field did. These hooks give back what the plain field read where
+    // the two differ; `None` = the plain field refused it too.
+
+    /// An integer beyond 64 bits (serde_yaml reports one as 128-bit).
+    fn from_wide_int(v: i128) -> Option<Self>;
+    /// An integer beyond 64 bits that does not fit `i128`.
+    fn from_wide_uint(v: u128) -> Option<Self>;
+    /// A negative zero (`-0`), which serde_yaml reports as the integer 0.
+    fn negative_zero() -> Self;
+    /// A plain scalar with leading zeros (`01`, `-007`), which serde_yaml
+    /// reports as a string.
+    fn from_leading_zero_digits(s: &str) -> Option<Self>;
+    /// The JSON Schema `pattern` of the non-template strings
+    /// [`Self::from_leading_zero_digits`] accepts (review r3). `None` = no
+    /// non-template string is accepted. The pattern cannot express "parses to
+    /// a finite number", so it admits a known superset: a leading-zero string
+    /// that overflows to infinity matches it but is refused by the parser
+    /// (review r10).
+    const LEADING_ZERO_PATTERN: Option<&'static str>;
+}
+
+/// `[+-]0` followed by digits: a string under YAML 1.2, but a number to a
+/// plain `f64` field (serde_yaml's `digits_but_not_number`). The same set as
+/// [`LEADING_ZERO_DIGITS_PATTERN`]; no length cap (review r10), so a finite
+/// literal of any length is read as the plain field read it.
+fn leading_zero_digits(s: &str) -> bool {
+    let s = s.strip_prefix(['-', '+']).unwrap_or(s);
+    s.len() > 1 && s.starts_with('0') && s[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// [`leading_zero_digits`] as a JSON Schema pattern. Deliberately permissive
+/// for `f64` fields: a leading-zero string is accepted when it parses to a
+/// finite number, which a pattern cannot express (review r10).
+const LEADING_ZERO_DIGITS_PATTERN: &str = "^[+-]?0[0-9]+$";
+
+/// The schema description of [`LEADING_ZERO_DIGITS_PATTERN`].
+#[cfg_attr(not(feature = "json-schema"), allow(dead_code))]
+const LEADING_ZERO_DESCRIPTION: &str = "A decimal with leading zeros (`01`), read as a number. \
+     A leading-zero string is accepted when it parses to a finite number; the schema pattern \
+     cannot express finiteness.";
+
+/// A string that a [`NumberOrTemplate`] reads as a template: `{{` followed
+/// later by `}}`, or `{%` followed later by `%}`. Exactly the schema's
+/// [`TEMPLATE_PATTERN`] (an unanchored search), so the parser and the schema
+/// accept the same strings (review r3); the looser
+/// `crate::template::contains_template_syntax` also takes `"}} {{"`.
+fn is_template_string(s: &str) -> bool {
+    let opens_then_closes =
+        |open: &str, close: &str| s.find(open).is_some_and(|at| s[at + 2..].contains(close));
+    opens_then_closes("{{", "}}") || opens_then_closes("{%", "%}")
+}
+
+/// [`is_template_string`] as a JSON Schema pattern.
+#[cfg_attr(not(feature = "json-schema"), allow(dead_code))]
+const TEMPLATE_PATTERN: &str = "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}";
+
+macro_rules! integer_literal_parity {
+    () => {
+        fn from_wide_int(v: i128) -> Option<Self> {
+            Self::try_from(v).ok()
+        }
+        fn from_wide_uint(v: u128) -> Option<Self> {
+            Self::try_from(v).ok()
+        }
+        fn negative_zero() -> Self {
+            0
+        }
+        /// A plain integer field refused leading zeros.
+        fn from_leading_zero_digits(_: &str) -> Option<Self> {
+            None
+        }
+        const LEADING_ZERO_PATTERN: Option<&'static str> = None;
+    };
+}
+
+/// The exact integer a rendered decimal denotes, or `None` if it is not a
+/// whole number in `i64` range. Accepts what `f64` parsing accepts in decimal
+/// form (`"4"`, `"+4"`, `"4.0"`, which a Jinja division renders, `"4."`,
+/// `"4e2"`, `"40e-1"`), but works on the digits, never through an `f64`, so a
+/// value above 2^53 is not rounded: `"9007199254740993"` is itself and
+/// `"9007199254740992.5"` is not a whole number.
+fn exact_integer(s: &str) -> Option<i64> {
+    let (negative, unsigned) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], unsigned[at + 1..].parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all_digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !all_digits(int_part)
+        || !all_digits(frac_part)
+    {
+        return None;
+    }
+    // value = digits * 10^scale, digits without leading zeros. More than 20
+    // whole digits is out of i64 range, so it is refused before any arithmetic.
+    let digits = format!("{int_part}{frac_part}");
+    let digits = digits.trim_start_matches('0');
+    let scale = exponent.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+    // Checked: an extreme exponent (`1e9223372036854775807`) must be refused,
+    // not overflow.
+    let whole_digits = i64::try_from(digits.len()).ok()?.checked_add(scale)?;
+    let magnitude: i128 = if digits.is_empty() {
+        0 // zero, whatever the scale
+    } else if scale >= 0 {
+        if whole_digits > 20 {
+            return None;
+        }
+        let base: i128 = digits.parse().ok()?;
+        base.checked_mul(10i128.checked_pow(u32::try_from(scale).ok()?)?)?
+    } else {
+        let keep = usize::try_from(whole_digits.max(0)).ok()?;
+        let (kept, dropped) = digits.split_at(keep);
+        if dropped.bytes().any(|b| b != b'0') {
+            return None; // a fractional part
+        }
+        match kept.len() {
+            0 => 0,
+            1..=20 => kept.parse().ok()?,
+            _ => return None,
+        }
+    };
+    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
+}
+
+impl TemplatedNumber for i32 {
+    const KIND: &'static str = "32-bit integer";
+    fn from_rendered(s: &str) -> Option<Self> {
+        exact_integer(s).and_then(|v| i32::try_from(v).ok())
+    }
+    integer_literal_parity!();
+}
+
+impl TemplatedNumber for i64 {
+    const KIND: &'static str = "64-bit integer";
+    fn from_rendered(s: &str) -> Option<Self> {
+        exact_integer(s)
+    }
+    integer_literal_parity!();
+}
+
+impl TemplatedNumber for f64 {
+    const KIND: &'static str = "finite number";
+    fn from_rendered(s: &str) -> Option<Self> {
+        s.parse::<f64>().ok().filter(|f| f.is_finite())
+    }
+    // `as` rounds to nearest, as parsing the decimal text did.
+    fn from_wide_int(v: i128) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn from_wide_uint(v: u128) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn negative_zero() -> Self {
+        -0.0
+    }
+    /// Finite only, as serde_yaml's `parse_f64` (the plain field) required.
+    fn from_leading_zero_digits(s: &str) -> Option<Self> {
+        leading_zero_digits(s)
+            .then(|| s.strip_prefix('+').unwrap_or(s).parse().ok())
+            .flatten()
+            .filter(|f: &f64| f.is_finite())
+    }
+    const LEADING_ZERO_PATTERN: Option<&'static str> = Some(LEADING_ZERO_DIGITS_PATTERN);
+}
+
+impl<T: TemplatedNumber> NumberOrTemplate<T> {
+    /// The literal value, if this is not a template.
+    pub fn literal(&self) -> Option<T> {
+        match self {
+            NumberOrTemplate::Number(n) => Some(*n),
+            NumberOrTemplate::Template(_) => None,
+        }
+    }
+
+    /// The value: a literal as is, a template rendered with `render` and
+    /// parsed as `T`. `field` names the field in the error, e.g.
+    /// `loop.spec.frame.max_rows`.
+    ///
+    /// The error names the field, the template as authored (truncated to
+    /// [`TEMPLATE_IN_ERROR_MAX_CHARS`]) and the expected type, but never the
+    /// rendered value: it comes from run-time context (workload, secrets) and
+    /// the error is logged and persisted (review r7).
+    pub fn resolve<F>(&self, field: &str, render: F) -> crate::error::CoreResult<T>
+    where
+        F: FnOnce(&str) -> crate::error::CoreResult<String>,
+    {
+        match self {
+            NumberOrTemplate::Number(n) => Ok(*n),
+            NumberOrTemplate::Template(t) => {
+                let rendered = render(t)?;
+                T::from_rendered(rendered.trim()).ok_or_else(|| {
+                    crate::error::CoreError::Validation(format!(
+                        "'{field}' template '{}' did not render to a valid {}",
+                        truncate_template_for_error(t),
+                        T::KIND
+                    ))
+                })
+            }
+        }
+    }
+}
+
+/// The most characters of an authored template a resolve error quotes.
+const TEMPLATE_IN_ERROR_MAX_CHARS: usize = 80;
+
+/// `t` cut to [`TEMPLATE_IN_ERROR_MAX_CHARS`] characters, with `...` marking
+/// a cut.
+fn truncate_template_for_error(t: &str) -> std::borrow::Cow<'_, str> {
+    match t.char_indices().nth(TEMPLATE_IN_ERROR_MAX_CHARS) {
+        Some((at, _)) => format!("{}...", &t[..at]).into(),
+        None => t.into(),
+    }
+}
+
+/// Read with `deserialize_any`, since a template string can only be seen that
+/// way; a number is then handed to `T`'s own `Deserialize`. Under serde_yaml,
+/// `deserialize_any` classifies a plain scalar itself, which differs from what
+/// a plain `T` field parsed in a few lexical forms; the [`TemplatedNumber`]
+/// hooks map those back, so every scalar a plain `T` field read is read as the
+/// same value (`01` -> 1.0, `-0` -> -0.0 and 2^64 -> 1.8e19 for `f64`).
+///
+/// What cannot be told apart through serde's data model, so is a widening
+/// over the plain field: an `f64` field also takes a hex/octal/binary integer
+/// (`0x10`), which arrives as the same integer as `16`, and a quoted
+/// leading-zero decimal (`"01"`), which arrives as the same string as the
+/// plain `01` (serde_yaml reports no scalar style through `deserialize_any`).
+/// Refusing `"01"` would refuse the plain `01` the old field read.
+///
+/// Parser and published schema accept the same strings (review r3): a
+/// template ([`is_template_string`] = the schema's template pattern) on every
+/// field, plus, on an `f64` field only, a leading-zero decimal (the schema's
+/// [`TemplatedNumber::LEADING_ZERO_PATTERN`]; plain `01` is that same string
+/// in YAML's JSON data model). Every other string, `"5"` and `"abc"`
+/// included, is refused by both. One known superset (review r10): the schema
+/// pattern cannot express finiteness, so it also admits a leading-zero string
+/// that overflows to infinity, which the parser refuses as the plain field did.
+impl<'de, T: Deserialize<'de> + TemplatedNumber> Deserialize<'de> for NumberOrTemplate<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_any(number_or_template::NotVisitor(std::marker::PhantomData))
+    }
+}
+
+mod number_or_template {
+    use super::{NumberOrTemplate, TemplatedNumber};
+    use serde::de::{self, Deserialize, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    pub(super) struct NotVisitor<T>(pub(super) PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de> + TemplatedNumber> NotVisitor<T> {
+        fn number<E: de::Error, V: IntoDeserializer<'de, E>>(
+            v: V,
+        ) -> Result<NumberOrTemplate<T>, E> {
+            T::deserialize(v.into_deserializer()).map(NumberOrTemplate::Number)
+        }
+
+        fn hooked<E: de::Error>(
+            self,
+            v: Option<T>,
+            unexpected: de::Unexpected,
+        ) -> Result<NumberOrTemplate<T>, E> {
+            v.map(NumberOrTemplate::Number)
+                .ok_or_else(|| E::invalid_value(unexpected, &self))
+        }
+    }
+
+    impl<'de, T: Deserialize<'de> + TemplatedNumber> Visitor<'de> for NotVisitor<T> {
+        type Value = NumberOrTemplate<T>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a number or a template string such as \"{{ workload.value }}\"")
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            // serde_yaml reports `0` as unsigned, so a signed 0 is a `-0`.
+            if v == 0 {
+                return Ok(NumberOrTemplate::Number(T::negative_zero()));
+            }
+            Self::number(v)
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Self::number(v)
+        }
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+            let wide = de::Unexpected::Other("128-bit integer");
+            self.hooked(T::from_wide_int(v), wide)
+        }
+        fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+            let wide = de::Unexpected::Other("128-bit integer");
+            self.hooked(T::from_wide_uint(v), wide)
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Self::number(v)
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            if super::is_template_string(s) {
+                Ok(NumberOrTemplate::Template(s.to_owned()))
+            } else {
+                self.hooked(T::from_leading_zero_digits(s), de::Unexpected::Str(s))
+            }
+        }
+        /// A custom-tagged value (`!custom 5`): the tag is dropped, as for
+        /// the strict string fields.
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant::<NumberOrTemplate<T>>()
+        }
+    }
+}
+
+#[cfg(feature = "json-schema")]
+impl<T: schemars::JsonSchema + TemplatedNumber> schemars::JsonSchema for NumberOrTemplate<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("NumberOrTemplate_{}", T::schema_name()).into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut any_of = vec![
+            serde_json::to_value(generator.subschema_for::<T>()).expect("schema is JSON"),
+            serde_json::json!({
+                "type": "string",
+                "description": "A Jinja template rendered at run time to a number.",
+                "pattern": TEMPLATE_PATTERN
+            }),
+        ];
+        if let Some(pattern) = T::LEADING_ZERO_PATTERN {
+            any_of.push(serde_json::json!({
+                "type": "string",
+                "description": LEADING_ZERO_DESCRIPTION,
+                "pattern": pattern
+            }));
+        }
+        schemars::json_schema!({ "anyOf": any_of })
+    }
+}
+
 /// Frame sizing / leasing policy for a `mode: cursor` loop.
 ///
 /// Only `max_rows` is load-bearing in the orchestrator-driven port (it caps
@@ -813,18 +1193,22 @@ pub enum LoopMode {
 pub struct FrameSpec {
     /// Max rows claimed per frame (the claim SQL's `LIMIT {{ __frame_max_rows }}`).
     #[serde(default)]
-    pub max_rows: Option<i64>,
+    pub max_rows: Option<NumberOrTemplate<i64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub max_seconds: Option<f64>,
+    pub max_seconds: Option<NumberOrTemplate<f64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub max_bytes: Option<i64>,
+    pub max_bytes: Option<NumberOrTemplate<i64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub lease_seconds: Option<f64>,
+    pub lease_seconds: Option<NumberOrTemplate<f64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub heartbeat_seconds: Option<f64>,
+    pub heartbeat_seconds: Option<NumberOrTemplate<f64>>,
     /// Rows of one frame to dispatch concurrently (1 = sequential within frame).
     #[serde(default)]
-    pub row_concurrency: Option<i32>,
+    pub row_concurrency: Option<NumberOrTemplate<i32>>,
     /// `row` (default) binds `iter.<name>` to one row; `frame` is reserved.
     #[serde(default)]
     pub process: Option<String>,
@@ -859,8 +1243,9 @@ pub struct LoopSpec {
     pub mode: LoopMode,
 
     /// Maximum concurrent iterations in parallel mode / frames in cursor mode.
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub max_in_flight: Option<i32>,
+    pub max_in_flight: Option<NumberOrTemplate<i32>>,
 
     /// Frame sizing/leasing policy (cursor mode only).
     #[serde(default)]
@@ -1983,6 +2368,283 @@ fn default_attempt() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// noetl/server#617: a rendered template is read back as the field's type,
+    /// or fails naming the field, the template and the expected type (never
+    /// the rendered value, review r7).
+    #[test]
+    fn number_or_template_resolve() {
+        fn ok(v: &str) -> impl FnOnce(&str) -> crate::error::CoreResult<String> + '_ {
+            move |_| Ok(v.to_string())
+        }
+        let t = |s: &str| NumberOrTemplate::<i64>::Template(s.to_string());
+        assert_eq!(
+            NumberOrTemplate::Number(9i64)
+                .resolve("f", ok("x"))
+                .unwrap(),
+            9
+        );
+        assert_eq!(t("{{ n }}").resolve("f", ok(" 12\n")).unwrap(), 12);
+        assert_eq!(t("{{ n / 2 }}").resolve("f", ok("4.0")).unwrap(), 4);
+        for bad in ["", "abc", "2.5", "inf", "9223372036854775808"] {
+            let e = t("{{ n }}").resolve("x.max_rows", ok(bad)).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "Validation error: 'x.max_rows' template '{{ n }}' did not render to a \
+                 valid 64-bit integer"
+            );
+        }
+        // Review r1: whole numbers are read from the digits, never through an
+        // f64, so nothing above 2^53 is rounded into (or out of) range.
+        let int = |v: &str| t("{{ n }}").resolve("f", ok(v)).ok();
+        for (rendered, want) in [
+            ("9007199254740993", Some(9007199254740993)),
+            ("9007199254740993.0", Some(9007199254740993)),
+            ("9007199254740992.5", None),
+            ("9223372036854775807.000", Some(i64::MAX)),
+            ("9223372036854775807.5", None),
+            ("-9223372036854775808.0", Some(i64::MIN)),
+            ("9223372036854775808.0", None),
+            ("+7", Some(7)),
+            ("5.", Some(5)),
+            ("-0.0", Some(0)),
+            ("1e3", Some(1000)),
+            ("40E-1", Some(4)),
+            ("4.5e1", Some(45)),
+            ("1.25e1", None),
+            ("1e19", None),
+            ("1e400", None),
+            ("1e-400", None),
+            ("0.0e400", Some(0)),
+            (".5", None),
+            ("-", None),
+            ("1e", None),
+            ("1.2.3", None),
+            ("NaN", None),
+            ("0x10", None),
+        ] {
+            assert_eq!(int(rendered), want, "{rendered}");
+        }
+        // Review r4: extreme exponents are refused with the invalid-number
+        // error, not an arithmetic overflow panic.
+        for bad in [
+            "1e9223372036854775807",
+            "1e-9223372036854775808",
+            "12e9223372036854775807",
+            "1.5e-9223372036854775808",
+            "-1e9223372036854775807",
+            "1e9223372036854775808",
+        ] {
+            let e = t("{{ n }}").resolve("x.max_rows", ok(bad)).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "Validation error: 'x.max_rows' template '{{ n }}' did not render to a \
+                 valid 64-bit integer",
+                "{bad}"
+            );
+        }
+        assert_eq!(int("0e9223372036854775807"), Some(0));
+        assert_eq!(int("0e-9223372036854775808"), Some(0));
+        let i = |v: &str| NumberOrTemplate::<i32>::Template("{{ n }}".into()).resolve("f", ok(v));
+        assert!(i("1e9223372036854775807").is_err() && i("1e-9223372036854775808").is_err());
+        assert_eq!(i("-2147483648.0").unwrap(), i32::MIN);
+        assert_eq!(i("2147483647.000").unwrap(), i32::MAX);
+        assert!(i("2147483648").is_err() && i("2147483648.0").is_err());
+        assert!(i("2147483646.5").is_err());
+        let f = |v: &str| NumberOrTemplate::<f64>::Template("{{ n }}".into()).resolve("f", ok(v));
+        assert_eq!(f("2.5").unwrap(), 2.5);
+        assert!(f("NaN").is_err() && f("inf").is_err() && f("x").is_err());
+        // A render failure is passed through unchanged.
+        let e = t("{{ n }}")
+            .resolve("f", |_| {
+                Err(crate::error::CoreError::Template("boom".into()))
+            })
+            .unwrap_err();
+        assert_eq!(e.to_string(), "Template error: boom");
+    }
+
+    /// Review r7: a resolve error never carries the rendered value (it may be
+    /// a secret from the workload), and quotes the authored template bounded.
+    #[test]
+    fn number_or_template_error_omits_rendered_value() {
+        let renderer = crate::template::TemplateRenderer::new();
+        let mut ctx = std::collections::HashMap::new();
+        ctx.insert(
+            "workload".to_string(),
+            serde_json::json!({ "token": "s3cr3t-value" }),
+        );
+        let e = NumberOrTemplate::<i64>::Template("{{ workload.token }}".into())
+            .resolve("loop.spec.frame.max_rows", |t| renderer.render(t, &ctx))
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("s3cr3t"), "{e}");
+        assert_eq!(
+            e,
+            "Validation error: 'loop.spec.frame.max_rows' template '{{ workload.token }}' \
+             did not render to a valid 64-bit integer"
+        );
+
+        let long = format!("{{{{ {} }}}}", "é".repeat(200));
+        let e = NumberOrTemplate::<f64>::Template(long.clone())
+            .resolve("f", |_| Ok("x".into()))
+            .unwrap_err()
+            .to_string();
+        let quoted: String = long.chars().take(80).collect();
+        assert_eq!(
+            e,
+            format!("Validation error: 'f' template '{quoted}...' did not render to a valid finite number")
+        );
+    }
+
+    /// Review r1: a literal reads as exactly what the plain field it replaced
+    /// (origin/main's `Option<i64>` / `Option<f64>` / `Option<i32>`) read,
+    /// across YAML's lexical edge cases. The only differences are the
+    /// documented widenings serde's data model cannot tell apart.
+    #[test]
+    fn number_or_template_literals_match_the_plain_fields() {
+        #[derive(Deserialize)]
+        #[serde(bound = "T: Deserialize<'de>")]
+        struct Plain<T> {
+            #[serde(default)]
+            v: Option<T>,
+        }
+        #[derive(Deserialize)]
+        #[serde(bound = "T: Deserialize<'de> + TemplatedNumber")]
+        struct Templated<T> {
+            #[serde(default)]
+            v: Option<NumberOrTemplate<T>>,
+        }
+        fn both<T>(scalar: &str) -> (String, String)
+        where
+            T: for<'de> Deserialize<'de> + TemplatedNumber + std::fmt::Debug,
+        {
+            let doc = format!("v: {scalar}\n");
+            let plain = serde_yaml::from_str::<Plain<T>>(&doc).ok().map(|p| p.v);
+            let templated = serde_yaml::from_str::<Templated<T>>(&doc)
+                .ok()
+                .map(|p| p.v.map(|n| n.literal().expect("a literal")));
+            // Debug keeps -0.0 and NaN apart from 0.0.
+            (format!("{plain:?}"), format!("{templated:?}"))
+        }
+        // `|`-separated; some scalars contain spaces.
+        let scalars = concat!(
+            "0|-0|+0|00|-00|01|-01|+01|007|1|+1|-1|1.0|1.5|-0.0|+1.5|.5|5.|1e3|1E3|",
+            "1e-3|-1e3|1e400|.inf|-.inf|.nan|inf|NaN|0x10|-0x10|+0x10|0o17|-0o7|",
+            "0b101|0x|0x7fffffffffffffff|-0x8000000000000000|1_000|2147483647|",
+            "2147483648|-2147483648|-2147483649|9007199254740993|",
+            "9223372036854775807|9223372036854775808|-9223372036854775808|",
+            "-9223372036854775809|18446744073709551615|18446744073709551616|",
+            "340282366920938463463374607431768211456|true|false|~|null|\"5\"|'5'|",
+            "\"1.5\"|abc|[1]|{a: 1}|!custom 01|!custom 5",
+        )
+        .split('|');
+        // Integers in hex/octal/binary reach the visitor as the same integer
+        // as their decimal form, and a quoted leading-zero decimal as the same
+        // string as the plain one; the plain f64 field refused both.
+        let f64_widened = [
+            "0x10",
+            "-0x10",
+            "+0x10",
+            "0o17",
+            "-0o7",
+            "0b101",
+            "0x7fffffffffffffff",
+            "-0x8000000000000000",
+        ];
+        for s in scalars {
+            let (plain, templated) = both::<i64>(s);
+            assert_eq!(plain, templated, "i64: {s}");
+            let (plain, templated) = both::<i32>(s);
+            assert_eq!(plain, templated, "i32: {s}");
+            let (plain, templated) = both::<f64>(s);
+            if f64_widened.contains(&s) {
+                assert_eq!(plain, "None", "f64: {s} was refused");
+                assert_ne!(templated, "None", "f64: {s} is now read");
+            } else {
+                assert_eq!(plain, templated, "f64: {s}");
+            }
+        }
+        // Spot-check the values the reviewer named.
+        assert_eq!(both::<f64>("01").1, "Some(Some(1.0))");
+        assert_eq!(both::<f64>("-0").1, "Some(Some(-0.0))");
+        assert_eq!(both::<i64>("0x10").1, "Some(Some(16))");
+        // Review r3: a quoted leading-zero decimal reaches the visitor as the
+        // same string as the plain `01`, so an `f64` field must take it to keep
+        // reading the plain `01`; the published schema accepts that same
+        // string on `f64` fields (tests/schema_parity.rs), and nothing else
+        // that is not a template. Integer fields refuse it, as before.
+        let quoted = both::<f64>("\"01\"");
+        assert_eq!(
+            (quoted.0.as_str(), quoted.1.as_str()),
+            ("None", "Some(Some(1.0))")
+        );
+        for s in ["\"01\"", "'01'", "\"abc\"", "\"5\"", "\"1.5\""] {
+            assert_eq!(both::<i64>(s), ("None".into(), "None".into()), "i64: {s}");
+            assert_eq!(both::<i32>(s), ("None".into(), "None".into()), "i32: {s}");
+        }
+        for s in ["\"abc\"", "\"5\"", "\"1.5\"", "\"0x10\"", "\" 01\""] {
+            assert_eq!(both::<f64>(s), ("None".into(), "None".into()), "f64: {s}");
+        }
+        // Finite only, as the plain field: `0` then 400 digits overflows.
+        let huge = format!("0{}", "9".repeat(400));
+        assert_eq!(both::<f64>(&huge), ("None".into(), "None".into()));
+        // Review r10: no length cap. Beyond 308 digits after the `0`, the new
+        // field reads exactly what the old plain `Option<f64>` read: a finite
+        // literal of any length is accepted, an overflow refused by both.
+        let zeros_309 = format!("0{}", "0".repeat(309));
+        assert_eq!(
+            both::<f64>(&zeros_309),
+            ("Some(Some(0.0))".into(), "Some(Some(0.0))".into())
+        );
+        let neg_zeros_309 = format!("-0{}", "0".repeat(309));
+        assert_eq!(
+            both::<f64>(&neg_zeros_309),
+            ("Some(Some(-0.0))".into(), "Some(Some(-0.0))".into())
+        );
+        // 400 digits, non-zero: finite (`...1` = 1.0) and overflowing (nines).
+        let one_400 = format!("0{}1", "0".repeat(398));
+        assert_eq!(
+            both::<f64>(&one_400),
+            ("Some(Some(1.0))".into(), "Some(Some(1.0))".into())
+        );
+        let nines_400 = format!("0{}", "9".repeat(399));
+        assert_eq!(both::<f64>(&nines_400), ("None".into(), "None".into()));
+        for s in [&zeros_309, &neg_zeros_309, &one_400, &nines_400] {
+            let (plain, templated) = both::<f64>(s);
+            assert_eq!(plain, templated, "f64: {} digits", s.len());
+        }
+    }
+
+    /// Review r3: a string is a template exactly when the schema's template
+    /// pattern (an unanchored `{{ ... }}` / `{% ... %}` search) matches it.
+    #[test]
+    fn number_or_template_strings_follow_the_schema_template_pattern() {
+        let read = |s: &str| serde_yaml::from_str::<NumberOrTemplate<i64>>(s).ok();
+        for s in [
+            "'{{ x }}'",
+            "'{{}}'",
+            "'a {{ x }} b'",
+            "'{% if a %}1{% endif %}'",
+            "'{%%}'",
+            "'{{ a }} }} {{'",
+        ] {
+            assert!(
+                matches!(read(s), Some(NumberOrTemplate::Template(_))),
+                "{s}"
+            );
+        }
+        for s in [
+            "'}} {{'",
+            "'%} {%'",
+            "'{{'",
+            "'{{}'",
+            "'{%}'",
+            "'{ { x } }'",
+            "'x'",
+        ] {
+            assert_eq!(read(s), None, "{s}");
+        }
+    }
 
     #[test]
     fn test_tool_kind_subscription_parses() {

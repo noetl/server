@@ -185,7 +185,7 @@
       "serves": "an explicit `@latest` sub-playbook reference inside this root's pinned execution tree"
     }
   ],
-  "orchestrate_core_version": "0.2.3",
+  "orchestrate_core_version": "0.3.0",
   "tool_kinds": [
     {
       "availability": "Needs the server gate AND a worker started with NOETL_WORKER_AGENT_TOOL=true (noetl/worker#398, noetl-tools 4.5.0); otherwise the worker fails the command as an unknown tool. The shared pool refuses `framework: claude-code`. A playbook-bound `tools:` entry (`playbook: <path>`) is refused before the first model call unless the worker also sets NOETL_WORKER_AGENT_PLAYBOOK_TOOLS=true (noetl/worker v6.14.0); see the manifest's worker_runtime.agent.",

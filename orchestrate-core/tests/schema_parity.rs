@@ -196,6 +196,122 @@ fn schema_and_parser_agree_on_next_member_scalar_types() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// A cursor loop with one numeric `loop.spec` / `loop.spec.frame` field set.
+fn playbook_with_loop_field(field: &str, value: &str) -> String {
+    let (spec, frame) = if field == "max_in_flight" {
+        (format!("max_in_flight: {value}, "), String::new())
+    } else {
+        (String::new(), format!("{field}: {value}"))
+    };
+    format!(
+        "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: parity\n\
+         workflow:\n  - step: start\n    loop:\n      iterator: row\n\
+         \x20     cursor: {{ claim: \"select 1\" }}\n\
+         \x20     spec: {{ mode: cursor, {spec}frame: {{ {frame} }} }}\n\
+         \x20   tool: {{ kind: noop }}\n"
+    )
+}
+
+/// noetl/server#617 review r3: the numeric loop/frame fields
+/// (`NumberOrTemplate`) take the same values in the parser and the schema.
+/// (value, accepted by the integer fields, accepted by the float fields).
+const NUMERIC_FIELD_CASES: &[(&str, bool, bool)] = &[
+    ("5", true, true),
+    ("-1", true, true),
+    ("0x10", true, true),
+    ("1.5", false, true),
+    ("\"{{ workload.n }}\"", true, true),
+    ("\"{% if a %}1{% else %}2{% endif %}\"", true, true),
+    ("\"x {{ a }} y\"", true, true),
+    // Not template syntax under the schema's ordered pattern.
+    ("\"}} {{\"", false, false),
+    ("\"%} {%\"", false, false),
+    ("\"{{\"", false, false),
+    // Leading-zero decimals: a plain `f64` field read the plain `01`, which
+    // reaches both the parser and the schema as the string "01".
+    ("01", false, true),
+    ("\"01\"", false, true),
+    ("\"-007\"", false, true),
+    ("\"+01\"", false, true),
+    // Other strings.
+    ("\"5\"", false, false),
+    ("\"1.5\"", false, false),
+    ("\"abc\"", false, false),
+    ("\" 01\"", false, false),
+    ("\"\"", false, false),
+    // Other types.
+    ("true", false, false),
+    ("[1]", false, false),
+    ("{a: 1}", false, false),
+];
+
+#[test]
+fn schema_and_parser_agree_on_numeric_loop_fields() {
+    const INTEGER_FIELDS: &[&str] = &["max_in_flight", "max_rows", "max_bytes", "row_concurrency"];
+    const FLOAT_FIELDS: &[&str] = &["max_seconds", "lease_seconds", "heartbeat_seconds"];
+    let v = validator();
+    let mut mismatches = Vec::new();
+    // Review r10: long leading-zero decimals, finite at any length (no digit
+    // cap, as the old plain `Option<f64>` field read them).
+    let long_cases = [
+        (format!("\"0{}\"", "9".repeat(308)), false, true),
+        (format!("\"-0{}\"", "9".repeat(308)), false, true),
+        (format!("\"0{}\"", "0".repeat(309)), false, true),
+        (format!("\"0{}1\"", "0".repeat(398)), false, true),
+    ];
+    let cases = NUMERIC_FIELD_CASES
+        .iter()
+        .map(|&(value, int_ok, float_ok)| (value.to_string(), int_ok, float_ok))
+        .chain(long_cases);
+    for (value, int_ok, float_ok) in cases {
+        let (value, int_ok, float_ok) = (&value, &int_ok, &float_ok);
+        let fields = INTEGER_FIELDS
+            .iter()
+            .map(|f| (f, int_ok))
+            .chain(FLOAT_FIELDS.iter().map(|f| (f, float_ok)));
+        for (field, expected) in fields {
+            let yaml = playbook_with_loop_field(field, value);
+            let instance: serde_json::Value = serde_yaml::from_str(&yaml)
+                .unwrap_or_else(|e| panic!("{field}: {value}: not JSON-able: {e}"));
+            let schema_ok = v.is_valid(&instance);
+            let parsed = parse_playbook(&yaml);
+            if schema_ok != *expected || parsed.is_ok() != *expected {
+                mismatches.push(format!(
+                    "{field}: {value}: expected {expected}, schema {schema_ok}, parser {parsed:?}"
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// noetl/server#617 review r10: the one known superset. A JSON Schema pattern
+/// cannot express "parses to a finite number", so the float fields' schema
+/// admits a leading-zero string that overflows to infinity, which the parser
+/// refuses (as the old plain `Option<f64>` field did). Recorded here so the
+/// gap stays explicit; the parity test above does not claim the schema
+/// rejects it.
+#[test]
+fn schema_admits_overflowing_leading_zero_float_parser_refuses() {
+    const FLOAT_FIELDS: &[&str] = &["max_seconds", "lease_seconds", "heartbeat_seconds"];
+    let v = validator();
+    for digits in [309, 399] {
+        let value = format!("\"0{}\"", "9".repeat(digits));
+        for field in FLOAT_FIELDS {
+            let yaml = playbook_with_loop_field(field, &value);
+            let instance: serde_json::Value = serde_yaml::from_str(&yaml).unwrap();
+            assert!(
+                v.is_valid(&instance),
+                "{field}: schema superset ({digits} nines)"
+            );
+            assert!(
+                parse_playbook(&yaml).is_err(),
+                "{field}: parser refuses the non-finite value ({digits} nines)"
+            );
+        }
+    }
+}
+
 /// The router definition carries the keyword that encodes the r9/r10 rule, so
 /// a schemars upgrade or a refactor that drops it fails here by name.
 #[test]

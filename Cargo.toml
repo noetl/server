@@ -30,7 +30,7 @@ exclude = ["plugins/orchestrate", "plugins/playbook-wasm"]
 # `json-schema`: the DSL knowledge base (ai-meta RFC `dsl-knowledge-base.md`) —
 # `GET /api/dsl/schema` serves the schema derived from these types.  The wasm32
 # orchestrate plug-in does not enable it.
-noetl-orchestrate-core = { version = "0.2.3", path = "orchestrate-core", features = ["json-schema"] }
+noetl-orchestrate-core = { version = "0.3.0", path = "orchestrate-core", features = ["json-schema"] }
 # Async runtime
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
 # noetl/ai-meta#561 fused ingest: in-order `join_all` over pipelined publishes.
