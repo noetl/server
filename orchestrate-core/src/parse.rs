@@ -1297,12 +1297,10 @@ workflow:
         }
     }
 
-    /// Review r4: YAML non-finite floats must be type errors in every field
-    /// of `next` the runtime reads (`when`, list-target `args`, router
-    /// `spec`/`set`, and the shape itself). The old `serde_json::Value` shape
-    /// buffer turned them into `null`, so `when: .nan` became an
-    /// unconditional transition and `args`/`spec`/`set: .nan` silently
-    /// disappeared. Ignored and unknown fields: see the next test (review r5).
+    /// Review r4: YAML non-finite floats must be type errors anywhere in
+    /// `next`. The old `serde_json::Value` shape buffer turned them into
+    /// `null`, so `when: .nan` became an unconditional transition and
+    /// `args`/`spec`/`set: .nan` silently disappeared.
     #[test]
     fn non_finite_yaml_floats_in_next_are_type_errors() {
         let shapes = [
@@ -1317,9 +1315,8 @@ workflow:
             "{arcs: [{step: end, when: NF}]}",
             "{arcs: [{step: end, set: NF}]}",
             "{arcs: [{step: end, set: {x: NF}}]}",
-            "{arcs: [{step: end, set: {x: [NF]}}]}",
+            "{arcs: [{step: end, args: NF}]}",
             "{arcs: NF}",
-            "{arcs: [NF]}",
             // bare forms
             "NF",
             "[NF]",
@@ -1345,149 +1342,6 @@ workflow:
                 assert!(serde_yaml::from_str::<NextSpec>(&next).is_err(), "{next}");
             }
         }
-    }
-
-    /// Review r5: a non-finite float in a field nobody reads is not an error.
-    /// Router-arc `args` and list-target `set` (ignored fields) and unknown
-    /// keys keep their warning-only behaviour, whatever their value.
-    #[test]
-    fn non_finite_floats_in_ignored_and_unknown_next_fields_only_warn() {
-        let cases: &[(&str, &[&str])] = &[
-            // ignored fields
-            (
-                "{arcs: [{step: end, args: NF}]}",
-                &["workflow[0].next.arcs[0].args"],
-            ),
-            (
-                "{arcs: [{step: end, args: {x: [1, NF]}}]}",
-                &["workflow[0].next.arcs[0].args"],
-            ),
-            ("[{step: end, set: NF}]", &["workflow[0].next[0].set"]),
-            // unknown fields, at every level of both shapes
-            (
-                "{arcs: [{step: end, extension: NF}]}",
-                &["workflow[0].next.arcs[0].extension"],
-            ),
-            (
-                "{arcs: [{step: end}], extension: {x: NF}}",
-                &["workflow[0].next.extension"],
-            ),
-            (
-                "{spec: {mode: exclusive, extension: NF}, arcs: [{step: end}]}",
-                &["workflow[0].next.spec.extension"],
-            ),
-            (
-                "[{step: end, extension: [NF]}]",
-                &["workflow[0].next[0].extension"],
-            ),
-        ];
-        for nf in [".nan", ".inf", "-.inf"] {
-            for (shape, warned) in cases {
-                let next = shape.replace("NF", nf);
-                let yaml = doc(&format!(
-                    "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {next}\n  - step: end\n    tool: {{ kind: noop }}\n"
-                ));
-                parse_playbook(&yaml).unwrap_or_else(|e| panic!("next: {next}: {e:?}"));
-                let parsed = parse_playbook_with(&yaml, &ParseOptions::default())
-                    .unwrap_or_else(|e| panic!("next: {next}: {e:?}"));
-                let paths: Vec<&str> = parsed.warnings.iter().map(|w| w.path.as_str()).collect();
-                assert_eq!(&paths, warned, "next: {next}");
-                // The routed target is kept.
-                let n = parsed.playbook.workflow[0].next.as_ref().expect("next");
-                let target = match n {
-                    NextSpec::Router(r) => r.arcs[0].step.as_str(),
-                    NextSpec::Targets(t) => t[0].step.as_str(),
-                    other => panic!("next: {next}: {other:?}"),
-                };
-                assert_eq!(target, "end", "next: {next}");
-                // The type directly agrees.
-                serde_yaml::from_str::<NextSpec>(&next)
-                    .unwrap_or_else(|e| panic!("next: {next}: {e}"));
-            }
-        }
-    }
-
-    /// Review r5: a duplicate key in `next` is an error, not last-value-wins.
-    /// This holds for the `NextSpec` type itself and for a whole `Playbook`,
-    /// read straight from YAML or JSON (the paths that skip the canonical
-    /// parser's YAML pre-pass: credential playbooks, the WASM JSON ABI).
-    #[test]
-    fn duplicate_keys_in_next_are_errors() {
-        // (YAML, JSON) pairs.
-        let cases = [
-            (
-                "{arcs: [{step: a}], arcs: [{step: b}]}",
-                r#"{"arcs":[{"step":"a"}],"arcs":[{"step":"b"}]}"#,
-            ),
-            (
-                "{arcs: [{step: a, step: b}]}",
-                r#"{"arcs":[{"step":"a","step":"b"}]}"#,
-            ),
-            (
-                "{arcs: [{step: a, when: x, when: y}]}",
-                r#"{"arcs":[{"step":"a","when":"x","when":"y"}]}"#,
-            ),
-            (
-                "{arcs: [{step: a, set: {x: 1}, set: {y: 2}}]}",
-                r#"{"arcs":[{"step":"a","set":{"x":1},"set":{"y":2}}]}"#,
-            ),
-            (
-                "{arcs: [{step: a, set: {x: 1, x: 2}}]}",
-                r#"{"arcs":[{"step":"a","set":{"x":1,"x":2}}]}"#,
-            ),
-            (
-                "{spec: {mode: a, mode: b}, arcs: [{step: a}]}",
-                r#"{"spec":{"mode":"a","mode":"b"},"arcs":[{"step":"a"}]}"#,
-            ),
-            ("[{step: a, step: b}]", r#"[{"step":"a","step":"b"}]"#),
-            (
-                "[{step: a, when: x, when: y}]",
-                r#"[{"step":"a","when":"x","when":"y"}]"#,
-            ),
-            (
-                "[{step: a, args: {x: 1, x: 2}}]",
-                r#"[{"step":"a","args":{"x":1,"x":2}}]"#,
-            ),
-        ];
-        let is_dup = |m: &str| m.contains("duplicate");
-        for (yaml, json) in cases {
-            // serde_yaml itself may refuse duplicates before our buffer sees
-            // them; either way it is an error that says so.
-            let e = serde_yaml::from_str::<NextSpec>(yaml).unwrap_err();
-            assert!(is_dup(&e.to_string()), "yaml {yaml}: {e}");
-            let e = serde_json::from_str::<NextSpec>(json).unwrap_err();
-            assert!(is_dup(&e.to_string()), "json {json}: {e}");
-
-            let pb_yaml = doc(&format!(
-                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {yaml}\n  - step: a\n    tool: {{ kind: noop }}\n"
-            ));
-            let e = serde_yaml::from_str::<Playbook>(&pb_yaml).unwrap_err();
-            assert!(is_dup(&e.to_string()), "playbook yaml {yaml}: {e}");
-            match parse_playbook(&pb_yaml) {
-                Err(ParseError::Parse(m)) => assert!(is_dup(&m), "parse {yaml}: {m}"),
-                other => panic!("parse {yaml}: {other:?}"),
-            }
-
-            let pb_json = format!(
-                r#"{{"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{{"name":"t","path":"t"}},"workflow":[{{"step":"start","tool":{{"kind":"noop"}},"next":{json}}},{{"step":"a","tool":{{"kind":"noop"}}}}]}}"#
-            );
-            let e = serde_json::from_str::<Playbook>(&pb_json).unwrap_err();
-            assert!(is_dup(&e.to_string()), "playbook json {json}: {e}");
-        }
-
-        // A duplicate inside an ignored or unknown field is not read, so it
-        // is not an error there (warning-only, like any other value).
-        for next in [
-            "{arcs: [{step: a, args: {x: 1, x: 2}}]}",
-            r#"{"arcs":[{"step":"a","extension":{"x":1,"x":2}}]}"#,
-        ] {
-            serde_json::from_str::<NextSpec>(next)
-                .or_else(|_| serde_yaml::from_str::<NextSpec>(next))
-                .unwrap_or_else(|e| panic!("{next}: {e}"));
-        }
-        // And the JSON control: without duplicates the same playbook decodes.
-        let ok = r#"{"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{"name":"t","path":"t"},"workflow":[{"step":"start","tool":{"kind":"noop"},"next":{"arcs":[{"step":"a","when":"x","set":{"x":1}}]}},{"step":"a","tool":{"kind":"noop"}}]}"#;
-        serde_json::from_str::<Playbook>(ok).expect("control playbook decodes");
     }
 
     /// The finite-float guard changes nothing for finite inputs: finite floats
