@@ -955,7 +955,8 @@ pub struct NextRouter {
     #[serde(default)]
     pub spec: Option<NextRouterSpec>,
 
-    /// List of arcs (outgoing transitions).
+    /// List of arcs (outgoing transitions). Optional: a missing `arcs` is an
+    /// empty router, unless the map has `step` (then it is rejected).
     #[serde(default)]
     pub arcs: Vec<NextArc>,
 }
@@ -978,7 +979,9 @@ pub struct CanonicalNextTarget {
 
 /// Next step specification - supports multiple formats for compatibility: a
 /// step name, a list of step names, a list of `{ step, when?, args? }` targets,
-/// or a router map `{ spec?, arcs }`. A list is never read as a router.
+/// or a router map `{ spec?, arcs? }`. A router with no `arcs` is an empty
+/// router (it dispatches nothing), except a map with `step` and no `arcs`,
+/// which is rejected. A list is never read as a router.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]

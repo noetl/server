@@ -15,16 +15,22 @@
 //! 1. YAML syntax check.
 //! 2. Rejects step-level `case:` blocks (the canonical format uses `step.when` and
 //!    `next[].when`/`next.arcs[].when`).
-//! 3. Collects **warnings** (only when [`ParseOptions::collect_warnings`] is
+//! 3. Rejects non-finite floats (`.nan`, `.inf`, `-.inf`, any spelling) in the
+//!    `next` fields the runtime keeps: `next` itself, list entries and their
+//!    `step`/`when`/`args`, router `spec` and its known keys, `arcs`, and arc
+//!    `step`/`when`/`set`. This is a hard [`ParseError`], raised before any
+//!    warning is collected; unknown keys and ignored fields (list-entry `set`,
+//!    arc `args`) are not checked.
+//! 4. Collects **warnings** (only when [`ParseOptions::collect_warnings`] is
 //!    set; [`parse_playbook`], the server's execute path, never walks for them) for keys the grammar does not know (every closed
 //!    authoring struct, including `tool.eval` entries) and for fields it parses
 //!    but no runtime reads (step `vars`, router-arc `args`, list-form
 //!    `next[].set`, top-level `vars`, `step.spec.timeout`/`on_error`,
 //!    `loop.spec.max_in_flight`, the advisory `loop.spec.frame` fields,
 //!    `workbook[].sink`, `tool.eval`). Warnings never fail a parse.
-//! 4. Deserialises into [`Playbook`] under the effective tool-kind gates.
-//! 5. Resolves `tool.kind: workbook` references into inline tool specs.
-//! 6. Runs [`validate_playbook`] (apiVersion, kind, `start` step, unique names,
+//! 5. Deserialises into [`Playbook`] under the effective tool-kind gates.
+//! 6. Resolves `tool.kind: workbook` references into inline tool specs.
+//! 7. Runs [`validate_playbook`] (apiVersion, kind, `start` step, unique names,
 //!    tool/eval/loop/next checks).
 
 use std::collections::{HashMap, HashSet};

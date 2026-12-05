@@ -498,7 +498,7 @@
       "properties": {
         "arcs": {
           "default": [],
-          "description": "List of arcs (outgoing transitions).",
+          "description": "List of arcs (outgoing transitions). Optional: a missing `arcs` is an\nempty router, unless the map has `step` (then it is rejected).",
           "items": {
             "$ref": "#/$defs/NextArc"
           },
@@ -558,7 +558,7 @@
           "description": "Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` (a map)."
         }
       ],
-      "description": "Next step specification - supports multiple formats for compatibility: a\nstep name, a list of step names, a list of `{ step, when?, args? }` targets,\nor a router map `{ spec?, arcs }`. A list is never read as a router."
+      "description": "Next step specification - supports multiple formats for compatibility: a\nstep name, a list of step names, a list of `{ step, when?, args? }` targets,\nor a router map `{ spec?, arcs? }`. A router with no `arcs` is an empty\nrouter (it dispatches nothing), except a map with `step` and no `arcs`,\nwhich is rejected. A list is never read as a router."
     },
     "PipelineItem": {
       "anyOf": [
