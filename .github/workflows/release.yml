@@ -114,7 +114,12 @@ jobs:
           if cargo search noetl-orchestrate-core 2>/dev/null | grep -q "noetl-orchestrate-core = \"${VER}\""; then
             echo "noetl-orchestrate-core ${VER} already on crates.io; skipping."
           else
-            OUTPUT="$(cargo publish -p noetl-orchestrate-core 2>&1)" || {
+            # --allow-dirty: the stamp step above rewrites the ROOT Cargo.toml (the
+            # server version), which is not part of this crate's package; cargo's
+            # dirty-tree check is workspace-wide and refused the publish
+            # (release-server run 47470920507, v3.166.0). orchestrate-core's own
+            # files are untouched by the stamp.
+            OUTPUT="$(cargo publish -p noetl-orchestrate-core --allow-dirty 2>&1)" || {
               echo "$OUTPUT"
               echo "$OUTPUT" | grep -q "already exists" && echo "already published; continuing." || exit 1
             }
