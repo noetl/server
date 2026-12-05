@@ -146,6 +146,7 @@ fn parse_inner(
         serde_yaml::from_str(yaml_content).map_err(|e| ParseError::Parse(e.to_string()))?;
 
     validate_no_case_blocks(&value)?;
+    validate_finite_next(&value)?;
     let warnings = if collect_warnings {
         playbook_warnings(&value)
     } else {
@@ -251,6 +252,139 @@ fn resolve_workbook_references(playbook: &mut Playbook) -> ParseResult<()> {
     }
 
     Ok(())
+}
+
+/// Reject YAML non-finite floats (`.nan`, `.inf`, `-.inf`, any spelling) in
+/// the `next` fields the runtime keeps (review r4).
+///
+/// `NextSpec` decodes through a `serde_json::Value` buffer, and JSON has no
+/// NaN or infinity: such a float becomes `null`. So `when: .nan` decoded as
+/// "no condition" (an unconditional transition) and a `.nan` in `args`, `set`
+/// or `spec` silently vanished. Only retained fields are checked: `next`
+/// itself, list entries and their `step`/`when`/`args`, router `spec` and its
+/// known keys, `arcs`, and arc `step`/`when`/`set`. Unknown keys and the
+/// ignored fields (list-entry `set`, arc `args`) are left alone; they only
+/// ever produce warnings. Map keys are not checked (their spelling is kept).
+fn validate_finite_next(value: &serde_yaml::Value) -> ParseResult<()> {
+    let Some(workflow) = value.get("workflow").and_then(|w| w.as_sequence()) else {
+        return Ok(());
+    };
+    for (idx, step) in workflow.iter().enumerate() {
+        let Some(next) = step.get("next") else {
+            continue;
+        };
+        if let Some((path, f)) = non_finite_in_next(next, "next".to_string()) {
+            let fallback = format!("workflow[{idx}]");
+            let label = step
+                .get("step")
+                .and_then(|s| s.as_str())
+                .unwrap_or(&fallback);
+            let shown = if f.is_nan() {
+                ".nan"
+            } else if f > 0.0 {
+                ".inf"
+            } else {
+                "-.inf"
+            };
+            return Err(ParseError::Parse(format!(
+                "Step '{label}': {path} is a non-finite float ({shown}), which a next field \
+                 cannot hold. Quote it if a string was meant."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn untag(v: &serde_yaml::Value) -> &serde_yaml::Value {
+    match v {
+        serde_yaml::Value::Tagged(t) => untag(&t.value),
+        other => other,
+    }
+}
+
+/// First non-finite float in the retained parts of a `next` value.
+fn non_finite_in_next(next: &serde_yaml::Value, path: String) -> Option<(String, f64)> {
+    use serde_yaml::Value;
+    match untag(next) {
+        // Router form: { spec: { mode }, arcs: [ { step, when, set } ] }
+        Value::Mapping(m) => {
+            for (k, v) in m {
+                match k.as_str() {
+                    Some("spec") => {
+                        let spath = format!("{path}.spec");
+                        let found = match untag(v) {
+                            Value::Mapping(_) => non_finite_in_entry(v, spath, ROUTER_SPEC_KEYS),
+                            _ => non_finite_anywhere(v, spath),
+                        };
+                        if found.is_some() {
+                            return found;
+                        }
+                    }
+                    Some("arcs") => {
+                        let apath = format!("{path}.arcs");
+                        let found = match untag(v) {
+                            Value::Sequence(arcs) => {
+                                arcs.iter().enumerate().find_map(|(j, arc)| {
+                                    non_finite_in_entry(arc, format!("{apath}[{j}]"), ARC_KEYS)
+                                })
+                            }
+                            _ => non_finite_anywhere(v, apath),
+                        };
+                        if found.is_some() {
+                            return found;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        // List form: [ "name" | { step, when, args } ]
+        Value::Sequence(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(j, item)| non_finite_in_entry(item, format!("{path}[{j}]"), TARGET_KEYS)),
+        other => non_finite_anywhere(other, path),
+    }
+}
+
+/// A list entry, arc or router spec: check the retained `keys` of a map (any
+/// other key is unknown or ignored), or the whole value if it is not a map.
+fn non_finite_in_entry(
+    entry: &serde_yaml::Value,
+    path: String,
+    keys: &[&str],
+) -> Option<(String, f64)> {
+    match untag(entry) {
+        serde_yaml::Value::Mapping(m) => m.iter().find_map(|(k, v)| {
+            let k = k.as_str().filter(|k| keys.contains(k))?;
+            non_finite_anywhere(v, format!("{path}.{k}"))
+        }),
+        _ => non_finite_anywhere(entry, path),
+    }
+}
+
+/// First non-finite float at any depth of a retained value.
+fn non_finite_anywhere(v: &serde_yaml::Value, path: String) -> Option<(String, f64)> {
+    use serde_yaml::Value;
+    match untag(v) {
+        Value::Number(n) => n.as_f64().filter(|f| !f.is_finite()).map(|f| (path, f)),
+        Value::Sequence(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| non_finite_anywhere(item, format!("{path}[{i}]"))),
+        Value::Mapping(m) => m.iter().find_map(|(k, item)| {
+            let key = match untag(k) {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => "null".to_string(),
+                _ => "<key>".to_string(),
+            };
+            non_finite_anywhere(item, format!("{path}.{key}"))
+        }),
+        _ => None,
+    }
 }
 
 /// Reject step-level `case:` blocks.
@@ -1335,6 +1469,133 @@ workflow:
         let n: NextSpec = serde_json::from_str(r#"[{"step":"end"}]"#).unwrap();
         assert!(matches!(n, NextSpec::Targets(_)));
         assert!(serde_json::from_str::<NextSpec>(r#"[{}, []]"#).is_err());
+    }
+
+    fn with_next(next: &str) -> String {
+        doc(&format!(
+            "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {next}\n  - step: end\n    tool: {{ kind: noop }}\n"
+        ))
+    }
+
+    /// Review r4: a non-finite float in a retained `next` field is a named
+    /// parse error, not a silent `null` (`when: .nan` was an unconditional
+    /// transition; `.nan` in `args`/`set`/`spec` vanished).
+    #[test]
+    fn non_finite_floats_in_retained_next_fields_are_rejected() {
+        let positions: &[(&str, &str)] = &[
+            // list form
+            ("[{step: end, when: NF}]", "next[0].when"),
+            ("[{step: end, args: {x: NF}}]", "next[0].args.x"),
+            (
+                "[{step: end, args: {x: [1, {y: NF}]}}]",
+                "next[0].args.x[1].y",
+            ),
+            ("[{step: end, args: {x: !t NF}}]", "next[0].args.x"),
+            ("[{step: NF}]", "next[0].step"),
+            ("[NF]", "next[0]"),
+            ("NF", "next"),
+            // router form
+            ("{spec: NF, arcs: [{step: end}]}", "next.spec"),
+            ("{spec: {mode: NF}, arcs: [{step: end}]}", "next.spec.mode"),
+            ("{arcs: NF}", "next.arcs"),
+            ("{arcs: [NF]}", "next.arcs[0]"),
+            ("{arcs: [{step: end, when: NF}]}", "next.arcs[0].when"),
+            ("{arcs: [{step: end, set: {x: NF}}]}", "next.arcs[0].set.x"),
+            (
+                "{arcs: [{step: end, set: {x: {y: [NF]}}}]}",
+                "next.arcs[0].set.x.y[0]",
+            ),
+            ("{arcs: [{step: end, set: NF}]}", "next.arcs[0].set"),
+        ];
+        for nf in [
+            ".nan", ".NaN", ".NAN", ".inf", "+.inf", "-.inf", ".Inf", "-.INF", "+.INF",
+        ] {
+            for (form, path) in positions {
+                let next = form.replace("NF", nf);
+                let yaml = with_next(&next);
+                for res in [
+                    parse_playbook(&yaml).map(|_| ()),
+                    parse_playbook_with(&yaml, &ParseOptions::default()).map(|_| ()),
+                ] {
+                    match res {
+                        Err(ParseError::Parse(m)) => assert!(
+                            m.starts_with(&format!("Step 'start': {path} is a non-finite float")),
+                            "next: {next}: {m}"
+                        ),
+                        other => panic!("next: {next} must be rejected, got {other:?}"),
+                    }
+                }
+            }
+        }
+        // Quoted, it is just a string.
+        let pb = parse_playbook(&with_next("[{step: end, args: {x: \".nan\"}}]")).unwrap();
+        let Some(NextSpec::Targets(t)) = &pb.workflow[0].next else {
+            panic!("targets")
+        };
+        assert_eq!(t[0].args.as_ref().unwrap()["x"], serde_json::json!(".nan"));
+    }
+
+    /// The non-finite check stays out of unknown and ignored fields: those
+    /// still parse with only a warning.
+    #[test]
+    fn non_finite_floats_in_unknown_or_ignored_next_fields_only_warn() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "{arcs: [{step: end, args: {x: .nan}}]}",
+                "next.arcs[0].args",
+            ),
+            ("{arcs: [{step: end, args: .inf}]}", "next.arcs[0].args"),
+            (
+                "{arcs: [{step: end, extension: .nan}]}",
+                "next.arcs[0].extension",
+            ),
+            ("{arcs: [{step: end}], extension: -.inf}", "next.extension"),
+            (
+                "{spec: {mode: exclusive, extension: .nan}, arcs: [{step: end}]}",
+                "next.spec.extension",
+            ),
+            ("[{step: end, set: {x: .nan}}]", "next[0].set"),
+            ("[{step: end, extension: .NaN}]", "next[0].extension"),
+        ];
+        for (next, path) in cases {
+            let parsed = parse_playbook_with(&with_next(next), &ParseOptions::default())
+                .unwrap_or_else(|e| panic!("next: {next}: {e:?}"));
+            let paths: Vec<&str> = parsed.warnings.iter().map(|w| w.path.as_str()).collect();
+            assert_eq!(paths, vec![format!("workflow[0].{path}")], "next: {next}");
+            parse_playbook(&with_next(next)).unwrap_or_else(|e| panic!("next: {next}: {e:?}"));
+        }
+    }
+
+    /// Non-string scalar keys in `args`/`set` keep their source spelling
+    /// (as at r3): `True` is not `true`, `~` is not `null`, `0x1` is not `1`.
+    #[test]
+    fn next_scalar_keys_keep_their_spelling() {
+        let pb = parse_playbook(&with_next(
+            "{arcs: [{step: end, set: {True: a, ~: b, 0x1: c}}]}",
+        ))
+        .unwrap();
+        let Some(NextSpec::Router(r)) = &pb.workflow[0].next else {
+            panic!("router")
+        };
+        let set = serde_json::to_value(&r.arcs[0].set_vars).unwrap();
+        let mut keys: Vec<String> = set.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["0x1", "True", "~"]);
+
+        let pb =
+            parse_playbook(&with_next("[{step: end, args: {True: a, ~: b, 0x1: c}}]")).unwrap();
+        let Some(NextSpec::Targets(t)) = &pb.workflow[0].next else {
+            panic!("targets")
+        };
+        let mut keys: Vec<&str> = t[0]
+            .args
+            .as_ref()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["0x1", "True", "~"]);
     }
 
     /// Review r3: one `$schema` policy. A top-level `$schema` is known, so
