@@ -2547,7 +2547,7 @@ dependencies = [
  "chrono",
  "hex",
  "noetl-orchestrate-core",
- "noetl-rhai-pure 0.1.0 (git+https://github.com/noetl/tools?rev=faf8a33f5be4848730ffb6eb4dc32fc42a222cf7)",
+ "noetl-rhai-pure 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "noetl-tools",
  "rhai",
  "serde",
@@ -2561,6 +2561,11 @@ name = "noetl-rhai-pure"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb99a2de326885e318f85c049ee710b43be68e53d39c80a19051c06a0a90d68f"
+dependencies = [
+ "rhai",
+ "serde_json",
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "noetl-rhai-pure"
@@ -3411,6 +3416,8 @@ dependencies = [
  "num-traits",
  "once_cell",
  "rhai_codegen",
+ "serde",
+ "serde_json",
  "smallvec",
  "smartstring",
  "thin-vec",

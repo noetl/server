@@ -29,10 +29,14 @@ serde_json = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 # `kind: rhai` steps: the worker rhai tool's pure functions, JSON bridge and
 # scope (noetl/tools rhai-pure), so a compiled step gives the worker's result.
-# Switch to the crates.io release (0.1) once noetl-tools publishes it.
+# The crates.io release (0.1.0, default `engine` feature): the SAME copy
+# noetl-orchestrate-core's purity gate links (core enables no engine; cargo
+# unifies the two into one package here), so the gate's host-only list and this
+# module's engine cannot come from different sources. Only the dev-only
+# noetl-tools below still brings a git copy of it (the worker's, for parity).
 # The worker's rhai, exactly (noetl/worker Cargo.lock): parity is per version.
 rhai = { version = "=1.26.1", default-features = false }
-noetl-rhai-pure = { git = "https://github.com/noetl/tools", rev = "faf8a33f5be4848730ffb6eb4dc32fc42a222cf7" }
+noetl-rhai-pure = "0.1.0"
 
 # wasm32: no clock. rhai's own `timestamp` (the only path to web-time /
 # wasm-bindgen) is removed, so the module keeps zero imports. Pure scripts
@@ -46,8 +50,13 @@ noetl-orchestrate-core = { path = "../../orchestrate-core" }
 serde_json = "1.0"
 
 [dev-dependencies]
-# Parity (tests/rhai_parity.rs): the worker's own rhai tool, same rev as
-# noetl-rhai-pure above. Dev-only: never in the wasm module.
+# `metadata` lets a test list the functions an engine has registered
+# (`Engine::gen_fn_signatures`), to prove the compiled engine LACKS the
+# host-only ones. Dev-only: not in the wasm module, not in `cargo build`.
+rhai = { version = "=1.26.1", default-features = false, features = ["metadata"] }
+# Parity (tests/rhai_parity.rs): the worker's own rhai tool (noetl/tools at the
+# rev that published noetl-rhai-pure 0.1.0's source). Dev-only: never in the
+# wasm module.
 noetl-tools = { git = "https://github.com/noetl/tools", rev = "faf8a33f5be4848730ffb6eb4dc32fc42a222cf7", default-features = false }
 # The hot-reload test hosts the built modules the way the worker does
 # (alloc + entry(ptr,len) -> packed i64), plus fuel. Same major as the worker.

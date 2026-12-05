@@ -430,14 +430,30 @@ mod tests {
         assert!(e.contains("step 'start'") && e.contains("Rhai error"), "{e}");
     }
 
-    /// The scanner orchestrate-core uses and the engine this module runs come
-    /// from the same crate, so the lists can't drift; check the engine really
-    /// lacks every host-only function.
+    /// The purity gate (`orchestrate-core`'s `catalog::purity`) and the engine
+    /// this module runs link ONE copy of `noetl-rhai-pure` (crates.io 0.1.0), so
+    /// the host-only list the gate refuses is the list the engine must lack.
+    /// Check that by asking the engine what it has registered, not by calling
+    /// each function (a call with the wrong arity or type fails whether or not
+    /// the function exists, which proves nothing).
     #[test]
     fn the_compiled_engine_lacks_every_host_only_function() {
         let e = noetl_rhai_pure::pure_engine();
+        let sigs = e.gen_fn_signatures(true);
+        // A signature reads `[private ]name(arg: T, ...) -> R`: the name is the
+        // last word before the first `(`.
+        let registered = |name: &str| {
+            sigs.iter().any(|sig| sig.split('(').next().and_then(|h| h.split_whitespace().last()) == Some(name))
+        };
+        // Two-sided: the probe sees functions that ARE registered (the pure ones,
+        // and rhai's own `len`), so "absent" below is a real finding, not a blind spot.
+        for present in ["parse_json", "to_json", "contains", "contains_any", "sha256_hex", "len"] {
+            assert!(registered(present), "probe cannot see registered `{present}`");
+        }
+        // `timestamp` is rhai's own clock: native test builds have it, the wasm32
+        // build removes it (`no_time`), and the purity gate refuses it either way.
         for f in noetl_rhai_pure::HOST_ONLY_FUNCTIONS.iter().filter(|f| **f != "timestamp") {
-            assert!(e.eval::<noetl_rhai_pure::rhai::Dynamic>(&format!("{f}(\"x\")")).is_err(), "{f}");
+            assert!(!registered(f), "host-only `{f}` is registered in the compiled engine");
         }
     }
 

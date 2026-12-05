@@ -46,8 +46,11 @@ def scan(path):
                     _, j = leb(b, j)
                     if fl & 1:
                         _, j = leb(b, j)
-                else:
+                elif k == 3:  # global: value type, mutability
                     j += 2
+                else:  # 4 = tag: attribute byte, then a type index (LEB128)
+                    j += 1
+                    _, j = leb(b, j)
                 imports.append(f"{m}.{f}")
         elif sid == 7:
             c, j = leb(b, i)
