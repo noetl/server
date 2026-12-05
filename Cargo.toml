@@ -17,7 +17,7 @@ members = ["orchestrate-core"]
 # pulls it in.  Built explicitly:
 #   cargo build --release --target wasm32-unknown-unknown \
 #     --manifest-path plugins/orchestrate/Cargo.toml
-exclude = ["plugins/orchestrate"]
+exclude = ["plugins/orchestrate", "plugins/playbook-wasm"]
 
 [dependencies]
 # Pure orchestrator drive core (one source → native + wasm32; noetl/ai-meta#108).
@@ -30,9 +30,11 @@ exclude = ["plugins/orchestrate"]
 # `json-schema`: the DSL knowledge base (ai-meta RFC `dsl-knowledge-base.md`) —
 # `GET /api/dsl/schema` serves the schema derived from these types.  The wasm32
 # orchestrate plug-in does not enable it.
-noetl-orchestrate-core = { version = "0.1.0", path = "orchestrate-core", features = ["json-schema"] }
+noetl-orchestrate-core = { version = "0.3.0", path = "orchestrate-core", features = ["json-schema"] }
 # Async runtime
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
+# noetl/ai-meta#561 fused ingest: in-order `join_all` over pipelined publishes.
+futures = "0.3"
 
 # Web framework
 axum = { version = "0.8", features = ["macros"] }
@@ -247,7 +249,7 @@ ehdb-l0 = { git = "https://github.com/noetl/ehdb", tag = "v0.15.1" }
 #
 # ehgraph does not link EHDB (its E8), so this pin cannot put a second ehdb-l0 in
 # the graph. It does bring arrow 53 (arrow-array/-ipc/-schema) for snapshots.
-ehgraph = { git = "https://github.com/noetl/ehgraph", rev = "760f5724dd01786e173f880fbffc190a61654ddd" }
+ehgraph = { git = "https://github.com/noetl/ehgraph", rev = "f200516d2f321082e5d6152d1a607f4b96d65718" }
 # Value type for the JetStream KV puts in `src/coherence.rs` (multi-replica
 # watermark/descriptor coherence, RFC #115 program-scale).  Matches the version
 # async-nats already pulls in transitively.
@@ -293,6 +295,10 @@ subtle = "2.6"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
+# Catalog source fetch (noetl/ai-meta#548 Phase 2): gs://, s3://, az:// and MinIO
+# through one maintained client rather than three hand-rolled ones
+# (agents/rules/self-sufficiency.md). Same major the CLI executor already ships.
+object_store = { version = "0.11", default-features = false, features = ["aws", "gcp", "azure"] }
 # Secrets Wallet Phase 5a (noetl/ai-meta#61) — sealed payload primitives
 # (src/crypto/sealed.rs).  X25519 ECDH + HKDF-SHA256 key derivation + ChaCha20-
 # Poly1305 AEAD, no SDK dep tree.  The recipient (worker) holds a long-lived

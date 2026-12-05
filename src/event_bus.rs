@@ -167,6 +167,23 @@ impl EhdbEventPublisher {
         }
         out
     }
+
+    /// Publish several events of ONE execution as one pipelined burst
+    /// (noetl/ai-meta#561 fused ingest) — see
+    /// [`EhdbCommandPublisher::publish_many`]. Same payloads, same order.
+    pub async fn publish_events(
+        &self,
+        execution_id: i64,
+        items: &[(i64, &[u8])],
+    ) -> Result<Vec<u64>, String> {
+        let out = self.inner.publish_many(execution_id, items).await;
+        if out.is_ok() {
+            if let Some(addr) = self.inner.addr_for_execution(execution_id) {
+                crate::runtime_registry::mirror_ehdb_tier_seen(addr);
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -192,7 +209,10 @@ mod tests {
         let stale = EventBusMode::from_env_value("nats").unwrap_err();
 
         assert!(unset.contains("required and unset"), "{unset}");
-        assert!(typo.contains("ehbd"), "the typo must be quoted back: {typo}");
+        assert!(
+            typo.contains("ehbd"),
+            "the typo must be quoted back: {typo}"
+        );
         assert!(
             stale.contains("no longer exists"),
             "a stale nats must say the transport is gone, not just 'invalid': {stale}"
@@ -218,8 +238,18 @@ mod tests {
     #[test]
     fn no_unrecognised_value_ever_yields_a_mode() {
         for v in [
-            "", " ", "ehbd", "EHDB ehdb", "natss", "true", "1", "off", "none",
-            "shadow-mode", "ehdb;shadow", "\u{0}",
+            "",
+            " ",
+            "ehbd",
+            "EHDB ehdb",
+            "natss",
+            "true",
+            "1",
+            "off",
+            "none",
+            "shadow-mode",
+            "ehdb;shadow",
+            "\u{0}",
         ] {
             assert!(
                 EventBusMode::from_env_value(v).is_err(),

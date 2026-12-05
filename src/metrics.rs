@@ -175,6 +175,52 @@ pub fn orchestrate_drive_total() -> &'static IntCounterVec {
     })
 }
 
+/// `noetl_execution_wait_total{outcome}` (noetl/ai-meta#559): `woken` (a
+/// terminal row woke waiters), `returned_terminal`, `returned_timeout`,
+/// `rechecked` (the 1 s safety re-check ran).
+pub fn record_execution_wait(outcome: &str) {
+    static M: OnceLock<IntCounterVec> = OnceLock::new();
+    M.get_or_init(|| {
+        let counter = IntCounterVec::new(
+            Opts::new(
+                "noetl_execution_wait_total",
+                "Execution wait long-poll events by outcome (noetl/ai-meta#559).",
+            ),
+            &["outcome"],
+        )
+        .expect("static counter spec must be valid");
+        registry()
+            .register(Box::new(counter.clone()))
+            .expect("counter registration must succeed");
+        counter
+    })
+    .with_label_values(&[outcome])
+    .inc();
+}
+
+/// `noetl_await_park_total{outcome}` (noetl/ai-meta#559 2b): `parked`,
+/// `refused_no_parent`, `refused_step_shape`, `held_for_parent`,
+/// `resumed_completed`, `resumed_failed`, `resumed_cancelled`, `resumed_timeout`.
+pub fn record_await_park(outcome: &str) {
+    static M: OnceLock<IntCounterVec> = OnceLock::new();
+    M.get_or_init(|| {
+        let counter = IntCounterVec::new(
+            Opts::new(
+                "noetl_await_park_total",
+                "Parked kind: playbook awaits by outcome (noetl/ai-meta#559).",
+            ),
+            &["outcome"],
+        )
+        .expect("static counter spec must be valid");
+        registry()
+            .register(Box::new(counter.clone()))
+            .expect("counter registration must succeed");
+        counter
+    })
+    .with_label_values(&[outcome])
+    .inc();
+}
+
 /// Record one worker-driven drive event (`dispatched` / `applied` /
 /// `decode_error` / `skipped_in_flight`).
 pub fn record_orchestrate_drive(stage: &str) {
@@ -1530,7 +1576,8 @@ pub fn event_ingest_duration_seconds() -> &'static HistogramVec {
 /// - `emit`           — the whole `emit_event` chokepoint (sum of the four below).
 /// - `emit_mirror`    — the EHDB event-log tier mirror (`mirror_rows`).
 /// - `emit_should_publish` — the publish gate's catalog lookup.
-/// - `emit_publish`   — publishing onto the EHDB events feed.
+/// - `emit_publish`   — publishing onto the EHDB events feed (per row).
+/// - `emit_publish_batch` — one pipelined burst for a whole batch (`NOETL_EVENT_PUBLISH_BATCH`).
 /// - `emit_insert`    — the authoritative Postgres INSERT.
 /// - `trigger`        — `trigger_orchestrator` (dispatches the drive).
 ///
@@ -1577,6 +1624,8 @@ pub fn init_event_ingest_phase_series() {
         "emit_mirror",
         "emit_should_publish",
         "emit_publish",
+        "emit_publish_batch",
+        "emit_seq",
         "emit_insert",
         "trigger",
     ] {
@@ -3795,14 +3844,18 @@ pub fn record_floor_refinement(r: &crate::services::event_archive::FloorRefineme
     let c = ehdb_floor_refinement_total();
     c.with_label_values(&["refined"]).inc_by(r.refined as u64);
     c.with_label_values(&["absent"]).inc_by(r.absent as u64);
-    c.with_label_values(&["unreadable"]).inc_by(u64::from(r.unreadable));
-    c.with_label_values(&["bounded"]).inc_by(u64::from(r.bounded));
+    c.with_label_values(&["unreadable"])
+        .inc_by(u64::from(r.unreadable));
+    c.with_label_values(&["bounded"])
+        .inc_by(u64::from(r.bounded));
 }
 
 /// Pinned unconditionally, so "never refined" reads 0 rather than absent.
 pub fn init_floor_refinement_series() {
     for o in FLOOR_REFINEMENT_OUTCOMES {
-        ehdb_floor_refinement_total().with_label_values(&[o]).inc_by(0);
+        ehdb_floor_refinement_total()
+            .with_label_values(&[o])
+            .inc_by(0);
     }
 }
 
@@ -4236,7 +4289,9 @@ pub fn init_replica_reality_series() {
     // "replication is re-sending work" from "replication is not running".
     for outcome in ["ok", "failed", "already_present"] {
         for backend in ["gcs", "postgres"] {
-            object_store_put_total().with_label_values(&[backend, outcome]).inc_by(0);
+            object_store_put_total()
+                .with_label_values(&[backend, outcome])
+                .inc_by(0);
         }
     }
 }
@@ -4411,8 +4466,13 @@ pub const EHDB_ARCHIVE_OUTCOMES: [&str; 15] = [
 /// every one of these must read 0, which is a fact; absent is not.
 /// The persisted archived set (noetl/ai-meta#506 RFC question 5): what happened to the
 /// snapshot that lets a restart skip re-verifying the whole archived backlog.
-pub const EHDB_ARCHIVE_KNOWN_PERSIST_OUTCOMES: [&str; 5] =
-    ["loaded", "load_failed", "bucket_mismatch", "written", "write_failed"];
+pub const EHDB_ARCHIVE_KNOWN_PERSIST_OUTCOMES: [&str; 5] = [
+    "loaded",
+    "load_failed",
+    "bucket_mismatch",
+    "written",
+    "write_failed",
+];
 
 pub fn ehdb_archive_known_persist_total() -> &'static prometheus::IntCounterVec {
     static M: std::sync::OnceLock<prometheus::IntCounterVec> = std::sync::OnceLock::new();
@@ -4462,10 +4522,14 @@ pub fn init_ehdb_retention_series() {
     ehdb_archive_scan_archivable().set(0);
     ehdb_prune_bytes_reclaimed_total().inc_by(0);
     for o in EHDB_ARCHIVE_KNOWN_PERSIST_OUTCOMES {
-        ehdb_archive_known_persist_total().with_label_values(&[o]).inc_by(0);
+        ehdb_archive_known_persist_total()
+            .with_label_values(&[o])
+            .inc_by(0);
     }
     for st in ["confirmed", "unconfirmed"] {
-        ehdb_archive_persisted_known().with_label_values(&[st]).set(0);
+        ehdb_archive_persisted_known()
+            .with_label_values(&[st])
+            .set(0);
     }
 }
 
@@ -4704,13 +4768,17 @@ pub fn ehdb_eventlog_mirror_total() -> &'static IntCounterVec {
 /// attempt is counted on
 /// [`record_ehdb_eventlog_mirror_attempt`] instead and only the exhausted
 /// batch lands here, as `dropped`.
-pub const EHDB_EVENTLOG_MIRROR_OUTCOMES: [&str; 6] = [
+pub const EHDB_EVENTLOG_MIRROR_OUTCOMES: [&str; 7] = [
     "mirrored",
     "recovered",
     "dropped",
     "unconfigured",
     "unavailable",
     "degraded",
+    // noetl/ehdb#444 — the tier refused the payload as over its request-frame
+    // cap. Terminal and NOT re-sent by the repair sweep; the event needs an
+    // operator (or a smaller payload), not a retry.
+    "oversize",
 ];
 
 /// Per-**attempt** failure labels, so a retry that eventually succeeds is still
@@ -4789,12 +4857,15 @@ pub fn record_ehdb_eventlog_mirror_attempt(outcome: &str, events: usize) {
 ///
 /// ⚠ Pinned so a healthy sweep reads 0 rather than being absent — an absent
 /// series is indistinguishable from a build that cannot report at all.
-pub const EHDB_MIRROR_REPAIR_OUTCOMES: [&str; 5] = [
+pub const EHDB_MIRROR_REPAIR_OUTCOMES: [&str; 6] = [
     "repaired",
     "partial",
     "already_complete",
     "not_comparable",
     "authoritative_read_failed",
+    // noetl/ehdb#444 — every still-missing event was refused by the tier as
+    // over its frame cap; reported, not re-sent.
+    "unmirrorable",
 ];
 
 pub fn ehdb_mirror_repair_total() -> &'static IntCounterVec {
@@ -5028,13 +5099,17 @@ pub fn ehdb_eventlog_mirror_queue_total() -> &'static IntCounterVec {
 ///   shutdown flush. These events never reached the tier and WILL show up as a
 ///   `missing_event` divergence; the label exists so the cause is attributable
 ///   rather than a mystery an hour later.
-pub const EHDB_EVENTLOG_MIRROR_QUEUE_OUTCOMES: [&str; 6] = [
+pub const EHDB_EVENTLOG_MIRROR_QUEUE_OUTCOMES: [&str; 7] = [
     "enqueued",
     "enqueued_after_wait",
     "queue_full_inline",
     "queue_closed_inline",
     "drained",
     "shutdown_abandoned",
+    // noetl/ehdb#444 — a retryable batch found every retry lane taken and
+    // retried in the drain, as before lanes existed. Non-zero means the cap
+    // (NOETL_EHDB_EVENTLOG_MIRROR_RETRY_LANES) is what is bounding the drain.
+    "retry_inline",
 ];
 
 pub fn record_ehdb_eventlog_mirror_queue(outcome: &str, events: usize) {
@@ -5062,10 +5137,14 @@ pub fn ehdb_eventlog_mirror_lag_seconds() -> &'static Histogram {
             HistogramOpts::new(
                 "noetl_ehdb_eventlog_mirror_lag_seconds",
                 "Seconds from an authoritative event being enqueued for the async event-log \
-                 mirror to it being durable in the tier (noetl/ai-meta#155).",
+                 mirror to its delivery settling (durable, refused or dropped) \
+                 (noetl/ai-meta#155, noetl/ehdb#444).",
             )
             .buckets(vec![
+                // 120/300/600 (noetl/ehdb#444): prod sat at the 60 s top
+                // bucket for two days, so "how far past 60" was unreadable.
                 0.005, 0.010, 0.025, 0.050, 0.100, 0.250, 0.500, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+                120.0, 300.0, 600.0,
             ]),
         )
         .expect("static histogram spec must be valid");
@@ -5153,6 +5232,25 @@ pub fn ehdb_eventlog_mirror_async_enabled() -> &'static IntGauge {
 ///
 /// A rollback knob whose engagement cannot be observed is the same defect class
 /// as the incident it mitigates.
+/// Gauge: open per-execution retry lanes in the async event-log mirror
+/// (noetl/ehdb#444). Non-zero means some execution's batch is retrying off the
+/// main drain; pinned at the cap means new retries are falling back inline.
+pub fn ehdb_eventlog_mirror_retry_lanes() -> &'static IntGauge {
+    static M: OnceLock<IntGauge> = OnceLock::new();
+    M.get_or_init(|| {
+        let g = IntGauge::new(
+            "noetl_ehdb_eventlog_mirror_retry_lanes",
+            "Open per-execution retry lanes in the async event-log mirror; a retrying batch \
+             no longer blocks other executions' mirror (noetl/ehdb#444).",
+        )
+        .expect("static gauge spec must be valid");
+        registry()
+            .register(Box::new(g.clone()))
+            .expect("gauge registration must succeed");
+        g
+    })
+}
+
 pub fn ehdb_eventlog_mirror_drain_concurrency() -> &'static IntGauge {
     static M: OnceLock<IntGauge> = OnceLock::new();
     M.get_or_init(|| {
@@ -5183,6 +5281,7 @@ pub fn init_ehdb_eventlog_mirror_queue_series() {
     ehdb_eventlog_mirror_pending_events().set(0);
     ehdb_eventlog_mirror_queue_depth().set(0);
     ehdb_eventlog_mirror_async_enabled().set(0);
+    ehdb_eventlog_mirror_retry_lanes().set(0);
     // Pinned to the CONFIGURED value, not 0: unlike the others this is not a
     // count that starts empty — 0 is not a legal concurrency, so pinning it at 0
     // would publish a value the drain can never use and make an un-armed process
@@ -7241,9 +7340,19 @@ mod tests {
             "noetl_ehdb_eventlog_mirror_pending_events 0",
             "noetl_ehdb_eventlog_mirror_async_enabled 0",
         ] {
+            // Presence, not value: the series must be pinned before anything
+            // mirrors. Its value is process-global, and the queue's retry-lane
+            // tests (noetl/ehdb#444) drive real deliveries in this same test
+            // binary, so asserting `0` here raced them on CI.
+            let series = expected
+                .rsplit_once(' ')
+                .map(|(s, _)| s)
+                .unwrap_or(expected);
             assert!(
-                text.contains(expected),
-                "pinned async-mirror series missing from /metrics: {expected}"
+                text.lines()
+                    .any(|l| l.starts_with(series)
+                        && l[series.len()..].trim().parse::<f64>().is_ok()),
+                "pinned async-mirror series missing from /metrics: {series}"
             );
         }
         // The lag histogram is unlabelled, so it is never pruned — but it must

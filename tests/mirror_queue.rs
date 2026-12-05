@@ -25,9 +25,10 @@
 //! 2. **Backpressure** — the queue is deliberately tiny (8) and the relay
 //!    deliberately slow, so a burst must exceed it. `enqueued_after_wait` must
 //!    fire: the producer waited rather than the queue dropping.
-//! 3. **The inline fallback** — with the enqueue timeout cut to ~0 the third
-//!    rung is forced. `queue_full_inline` must fire **and the records must
-//!    still arrive**, because the fallback is a delivery, not a discard.
+//! 3. **The inline fallback** — with the enqueue timeout cut to ~0 and the
+//!    relay held closed until it fires, the third rung is forced.
+//!    `queue_full_inline` must fire **and the records must still arrive**,
+//!    because the fallback is a delivery, not a discard.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -44,9 +45,15 @@ type Received = Arc<Mutex<Vec<(i64, Vec<String>)>>>;
 struct Relay {
     received: Received,
     delay: Arc<Mutex<Duration>>,
+    /// `false` holds every request until it turns `true` again (phase 3).
+    gate: tokio::sync::watch::Receiver<bool>,
 }
 
 async fn accept(State(relay): State<Relay>, Json(body): Json<Value>) -> &'static str {
+    let mut gate = relay.gate.clone();
+    gate.wait_for(|open| *open)
+        .await
+        .expect("the test holds the gate sender for its whole run");
     let delay = *relay.delay.lock().unwrap();
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
@@ -73,23 +80,48 @@ fn queue_counter(outcome: &str) -> u64 {
         .get()
 }
 
-/// Wait for the queue to reach zero pending, or fail loudly.
+/// Events the queue has taken in so far, by either enqueue rung.
+fn accepted_total() -> u64 {
+    queue_counter("enqueued") + queue_counter("enqueued_after_wait")
+}
+
+/// Wait until every event the queue has accepted has been delivered, or fail
+/// loudly.
 ///
-/// Polling the gauge rather than sleeping a fixed time: a fixed sleep that is
-/// too short turns "the queue is slow" into "the queue lost an event", which is
-/// the one wrong conclusion this file exists to prevent.
+/// Polling rather than sleeping a fixed time: a fixed sleep that is too short
+/// turns "the queue is slow" into "the queue lost an event", which is the one
+/// wrong conclusion this file exists to prevent.
+///
+/// ⚠ This waits on the monotonic outcome COUNTERS, not on the
+/// `pending_events` gauge (noetl/server#618). The gauge is published by a
+/// `fetch_add`/`fetch_sub` on an atomic followed by a separate `set`, from the
+/// producer and from the drain, so the two `set`s can land in either order: a
+/// drain settling the previous batch can overwrite the producer's fresh "1"
+/// with its stale "0". The gauge can then read 0 while the last batch is still
+/// queued, `settle` returns early, and a phase counts the relay before the
+/// batch arrives — or one phase's late batch lands in the next phase's
+/// `received`. The counters have no such window: `drained` is
+/// bumped only after the relay has answered (so after `received` holds the
+/// records), and every `enqueued*` bump has happened by the time the producer's
+/// `submit` returns, which is before `settle` is called. This test is the only
+/// user of the queue in its process, so cumulative totals are exact.
 async fn settle(what: &str) {
+    let deadline = Duration::from_secs(60);
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30) {
-        if noetl_server::metrics::ehdb_eventlog_mirror_pending_events().get() <= 0 {
+    loop {
+        let accepted = accepted_total();
+        let drained = queue_counter("drained");
+        if drained >= accepted {
             return;
+        }
+        if started.elapsed() > deadline {
+            panic!(
+                "{what}: queue never drained — {accepted} events accepted, only {drained} \
+                 delivered after {deadline:?}"
+            );
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!(
-        "{what}: queue never drained — {} events still pending after 30s",
-        noetl_server::metrics::ehdb_eventlog_mirror_pending_events().get()
-    );
 }
 
 fn batch(base: &str, execution_id: i64, records: Vec<String>) -> MirrorBatch {
@@ -105,9 +137,11 @@ fn batch(base: &str, execution_id: i64, records: Vec<String>) -> MirrorBatch {
 async fn the_queue_never_loses_reorders_or_drops() {
     let received: Received = Arc::new(Mutex::new(Vec::new()));
     let delay = Arc::new(Mutex::new(Duration::ZERO));
+    let (gate, gate_rx) = tokio::sync::watch::channel(true);
     let relay = Relay {
         received: received.clone(),
         delay: delay.clone(),
+        gate: gate_rx,
     };
     let app = Router::new()
         .route("/ehdb/tiers/eventlog", post(accept))
@@ -240,12 +274,39 @@ async fn the_queue_never_loses_reorders_or_drops() {
     // Rung 3 is the only path that can deliver out of order, so it must at
     // least be proven to deliver AT ALL. A fallback that silently dropped would
     // pass every assertion above.
+    //
+    // ⚠ A zero enqueue timeout alone does NOT force rung 3 (noetl/server#618).
+    // `tokio::time::timeout(0, reserve())` only reports `Elapsed` once the
+    // timer driver has turned — at least a millisecond, and far longer on a
+    // loaded machine — and if the drain frees a slot first, `reserve()` wins
+    // and the batch is counted `enqueued_after_wait`. Behind a 15 ms relay
+    // that happened for every batch often enough to fail CI. So the relay is
+    // CLOSED for this phase: the drain's in-flight delivery cannot finish, the
+    // queue cannot get room, and the timeout is the only way out however the
+    // scheduler behaves. The gate opens as soon as rung 3 has been observed,
+    // which is also what lets the inline delivery itself complete.
     received.lock().unwrap().clear();
     std::env::set_var(queue::ENQUEUE_TIMEOUT_ENV, "0");
     let full_inline_before = queue_counter("queue_full_inline");
-    for i in 0..60 {
-        queue::submit(batch(&base, 77, vec![format!("inline:{i}")])).await;
+    gate.send_replace(false);
+    const INLINE_BATCHES: usize = 60;
+    let producer = {
+        let base = base.clone();
+        tokio::spawn(async move {
+            for i in 0..INLINE_BATCHES {
+                queue::submit(batch(&base, 77, vec![format!("inline:{i}")])).await;
+            }
+        })
+    };
+    let started = Instant::now();
+    while queue_counter("queue_full_inline") == full_inline_before
+        && started.elapsed() < Duration::from_secs(60)
+        && !producer.is_finished()
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    gate.send_replace(true);
+    producer.await.expect("phase 3 producer panicked");
     settle("phase 3").await;
     assert!(
         queue_counter("queue_full_inline") > full_inline_before,
@@ -259,16 +320,18 @@ async fn the_queue_never_loses_reorders_or_drops() {
         .collect();
     assert_eq!(
         delivered.len(),
-        60,
+        INLINE_BATCHES,
         "the inline fallback must DELIVER, not discard — 'never drop' is the property the \
-         whole ladder exists for (noetl/ai-meta#155). Got {} of 60.",
+         whole ladder exists for (noetl/ai-meta#155). Got {} of {INLINE_BATCHES}.",
         delivered.len()
     );
     let mut sorted = delivered.clone();
     sorted.sort_by_key(|s| s.rsplit(':').next().unwrap().parse::<usize>().unwrap());
     assert_eq!(
         sorted,
-        (0..60).map(|i| format!("inline:{i}")).collect::<Vec<_>>(),
+        (0..INLINE_BATCHES)
+            .map(|i| format!("inline:{i}"))
+            .collect::<Vec<_>>(),
         "every record must be present exactly once, even if the fallback reordered them"
     );
 

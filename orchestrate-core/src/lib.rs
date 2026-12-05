@@ -15,6 +15,7 @@
 //! noetl/ai-meta#108.  The migration is incremental: the template renderer is
 //! the first slice; `evaluator`, `state`, `commands`, and `orchestrator` follow.
 
+pub mod catalog;
 pub mod chain_cert;
 pub mod commands;
 pub mod dsl;
@@ -23,6 +24,8 @@ pub mod evaluator;
 pub mod event;
 pub mod input_binding;
 pub mod orchestrator;
+pub mod parse;
 pub mod playbook;
+pub mod resource_model;
 pub mod state;
 pub mod template;
