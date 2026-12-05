@@ -3,6 +3,8 @@
 # not compile, prove parser warnings are printed (and fail the build only under
 # NOETL_PBC_STRICT=1), then run the hot-reload host test (noetl/ai-meta#548
 # Phase 3).
+# Also: a pure-rhai playbook compiles to a module with ZERO imports, and a
+# rhai step that calls a host-only function (http_get) is refused.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${OUT:-$PWD/target/pbc}; mkdir -p "$OUT"
@@ -46,4 +48,7 @@ fi
 grep -q "cannot be compiled to WASM (NOETL_PBC_STRICT): " "$log" && grep -q "$WARN" "$log" \
   || { echo "FAIL: $TYPO strict build failed for another reason"; cat "$log"; exit 1; }
 echo "$TYPO refused under NOETL_PBC_STRICT=1 as expected"
-PBC_V1="$OUT/sum_v1.wasm" PBC_V2="$OUT/sum_v2.wasm" cargo test -q --test hot_reload -- --nocapture
+build examples/pure_rhai.yaml "$OUT/pure_rhai.wasm"
+python3 ci/wasm_imports.py --none "$OUT/pure_rhai.wasm"
+refuse examples/impure_rhai.yaml
+PBC_V1="$OUT/sum_v1.wasm" PBC_V2="$OUT/sum_v2.wasm" PBC_RHAI="$OUT/pure_rhai.wasm" cargo test -q --test hot_reload -- --nocapture
