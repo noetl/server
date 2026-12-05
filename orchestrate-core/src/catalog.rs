@@ -1220,16 +1220,16 @@ mod tests {
     }
 
     /// Review r10: the compiled-playbook gate runs the shared parser before
-    /// embedding, so what the server refuses cannot become a module. Uses the
-    /// plugin's own example playbooks (the files its CI builds).
+    /// embedding, so what the server refuses cannot become a module. Uses
+    /// copies of the plugin's example playbooks (the files its CI builds) kept
+    /// inside this crate, so the test also runs from the packaged crate
+    /// (review r12); `compile_check_fixtures_match_the_plugin_examples` keeps
+    /// the copies in sync while the plugin is next to it.
     #[test]
     fn compile_check_runs_the_shared_parser_then_purity() {
-        const EX: &str = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../plugins/playbook-wasm/examples"
-        );
         let read = |f: &str| {
-            std::fs::read_to_string(format!("{EX}/{f}")).unwrap_or_else(|e| panic!("{f}: {e}"))
+            std::fs::read_to_string(format!("{COMPILE_CHECK_FIXTURES}/{f}"))
+                .unwrap_or_else(|e| panic!("{f}: {e}"))
         };
         for ok in ["sum.yaml", "sum_v2.yaml"] {
             let yaml = read(ok);
@@ -1260,5 +1260,40 @@ mod tests {
         let dangling = format!("{PB}    next: nowhere\n");
         let err = compile_check(&dangling).unwrap_err();
         assert!(err.contains("unknown step 'nowhere'"), "{err}");
+    }
+
+    /// Fixtures for the compile check, inside the crate (packaged with it).
+    const COMPILE_CHECK_FIXTURES: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/compile_check");
+
+    /// In the repository, the fixtures are byte-for-byte copies of
+    /// `plugins/playbook-wasm/examples` (the playbooks the plugin's CI builds
+    /// and refuses). The plugin is not part of the packaged crate, so outside
+    /// the repository there is nothing to compare and the test passes.
+    #[test]
+    fn compile_check_fixtures_match_the_plugin_examples() {
+        let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../plugins/playbook-wasm/examples");
+        if !plugin.is_dir() {
+            return;
+        }
+        let names = |dir: &std::path::Path| {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".yaml"))
+                .collect();
+            v.sort();
+            v
+        };
+        let ours = std::path::Path::new(COMPILE_CHECK_FIXTURES);
+        assert_eq!(names(ours), names(&plugin));
+        for n in names(ours) {
+            assert_eq!(
+                std::fs::read(ours.join(&n)).unwrap(),
+                std::fs::read(plugin.join(&n)).unwrap(),
+                "tests/fixtures/compile_check/{n} differs from plugins/playbook-wasm/examples/{n}"
+            );
+        }
     }
 }

@@ -269,19 +269,20 @@ fn resolve_workbook_references(playbook: &mut Playbook) -> ParseResult<()> {
 /// ignored fields (list-entry `set`, arc `args`) are left alone; they only
 /// ever produce warnings. Map keys are not checked (their spelling is kept).
 /// A custom-tagged key (`!custom spec`) is an unknown key here as in the
-/// decoder and the warning walker (`plain_key`, review r11).
+/// decoder and the warning walker (`plain_key`, review r11). The enclosing
+/// `workflow`/`next`/`step` fields are found with `field` (review r12): there
+/// `!custom next` IS `next`, as in the decoder.
 fn validate_finite_next(value: &serde_yaml::Value) -> ParseResult<()> {
-    let Some(workflow) = value.get("workflow").and_then(|w| w.as_sequence()) else {
+    let Some(workflow) = field(value, "workflow").and_then(|w| w.as_sequence()) else {
         return Ok(());
     };
     for (idx, step) in workflow.iter().enumerate() {
-        let Some(next) = step.get("next") else {
+        let Some(next) = field(step, "next") else {
             continue;
         };
         if let Some((path, f)) = non_finite_in_next(next, "next".to_string()) {
             let fallback = format!("workflow[{idx}]");
-            let label = step
-                .get("step")
+            let label = field(step, "step")
                 .and_then(|s| s.as_str())
                 .unwrap_or(&fallback);
             let shown = if f.is_nan() {
@@ -312,6 +313,41 @@ fn plain_key(k: &serde_yaml::Value) -> Option<&str> {
         serde_yaml::Value::String(s) => Some(s),
         _ => None,
     }
+}
+
+/// The name of a mapping key OUTSIDE `next` (review r12). The derived struct
+/// decoders (playbook, step, loop, specs, workbook task, ...) are handed a
+/// custom-tagged scalar key (`!custom when`) as its plain string, so there it
+/// IS the canonical field. `Value::as_str` strips tags the same way. Every
+/// raw-value lookup outside the `next` maps goes through this one rule:
+/// [`field`], [`has_field`] and the unknown-key walker. Inside `next` the rule
+/// is [`plain_key`] (review r11).
+fn outer_key(k: &serde_yaml::Value) -> Option<&str> {
+    k.as_str()
+}
+
+/// The value of field `name` of a map outside `next`, matching keys with
+/// [`outer_key`] (so `!custom case` is `case`). `Value::get` compares keys
+/// exactly and must not be used for this. A tagged container (`!custom {..}`)
+/// is looked into, as `as_mapping` and the decoder do. With a duplicate the
+/// first match wins; the decoder rejects duplicate known fields anyway.
+fn field<'a>(v: &'a serde_yaml::Value, name: &str) -> Option<&'a serde_yaml::Value> {
+    v.as_mapping()?
+        .iter()
+        .find_map(|(k, x)| (outer_key(k) == Some(name)).then_some(x))
+}
+
+/// Whether a map outside `next` has field `name` (see [`field`]).
+fn has_field(v: &serde_yaml::Value, name: &str) -> bool {
+    field(v, name).is_some()
+}
+
+/// The value of field `name` of a `next` map (router, router spec, arc, list
+/// entry): plain string keys only ([`plain_key`], review r11).
+fn next_field<'a>(v: &'a serde_yaml::Value, name: &str) -> Option<&'a serde_yaml::Value> {
+    v.as_mapping()?
+        .iter()
+        .find_map(|(k, x)| (plain_key(k) == Some(name)).then_some(x))
 }
 
 fn untag(v: &serde_yaml::Value) -> &serde_yaml::Value {
@@ -408,12 +444,11 @@ fn non_finite_anywhere(v: &serde_yaml::Value, path: String) -> Option<(String, f
 
 /// Reject step-level `case:` blocks.
 fn validate_no_case_blocks(value: &serde_yaml::Value) -> ParseResult<()> {
-    if let Some(workflow) = value.get("workflow").and_then(|w| w.as_sequence()) {
+    if let Some(workflow) = field(value, "workflow").and_then(|w| w.as_sequence()) {
         for (idx, step) in workflow.iter().enumerate() {
-            if step.get("case").is_some() {
+            if has_field(step, "case") {
                 let fallback = format!("workflow[{}]", idx);
-                let step_name = step
-                    .get("step")
+                let step_name = field(step, "step")
                     .and_then(|s| s.as_str())
                     .unwrap_or(&fallback);
 
@@ -805,7 +840,7 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
         return w.0;
     };
     w.unknown_keys_except(root, PLAYBOOK_KEYS, PLAYBOOK_ANNOTATION_KEYS, "", None);
-    if value.get("vars").is_some() {
+    if has_field(value, "vars") {
         w.ignored(
             None,
             "vars".into(),
@@ -814,12 +849,12 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
         );
     }
 
-    if let Some(tasks) = value.get("workbook").and_then(|v| v.as_sequence()) {
+    if let Some(tasks) = field(value, "workbook").and_then(|v| v.as_sequence()) {
         for (i, task) in tasks.iter().enumerate() {
             if let Some(m) = task.as_mapping() {
                 let path = format!("workbook[{i}]");
                 w.unknown_keys(m, WORKBOOK_TASK_KEYS, &path, None);
-                if task.get("sink").is_some() {
+                if has_field(task, "sink") {
                     w.ignored(
                         None,
                         format!("{path}.sink"),
@@ -827,26 +862,25 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
                         UNREAD_WORKBOOK_SINK,
                     );
                 }
-                if let Some(tool) = task.get("tool") {
+                if let Some(tool) = field(task, "tool") {
                     w.tool_warnings(tool, &format!("{path}.tool"), None);
                 }
             }
         }
     }
 
-    if let Some(steps) = value.get("workflow").and_then(|v| v.as_sequence()) {
+    if let Some(steps) = field(value, "workflow").and_then(|v| v.as_sequence()) {
         for (i, step) in steps.iter().enumerate() {
             let Some(m) = step.as_mapping() else { continue };
             let path = format!("workflow[{i}]");
-            let name = step
-                .get("step")
+            let name = field(step, "step")
                 .and_then(|s| s.as_str())
                 .map(str::to_string);
             let label = name.clone().unwrap_or_else(|| path.clone());
             // `case` is a hard error (validate_no_case_blocks), not an unknown key.
             w.unknown_keys_except(m, STEP_KEYS, &["case"], &path, name.as_deref());
 
-            if step.get("vars").is_some() {
+            if has_field(step, "vars") {
                 w.push(
                     RULE_IGNORED_FIELD,
                     format!(
@@ -857,7 +891,7 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
                     format!("{path}.vars"),
                 );
             }
-            if let Some(spec) = step.get("spec").and_then(|v| v.as_mapping()) {
+            if let Some(spec) = field(step, "spec").and_then(|v| v.as_mapping()) {
                 w.unknown_keys(
                     spec,
                     STEP_SPEC_KEYS,
@@ -872,13 +906,15 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
                     name.as_deref(),
                 );
             }
-            if let Some(lp) = step.get("loop").and_then(|v| v.as_mapping()) {
+            if let Some((lp_v, lp)) =
+                field(step, "loop").and_then(|v| v.as_mapping().map(|m| (v, m)))
+            {
                 let lpath = format!("{path}.loop");
                 w.unknown_keys(lp, LOOP_KEYS, &lpath, name.as_deref());
-                if let Some(c) = step["loop"].get("cursor").and_then(|v| v.as_mapping()) {
+                if let Some(c) = field(lp_v, "cursor").and_then(|v| v.as_mapping()) {
                     w.unknown_keys(c, CURSOR_KEYS, &format!("{lpath}.cursor"), name.as_deref());
                 }
-                if let Some(s) = step["loop"].get("spec") {
+                if let Some(s) = field(lp_v, "spec") {
                     if let Some(sm) = s.as_mapping() {
                         w.unknown_keys(
                             sm,
@@ -894,7 +930,7 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
                             name.as_deref(),
                         );
                     }
-                    if let Some(f) = s.get("frame").and_then(|v| v.as_mapping()) {
+                    if let Some(f) = field(s, "frame").and_then(|v| v.as_mapping()) {
                         w.unknown_keys(
                             f,
                             FRAME_KEYS,
@@ -911,10 +947,10 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
                     }
                 }
             }
-            if let Some(tool) = step.get("tool") {
+            if let Some(tool) = field(step, "tool") {
                 w.tool_warnings(tool, &format!("{path}.tool"), name.as_deref());
             }
-            if let Some(next) = step.get("next") {
+            if let Some(next) = field(step, "next") {
                 w.next_warnings(next, &format!("{path}.next"), name.as_deref(), &label);
             }
         }
@@ -935,7 +971,7 @@ fn pipeline_item_is_flat(item: &serde_yaml::Value) -> bool {
         Ok(PipelineItem::Nested(_)) => false,
         // Neither shape decodes, so the parse fails; best effort for the
         // warnings: flat when `kind` is a scalar string, as only then could it be.
-        Err(_) => item.get("kind").is_some_and(|k| k.is_string()),
+        Err(_) => field(item, "kind").is_some_and(|k| k.is_string()),
     }
 }
 
@@ -946,7 +982,7 @@ fn eval_entry_is_else(entry: &serde_yaml::Value) -> bool {
     match serde_yaml::from_value::<EvalEntry>(entry.clone()) {
         Ok(EvalEntry::Else { .. }) => true,
         Ok(EvalEntry::Condition(_)) => false,
-        Err(_) => entry.get("else").is_some() && entry.get("do").is_none(),
+        Err(_) => has_field(entry, "else") && !has_field(entry, "do"),
     }
 }
 
@@ -987,7 +1023,7 @@ impl Warnings {
         step: Option<&str>,
     ) {
         for (key, why) in unread {
-            if m.contains_key(*key) {
+            if m.keys().any(|k| outer_key(k) == Some(*key)) {
                 self.ignored(
                     step,
                     format!("{path}.{key}"),
@@ -1018,8 +1054,8 @@ impl Warnings {
     ) {
         // Derived struct decoders (playbook, step, loop, ...) read a
         // custom-tagged key as its plain string, so here `!custom when` IS
-        // `when`, and `as_str` (which strips tags) matches them.
-        self.unknown_keys_by(m, known, skip, path, step, serde_yaml::Value::as_str);
+        // `when`: the same `outer_key` rule as every `field` lookup (r12).
+        self.unknown_keys_by(m, known, skip, path, step, outer_key);
     }
 
     /// Unknown keys of a `next` map (router, router spec, arc, list entry).
@@ -1082,7 +1118,7 @@ impl Warnings {
     fn tool_warnings(&mut self, tool: &serde_yaml::Value, path: &str, step: Option<&str>) {
         match tool {
             serde_yaml::Value::Mapping(_) => {
-                if let Some(eval) = tool.get("eval") {
+                if let Some(eval) = field(tool, "eval") {
                     self.eval_warnings(eval, &format!("{path}.eval"), step);
                 }
             }
@@ -1092,13 +1128,13 @@ impl Warnings {
                     // Flat item `{ name, kind, ... }` or nested `{ <label>: { kind, ... } }`,
                     // decided the way serde decides (a nested label may be `kind`).
                     if pipeline_item_is_flat(item) {
-                        if let Some(eval) = item.get("eval") {
+                        if let Some(eval) = field(item, "eval") {
                             self.eval_warnings(eval, &format!("{path}[{j}].eval"), step);
                         }
                     } else {
                         for (label, spec) in m {
                             let label = label.as_str().unwrap_or("?");
-                            if let Some(eval) = spec.get("eval") {
+                            if let Some(eval) = field(spec, "eval") {
                                 self.eval_warnings(
                                     eval,
                                     &format!("{path}[{j}].{label}.eval"),
@@ -1125,7 +1161,7 @@ impl Warnings {
             let epath = format!("{path}[{k}]");
             if eval_entry_is_else(entry) {
                 self.unknown_keys(em, EVAL_ELSE_ENTRY_KEYS, &epath, step);
-                if let Some(e) = entry.get("else").and_then(|v| v.as_mapping()) {
+                if let Some(e) = field(entry, "else").and_then(|v| v.as_mapping()) {
                     self.unknown_keys(e, EVAL_ELSE_KEYS, &format!("{epath}.else"), step);
                 }
             } else {
@@ -1145,15 +1181,15 @@ impl Warnings {
             // Router form: { spec: { mode }, arcs: [ { step, when, set } ] }
             serde_yaml::Value::Mapping(m) => {
                 self.unknown_next_keys(m, ROUTER_KEYS, &[], path, step);
-                if let Some(s) = next.get("spec").and_then(|v| v.as_mapping()) {
+                if let Some(s) = next_field(next, "spec").and_then(|v| v.as_mapping()) {
                     self.unknown_next_keys(s, ROUTER_SPEC_KEYS, &[], &format!("{path}.spec"), step);
                 }
-                if let Some(arcs) = next.get("arcs").and_then(|v| v.as_sequence()) {
+                if let Some(arcs) = next_field(next, "arcs").and_then(|v| v.as_sequence()) {
                     for (j, arc) in arcs.iter().enumerate() {
                         let Some(am) = arc.as_mapping() else { continue };
                         let apath = format!("{path}.arcs[{j}]");
                         self.unknown_next_keys(am, ARC_KEYS, &["args"], &apath, step);
-                        if arc.get("args").is_some() {
+                        if next_field(arc, "args").is_some() {
                             self.push(
                                 RULE_IGNORED_FIELD,
                                 format!(
@@ -1175,7 +1211,7 @@ impl Warnings {
                     };
                     let ipath = format!("{path}[{j}]");
                     self.unknown_next_keys(im, TARGET_KEYS, &["set"], &ipath, step);
-                    if item.get("set").is_some() {
+                    if next_field(item, "set").is_some() {
                         self.push(
                             RULE_IGNORED_FIELD,
                             format!(
@@ -1976,6 +2012,134 @@ workflow:
                 other => panic!("next: {bad} must be a parse error, got {other:?}"),
             }
         }
+    }
+
+    /// Review r12: outside `next`, the decoder reads a custom-tagged key as
+    /// its plain name, so every raw-value guard and warning walk must too
+    /// (`outer_key`/`field`). Before r12 they used exact `Value::get`, so
+    /// `!custom case` slipped past the `case` rejection, `!custom vars` got no
+    /// warning, and `!custom next` skipped the finite guard (a `.nan` in
+    /// `args` decoded to `null`). origin/main (core 0.2.0) used exact lookups
+    /// too and has no finite guard at all.
+    #[test]
+    fn custom_tagged_outer_keys_are_the_canonical_fields_in_every_walker() {
+        let case_err = |yaml: &str| match parse_playbook(yaml) {
+            Err(ParseError::Validation(m)) => {
+                assert!(
+                    m.starts_with("Step 'start': 'case' blocks are not allowed"),
+                    "{m}"
+                );
+                assert!(matches!(
+                    parse_playbook_with(yaml, &ParseOptions::default()),
+                    Err(ParseError::Validation(_))
+                ));
+            }
+            other => panic!("tagged case must be rejected, got {other:?}\n{yaml}"),
+        };
+        let nan_err = |yaml: &str| {
+            for r in [
+                parse_playbook(yaml),
+                parse_playbook_with(yaml, &ParseOptions::default()).map(|p| p.playbook),
+            ] {
+                match r {
+                    Err(ParseError::Parse(m)) => assert_eq!(
+                        m,
+                        "Step 'start': next[0].args.a is a non-finite float (.nan), which a \
+                         next field cannot hold. Quote it if a string was meant.",
+                        "{yaml}"
+                    ),
+                    other => panic!("tagged next .nan must be rejected, got {other:?}\n{yaml}"),
+                }
+            }
+        };
+        let warnings = |yaml: &str| -> Vec<(&'static str, String)> {
+            parse_playbook_with(yaml, &ParseOptions::default())
+                .unwrap_or_else(|e| panic!("{e:?}\n{yaml}"))
+                .warnings
+                .into_iter()
+                .map(|w| (w.rule, w.path))
+                .collect()
+        };
+        let end = "  - step: end\n    tool: {kind: noop}\n";
+
+        for wf in ["workflow", "!custom workflow"] {
+            // Tagged `case` (and a tagged `step` naming the step in the message).
+            for step in ["step", "!custom step"] {
+                case_err(&doc(&format!(
+                    "{wf}:\n  - {step}: start\n    tool: {{kind: noop}}\n    !custom case:\n      - when: x\n"
+                )));
+            }
+            case_err(&doc(&format!(
+                "{wf}:\n  - step: start\n    tool: {{kind: noop}}\n    case: []\n"
+            )));
+
+            // Tagged `next`: the finite guard runs, and so does the next walker.
+            nan_err(&doc(&format!(
+                "{wf}:\n  - step: start\n    tool: {{kind: noop}}\n    !custom next: [{{step: end, args: {{a: .nan}}}}]\n{end}"
+            )));
+            nan_err(&doc(&format!(
+                "{wf}:\n  - step: start\n    tool: {{kind: noop}}\n    next: [{{step: end, args: {{a: .nan}}}}]\n{end}"
+            )));
+            assert_eq!(
+                warnings(&doc(&format!(
+                    "{wf}:\n  - step: start\n    tool: {{kind: noop}}\n    !custom next: [{{step: end, ext: 1}}]\n{end}"
+                ))),
+                vec![(RULE_UNKNOWN_KEY, "workflow[0].next[0].ext".to_string())],
+                "{wf}"
+            );
+
+            // Tagged step `vars`: ignored_field, not unknown_key.
+            assert_eq!(
+                warnings(&doc(&format!(
+                    "{wf}:\n  - step: start\n    tool: {{kind: noop}}\n    !custom vars: {{a: 1}}\n"
+                ))),
+                vec![(RULE_IGNORED_FIELD, "workflow[0].vars".to_string())],
+                "{wf}"
+            );
+
+            // Nested walks below tagged keys: step spec, loop spec/frame.
+            assert_eq!(
+                warnings(&doc(&format!(
+                    "{wf}:\n  - step: start\n    tool: {{kind: noop}}\n    \
+                     !custom spec: {{!custom timeout: 1, bogus: 2}}\n    \
+                     !custom loop:\n      in: \"{{{{ x }}}}\"\n      iterator: i\n      \
+                     !custom spec: {{!custom max_in_flight: 2, !custom frame: {{!custom lease_seconds: 3}}}}\n"
+                ))),
+                vec![
+                    (RULE_UNKNOWN_KEY, "workflow[0].spec.bogus".to_string()),
+                    (RULE_IGNORED_FIELD, "workflow[0].spec.timeout".to_string()),
+                    (
+                        RULE_IGNORED_FIELD,
+                        "workflow[0].loop.spec.max_in_flight".to_string()
+                    ),
+                    (
+                        RULE_IGNORED_FIELD,
+                        "workflow[0].loop.spec.frame.lease_seconds".to_string()
+                    ),
+                ],
+                "{wf}"
+            );
+        }
+
+        // Top-level tagged `vars` and a tagged workbook `sink`.
+        assert_eq!(
+            warnings(&doc(
+                "!custom vars: {a: 1}\n!custom workbook:\n  - name: w\n    tool: {kind: noop}\n    \
+                 !custom sink: {kind: noop}\nworkflow:\n  - step: start\n    tool: {kind: noop}\n"
+            )),
+            vec![
+                (RULE_IGNORED_FIELD, "vars".to_string()),
+                (RULE_IGNORED_FIELD, "workbook[0].sink".to_string()),
+            ]
+        );
+
+        // The decoder agrees: a tagged `workflow`/`next` is the real field.
+        let pb = parse_playbook(&doc(&format!(
+            "!custom workflow:\n  - step: start\n    tool: {{kind: noop}}\n    !custom next: [end]\n{end}"
+        )))
+        .unwrap();
+        assert_eq!(pb.workflow.len(), 2);
+        assert!(matches!(&pb.workflow[0].next, Some(NextSpec::List(n)) if n == &["end"]));
     }
 
     /// Review r8: a duplicate router `spec`/`arcs` (or a duplicate field in an
