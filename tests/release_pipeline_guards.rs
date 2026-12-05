@@ -584,6 +584,883 @@ fn publish_detection_fixtures() {
     assert_eq!(code_lines(gate), [gate.trim()]);
 }
 
+/// The steps of a workflow job (or file): split at `      - ` (6-space step
+/// items). The first chunk is whatever precedes the first step.
+fn steps_of(body: &str) -> Vec<&str> {
+    body.split("\n      - ").collect()
+}
+
+/// A step's own `if:` line, if any.
+fn step_if(step: &str) -> Option<String> {
+    step.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("if:"))
+        .map(str::to_string)
+}
+
+/// The step's own `id:` line, not a comment that mentions it.
+fn has_id(step: &str, id: &str) -> bool {
+    step.lines().any(|l| l.trim() == format!("id: {id}"))
+}
+
+/// How BOTH index reads in publish-crate turn the sparse-index file into a
+/// state: "live", "yanked" or "" (version not published).
+const YANKED_STATE: &str = r#"jq -r --arg v "${VER}" 'select(.vers == $v) | if .yanked then "yanked" else "live" end' "${INDEX}""#;
+
+/// For one step that reads the crates.io sparse index: what is wrong with its
+/// handling of a YANKED matching version (empty = it fails hard, before any
+/// "it is published" decision). Steps that do not read the index pass.
+///
+/// ⚠ r5: `jq -r '.vers' | grep -Fxq` accepted a yanked version as published,
+/// so the release succeeded advertising a crate new CLI builds cannot resolve,
+/// and which can never be re-uploaded.
+fn index_read_violations(step: &str) -> Vec<String> {
+    let lines = logical_lines(step);
+    if !lines.iter().any(|l| l.contains("https://index.crates.io/")) {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    if lines.iter().any(|l| l.contains("'.vers'")) {
+        v.push("reads `.vers` alone, blind to `yanked`".to_string());
+    }
+    if !lines.iter().any(|l| l.contains(YANKED_STATE)) {
+        v.push(format!(
+            "does not compute the live/yanked state with `{YANKED_STATE}`"
+        ));
+    }
+    match lines
+        .iter()
+        .position(|l| l == r#"if [[ "${STATE}" == "yanked" ]]; then"#)
+    {
+        None => v.push("has no `yanked` branch".to_string()),
+        Some(i) => {
+            let branch: Vec<&String> = lines[i + 1..].iter().take_while(|l| *l != "fi").collect();
+            if !branch.iter().any(|l| *l == "exit 1") || branch.iter().any(|l| l.contains("exit 0"))
+            {
+                v.push(format!("the yanked branch does not fail: {branch:?}"));
+            }
+            let live = lines
+                .iter()
+                .position(|l| l.contains(r#"[[ "${STATE}" == "live" ]]"#));
+            if live.is_none_or(|l| l < i) {
+                v.push(
+                    "the live/published decision is missing or precedes the yanked check"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    v
+}
+
+/// What is wrong with the `if:` / `needs:` of `github-release` (empty = it
+/// requires publish-crate to succeed, and the image + manifest jobs to succeed,
+/// or to be skipped ONLY when there is no image artifact).
+fn release_gate_violations(needs: &str, cond: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for j in ["publish-crate", "publish-image", "publish-manifest"] {
+        if !needs.contains(j) {
+            v.push(format!("`needs` lacks {j}"));
+        }
+    }
+    if !cond.contains("needs.publish-crate.result == 'success'") {
+        v.push("publish-crate is not required to succeed".to_string());
+    }
+    // ⚠ r5: publish-manifest was in `needs` but never in the `if:`, and under
+    // always() `needs` gates nothing — a failed `imagetools create` (no
+    // unsuffixed image tag) still produced a release advertising that tag.
+    // ⚠ #616 r1: a bare `|| result == 'skipped'` accepts ANY skip; a future
+    // condition that skips the manifest by mistake would pass. Skipped is only
+    // legitimate when there is no Dockerfile.
+    // ⚠ #616 r2: and "no Dockerfile" must be proven affirmatively
+    // (`== 'false'`). `!= 'true'` also holds for an empty/missing output, so a
+    // dropped output mapping would skip both image jobs and still release.
+    for j in ["publish-image", "publish-manifest"] {
+        let want = format!(
+            "(needs.{j}.result == 'success' || (needs.{j}.result == 'skipped' && needs.verify-version.outputs.has_dockerfile == 'false'))"
+        );
+        if !cond.contains(&want) {
+            v.push(format!("the `if:` lacks `{want}`"));
+        }
+    }
+    v
+}
+
+/// The `github-release` body line that advertises the image: present only
+/// when there is an image artifact. Returns what is wrong (empty = OK).
+const IMAGE_LINE: &str = "${{ needs.verify-version.outputs.has_dockerfile == 'true' && format('- image: `ghcr.io/noetl/server:{0}`', needs.verify-version.outputs.version) || '' }}";
+
+fn release_body_violations(body: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let image_lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("ghcr.io/noetl/server"))
+        .collect();
+    if image_lines != [IMAGE_LINE] {
+        v.push(format!(
+            "the image must be advertised exactly once, conditionally (`{IMAGE_LINE}`); found {image_lines:?}"
+        ));
+    }
+    v
+}
+
+/// The publish-crate step taken when the core version is already on crates.io
+/// (`if: steps.core.outputs.published == 'true'`). Empty = every such step runs
+/// ci/verify-published-core.sh on the exact looked-up version, so the upload is
+/// only skipped when the published content matches this checkout.
+fn published_skip_violations(steps: &[&str]) -> Vec<String> {
+    let gated: Vec<&&str> = steps
+        .iter()
+        .filter(|s| {
+            step_if(s).is_some_and(|c| c.contains("steps.core.outputs.published == 'true'"))
+        })
+        .collect();
+    if gated.is_empty() {
+        return vec!["no step handles `published == 'true'`".to_string()];
+    }
+    let mut v = Vec::new();
+    for s in gated {
+        let code = code_lines(s);
+        if !code
+            .iter()
+            .any(|l| l == r#"run: bash ci/verify-published-core.sh "${VER}""#)
+            || !s.contains("VER: ${{ steps.core.outputs.version }}")
+        {
+            v.push(format!(
+                "the already-published step does not verify the published content: {code:?}"
+            ));
+        }
+        // (`|| true` and friends split the line into several commands, so the
+        // exact-line match above already rejects them.)
+        if s.lines()
+            .any(|l| l.trim().starts_with("continue-on-error:"))
+        {
+            v.push("the content check is continue-on-error".to_string());
+        }
+    }
+    v
+}
+
+/// The source-vs-version guard (ci/check-core-version.sh): where `body` runs
+/// it. Empty = a step runs it, ungated, after a full-history checkout, and
+/// (with `before_id`) before the step with that `id:`.
+fn core_check_violations(body: &str, before_id: Option<&str>) -> Vec<String> {
+    let steps = steps_of(body);
+    let Some(at) = steps.iter().position(|s| {
+        code_lines(s)
+            .iter()
+            .any(|l| l.contains("ci/check-core-version.sh"))
+    }) else {
+        return vec!["no step runs ci/check-core-version.sh".to_string()];
+    };
+    let mut v = Vec::new();
+    if let Some(c) = step_if(steps[at]) {
+        v.push(format!("the check is gated: `{c}`"));
+    }
+    let checkout = steps.iter().position(|s| {
+        s.lines()
+            .any(|l| l.trim().starts_with("uses: actions/checkout@"))
+    });
+    match checkout {
+        Some(c) if c < at && steps[c].lines().any(|l| l.trim() == "fetch-depth: 0") => {}
+        _ => v.push(
+            "no `fetch-depth: 0` checkout before the check (no tags => it cannot run)".to_string(),
+        ),
+    }
+    if let Some(id) = before_id {
+        match steps.iter().position(|s| has_id(s, id)) {
+            Some(p) if p > at => {}
+            Some(_) => v.push(format!("the check runs after `id: {id}`")),
+            None => v.push(format!("no `id: {id}` step")),
+        }
+    }
+    v
+}
+
+/// The has-token step may contain exactly these lines (comments and a plain
+/// `name:` aside). An exact-line allowlist, not a substring one: r5 showed a
+/// line carrying the approved emptiness test could also echo the token.
+fn token_step_violations(step: &str) -> Vec<String> {
+    const ALLOWED: [&str; 9] = [
+        "id: token",
+        "env:",
+        "CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}",
+        "run: |",
+        r#"if [[ -n "${CRATES_IO_TOKEN:-}" ]]; then"#,
+        r#"echo "has_token=true" >> "${GITHUB_OUTPUT}""#,
+        "else",
+        r#"echo "has_token=false" >> "${GITHUB_OUTPUT}""#,
+        "fi",
+    ];
+    step.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| {
+            let n = l.strip_prefix("- ").unwrap_or(l);
+            let plain_name = n.starts_with("name:") && !n.contains('$');
+            !plain_name && !ALLOWED.contains(l)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn index_read_yanked_fixtures() {
+    // The r5 lookup: yanked versions counted as published.
+    let r5 = r#"
+        run: |
+          CODE="$(curl -sS -o "${INDEX}" -w '%{http_code}' \
+            https://index.crates.io/no/et/noetl-orchestrate-core || true)"
+          case "${CODE}" in
+            200) if jq -r '.vers' "${INDEX}" | grep -Fxq "${VER}"; then PUBLISHED=true; else PUBLISHED=false; fi ;;
+          esac
+"#;
+    assert!(
+        index_read_violations(r5).len() >= 2,
+        "{:?}",
+        index_read_violations(r5)
+    );
+
+    let good = format!(
+        r#"
+        run: |
+          CODE="$(curl -sS -o "${{INDEX}}" -w '%{{http_code}}' \
+            https://index.crates.io/no/et/noetl-orchestrate-core || true)"
+          STATE="$({YANKED_STATE})"
+          if [[ "${{STATE}}" == "yanked" ]]; then
+            echo "::error::yanked"
+            exit 1
+          fi
+          if [[ "${{STATE}}" == "live" ]]; then PUBLISHED=true; else PUBLISHED=false; fi
+"#
+    );
+    assert!(
+        index_read_violations(&good).is_empty(),
+        "{:?}",
+        index_read_violations(&good)
+    );
+
+    // Mutations: a yanked branch that succeeds, one that only warns, and a
+    // live decision taken before the yanked check.
+    let exits_0 = good.replace("exit 1", "exit 0");
+    assert_eq!(index_read_violations(&exits_0).len(), 1);
+    let warns = good.replace("            exit 1\n", "");
+    assert_eq!(index_read_violations(&warns).len(), 1);
+    let live_first = r#"
+          https://index.crates.io/no/et/noetl-orchestrate-core
+          if [[ "${STATE}" == "live" ]]; then exit 0; fi
+          if [[ "${STATE}" == "yanked" ]]; then
+            exit 1
+          fi
+"#
+    .to_string()
+        + &format!("          STATE=\"$({YANKED_STATE})\"\n");
+    assert_eq!(index_read_violations(&live_first).len(), 1);
+
+    // A step that does not read the index has nothing to check.
+    assert!(index_read_violations("run: cargo publish -p noetl-orchestrate-core\n").is_empty());
+}
+
+#[test]
+fn release_gate_fixtures() {
+    let needs = "needs: [verify-version, publish-crate, publish-image, publish-manifest]";
+    // The r5 condition: publish-manifest needed but never checked.
+    let r5 = "if: ${{ always() && needs.verify-version.result == 'success' && needs.publish-crate.result == 'success' && (needs.publish-image.result == 'success' || needs.publish-image.result == 'skipped') }}";
+    let bad = release_gate_violations(needs, r5);
+    assert_eq!(bad.len(), 2, "{bad:?}");
+    assert!(bad.iter().any(|b| b.contains("needs.publish-manifest")));
+    // The #616 r0 condition: any skip of image/manifest accepted.
+    let any_skip = r5.replace(
+        " }}",
+        " && (needs.publish-manifest.result == 'success' || needs.publish-manifest.result == 'skipped') }}",
+    );
+    assert_eq!(
+        release_gate_violations(needs, &any_skip).len(),
+        2,
+        "{:?}",
+        release_gate_violations(needs, &any_skip)
+    );
+    let skip_without_image = |j: &str| {
+        format!(
+            "(needs.{j}.result == 'success' || (needs.{j}.result == 'skipped' && needs.verify-version.outputs.has_dockerfile == 'false'))"
+        )
+    };
+    let good = format!(
+        "if: ${{{{ always() && needs.verify-version.result == 'success' && needs.publish-crate.result == 'success' && {} && {} }}}}",
+        skip_without_image("publish-image"),
+        skip_without_image("publish-manifest")
+    );
+    assert!(
+        release_gate_violations(needs, &good).is_empty(),
+        "{:?}",
+        release_gate_violations(needs, &good)
+    );
+    // Mutation: the manifest's skip no longer tied to has_dockerfile.
+    let loose = good.replace(
+        &skip_without_image("publish-manifest"),
+        "(needs.publish-manifest.result == 'success' || needs.publish-manifest.result == 'skipped')",
+    );
+    assert_eq!(release_gate_violations(needs, &loose).len(), 1);
+    // Mutation (#616 r1 shape, rejected in r2): the negative `!= 'true'` test,
+    // which an empty/missing output also satisfies.
+    let negative = good.replace("has_dockerfile == 'false'", "has_dockerfile != 'true'");
+    assert_eq!(
+        release_gate_violations(needs, &negative).len(),
+        2,
+        "{:?}",
+        release_gate_violations(needs, &negative)
+    );
+    assert_eq!(
+        release_gate_violations(
+            "needs: [verify-version, publish-crate, publish-image]",
+            &good
+        )
+        .len(),
+        1
+    );
+}
+
+/// A minimal evaluator for the GitHub Actions expression subset the release
+/// gate uses: `always()`, `&&`, `||`, parentheses, `==` / `!=` between
+/// context paths and `'string'` literals. A context path not in `ctx`
+/// evaluates to `''`, as a missing job output does on GitHub. Comparison is
+/// case-insensitive, like GitHub's. Panics on anything else, so a gate that
+/// grows new syntax fails loudly here instead of being mis-evaluated.
+fn eval_gate(cond: &str, ctx: &[(&str, &str)]) -> bool {
+    #[derive(Debug, Clone, PartialEq)]
+    enum Tok {
+        LParen,
+        RParen,
+        And,
+        Or,
+        Eq,
+        Ne,
+        Str(String),
+        Path(String),
+    }
+    let expr = cond
+        .trim()
+        .trim_start_matches("if:")
+        .trim()
+        .strip_prefix("${{")
+        .and_then(|e| e.strip_suffix("}}"))
+        .unwrap_or_else(|| panic!("not a ${{{{ }}}} expression: {cond}"));
+    let mut toks = Vec::new();
+    let b = expr.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        let two = expr.get(i..i + 2).unwrap_or("");
+        match c {
+            ' ' => i += 1,
+            '(' => {
+                toks.push(Tok::LParen);
+                i += 1
+            }
+            ')' => {
+                toks.push(Tok::RParen);
+                i += 1
+            }
+            '\'' => {
+                let end = expr[i + 1..].find('\'').expect("unterminated string") + i + 1;
+                toks.push(Tok::Str(expr[i + 1..end].to_string()));
+                i = end + 1;
+            }
+            _ if two == "&&" => {
+                toks.push(Tok::And);
+                i += 2
+            }
+            _ if two == "||" => {
+                toks.push(Tok::Or);
+                i += 2
+            }
+            _ if two == "==" => {
+                toks.push(Tok::Eq);
+                i += 2
+            }
+            _ if two == "!=" => {
+                toks.push(Tok::Ne);
+                i += 2
+            }
+            _ if c.is_ascii_alphabetic() => {
+                let end = expr[i..]
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || "._-".contains(ch)))
+                    .map_or(expr.len(), |n| n + i);
+                let word = &expr[i..end];
+                if word == "always" && expr[end..].starts_with("()") {
+                    toks.push(Tok::Str("true".into()));
+                    i = end + 2;
+                } else {
+                    toks.push(Tok::Path(word.to_string()));
+                    i = end;
+                }
+            }
+            _ => panic!("eval_gate: unsupported syntax at `{}`", &expr[i..]),
+        }
+    }
+    struct P<'a> {
+        t: Vec<Tok>,
+        at: usize,
+        ctx: &'a [(&'a str, &'a str)],
+    }
+    impl P<'_> {
+        fn peek(&self) -> Option<&Tok> {
+            self.t.get(self.at)
+        }
+        fn or(&mut self) -> bool {
+            let mut v = self.and();
+            while self.peek() == Some(&Tok::Or) {
+                self.at += 1;
+                let r = self.and();
+                v = v || r;
+            }
+            v
+        }
+        fn and(&mut self) -> bool {
+            let mut v = self.cmp();
+            while self.peek() == Some(&Tok::And) {
+                self.at += 1;
+                let r = self.cmp();
+                v = v && r;
+            }
+            v
+        }
+        fn cmp(&mut self) -> bool {
+            if self.peek() == Some(&Tok::LParen) {
+                self.at += 1;
+                let v = self.or();
+                assert_eq!(self.peek(), Some(&Tok::RParen), "unbalanced parentheses");
+                self.at += 1;
+                return v;
+            }
+            let l = self.value();
+            match self.peek().cloned() {
+                Some(op @ (Tok::Eq | Tok::Ne)) => {
+                    self.at += 1;
+                    let r = self.value();
+                    (l.eq_ignore_ascii_case(&r)) == (op == Tok::Eq)
+                }
+                _ => !l.is_empty() && l != "false",
+            }
+        }
+        fn value(&mut self) -> String {
+            let t = self.t.get(self.at).cloned().expect("unexpected end");
+            self.at += 1;
+            match t {
+                Tok::Str(s) => s,
+                Tok::Path(p) => self
+                    .ctx
+                    .iter()
+                    .find(|(k, _)| *k == p)
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default(),
+                other => panic!("eval_gate: expected a value, got {other:?}"),
+            }
+        }
+    }
+    let mut p = P {
+        t: toks,
+        at: 0,
+        ctx,
+    };
+    let v = p.or();
+    assert_eq!(p.at, p.t.len(), "trailing tokens in `{expr}`");
+    v
+}
+
+/// ⚠ #616 r2, evaluated on the REAL `github-release` condition: the release
+/// runs when everything succeeded, or when the image jobs were skipped AND
+/// has_dockerfile is affirmatively 'false'. An empty or missing output with the
+/// image jobs skipped must block it.
+#[test]
+fn release_gate_semantics() {
+    let jobs = release_jobs();
+    let rel = &jobs
+        .iter()
+        .find(|(j, _)| j == "github-release")
+        .expect("no github-release job")
+        .1;
+    let cond = rel
+        .lines()
+        .find(|l| l.starts_with("    if:") && !l.starts_with("     "))
+        .expect("github-release has no `if:`");
+    let run = |crate_r: &str, image: &str, manifest: &str, dockerfile: Option<&str>| {
+        let mut ctx = vec![
+            ("needs.verify-version.result", "success"),
+            ("needs.publish-crate.result", crate_r),
+            ("needs.publish-image.result", image),
+            ("needs.publish-manifest.result", manifest),
+        ];
+        if let Some(d) = dockerfile {
+            ctx.push(("needs.verify-version.outputs.has_dockerfile", d));
+        }
+        eval_gate(cond, &ctx)
+    };
+    // Releases.
+    assert!(run("success", "success", "success", Some("true")));
+    assert!(run("success", "skipped", "skipped", Some("false")));
+    // Blocked: no affirmative no-image proof.
+    assert!(
+        !run("success", "skipped", "skipped", Some("")),
+        "an EMPTY has_dockerfile output with skipped image jobs released"
+    );
+    assert!(
+        !run("success", "skipped", "skipped", None),
+        "a MISSING has_dockerfile output with skipped image jobs released"
+    );
+    assert!(!run("success", "skipped", "skipped", Some("true")));
+    assert!(!run("success", "success", "skipped", Some("true")));
+    // Blocked: any failure.
+    assert!(!run("failure", "success", "success", Some("true")));
+    assert!(!run("success", "failure", "skipped", Some("true")));
+    assert!(!run("success", "success", "failure", Some("true")));
+    assert!(!run("success", "failure", "skipped", Some("false")));
+
+    // The evaluator itself distinguishes the r1 shape: `!= 'true'` releases on
+    // an empty output, which is exactly the hole r2 closed.
+    let r1 = cond.replace("has_dockerfile == 'false'", "has_dockerfile != 'true'");
+    let ctx = [
+        ("needs.verify-version.result", "success"),
+        ("needs.publish-crate.result", "success"),
+        ("needs.publish-image.result", "skipped"),
+        ("needs.publish-manifest.result", "skipped"),
+    ];
+    assert!(
+        eval_gate(&r1, &ctx),
+        "evaluator does not model a missing output as ''"
+    );
+    assert!(!eval_gate(cond, &ctx));
+}
+
+/// The publish step's recovery after a failed `cargo publish`: when the
+/// re-check finds the exact version live, the branch must run
+/// ci/verify-published-core.sh on it, unguarded, BEFORE `exit 0` (#616 r2:
+/// presence is not proof of content). Returns what is wrong (empty = OK).
+fn publish_recovery_violations(step: &str) -> Vec<String> {
+    let raw: Vec<&str> = step
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let Some(start) = raw
+        .iter()
+        .position(|l| *l == r#"if [[ "${STATE}" == "live" ]]; then"#)
+    else {
+        return vec!["no multi-line `live` branch after the re-check".to_string()];
+    };
+    let Some(len) = raw[start..].iter().position(|l| *l == "fi") else {
+        return vec!["the `live` branch is not closed".to_string()];
+    };
+    let branch = &raw[start + 1..start + len];
+    let verify = r#"bash ci/verify-published-core.sh "${VER}""#;
+    let mut v = Vec::new();
+    match (
+        branch.iter().position(|l| *l == verify),
+        branch.iter().position(|l| l.contains("exit 0")),
+    ) {
+        (Some(a), Some(b)) if a < b => {}
+        (Some(_), Some(_)) => v.push("the content check runs after `exit 0`".to_string()),
+        (None, _) => v.push(format!(
+            "the `live` recovery succeeds on presence alone (no exact `{verify}` line): {branch:?}"
+        )),
+        (_, None) => v.push("the `live` branch never exits 0".to_string()),
+    }
+    if raw.iter().any(|l| l.starts_with("continue-on-error:")) {
+        v.push("the publish step is continue-on-error".to_string());
+    }
+    v
+}
+
+#[test]
+fn publish_recovery_fixtures() {
+    let good = r#"
+        run: |
+          if cargo publish -p noetl-orchestrate-core; then exit 0; fi
+          for attempt in 1 2 3; do
+            if [[ "${STATE}" == "live" ]]; then
+              echo "on crates.io; verifying"
+              bash ci/verify-published-core.sh "${VER}"
+              exit 0
+            fi
+          done
+          exit 1
+"#;
+    assert!(
+        publish_recovery_violations(good).is_empty(),
+        "{:?}",
+        publish_recovery_violations(good)
+    );
+    // The r1 shape: presence-only recovery.
+    let presence_only = good.replace(
+        "              bash ci/verify-published-core.sh \"${VER}\"\n",
+        "",
+    );
+    assert_eq!(publish_recovery_violations(&presence_only).len(), 1);
+    // Verification swallowed, or after the success exit, or a one-line branch.
+    let swallowed = good.replace(
+        r#"verify-published-core.sh "${VER}""#,
+        r#"verify-published-core.sh "${VER}" || true"#,
+    );
+    assert_eq!(publish_recovery_violations(&swallowed).len(), 1);
+    let late = good.replace(
+        "              bash ci/verify-published-core.sh \"${VER}\"\n              exit 0\n",
+        "              exit 0\n              bash ci/verify-published-core.sh \"${VER}\"\n",
+    );
+    assert_eq!(publish_recovery_violations(&late).len(), 1);
+    let one_line = r#"
+          if [[ "${STATE}" == "live" ]]; then exit 0; fi
+"#;
+    assert_eq!(publish_recovery_violations(one_line).len(), 1);
+    let coe = format!("        continue-on-error: true\n{good}");
+    assert_eq!(publish_recovery_violations(&coe).len(), 1);
+}
+
+#[test]
+fn core_check_wiring_fixtures() {
+    let good = "\
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: orchestrate-core changed => version bumped
+        run: bash ci/check-core-version.sh
+      - name: lookup
+        id: core
+        run: echo hi
+";
+    assert!(core_check_violations(good, Some("core")).is_empty());
+    // Shallow checkout (no tags), a gated check, a check after the lookup, a
+    // commented-out check.
+    let shallow = good.replace("        with:\n          fetch-depth: 0\n", "");
+    assert_eq!(core_check_violations(&shallow, Some("core")).len(), 1);
+    let gated = good.replace(
+        "        run: bash ci/check-core-version.sh",
+        "        if: ${{ github.event_name == 'push' }}\n        run: bash ci/check-core-version.sh",
+    );
+    assert_eq!(core_check_violations(&gated, Some("core")).len(), 1);
+    let late = "\
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: lookup
+        id: core
+        run: echo hi
+      - run: bash ci/check-core-version.sh
+";
+    assert_eq!(core_check_violations(late, Some("core")).len(), 1);
+    let commented = good.replace("        run: bash ci/", "        # run: bash ci/");
+    assert_eq!(core_check_violations(&commented, None).len(), 1);
+}
+
+#[test]
+fn token_step_allowlist_fixtures() {
+    let good = r#"name: Is CRATES_IO_TOKEN set? (boolean only, never printed)
+        id: token
+        env:
+          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          # comment
+          if [[ -n "${CRATES_IO_TOKEN:-}" ]]; then
+            echo "has_token=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_token=false" >> "${GITHUB_OUTPUT}"
+          fi
+"#;
+    assert!(
+        token_step_violations(good).is_empty(),
+        "{:?}",
+        token_step_violations(good)
+    );
+    // The r5 hole: the approved test and an echo of the token on one line.
+    let r5 = good.replace(
+        r#"if [[ -n "${CRATES_IO_TOKEN:-}" ]]; then"#,
+        r#"if [[ -n "${CRATES_IO_TOKEN:-}" ]]; then echo "${CRATES_IO_TOKEN}""#,
+    );
+    assert_eq!(token_step_violations(&r5).len(), 1);
+    for leak in [
+        r#"echo "${CRATES_IO_TOKEN}""#,
+        "printenv",
+        "set -x",
+        r#"echo "t=${CRATES_IO_TOKEN}" >> "${GITHUB_OUTPUT}""#,
+    ] {
+        let mutated = good.replace(
+            "          fi\n",
+            &format!("          fi\n          {leak}\n"),
+        );
+        assert_eq!(token_step_violations(&mutated), [leak], "{leak}");
+    }
+    let named = good.replace(
+        "name: Is CRATES_IO_TOKEN set? (boolean only, never printed)",
+        "name: ${{ secrets.CRATES_IO_TOKEN }}",
+    );
+    assert_eq!(token_step_violations(&named).len(), 1);
+}
+
+#[test]
+fn published_skip_and_release_body_fixtures() {
+    let good = r#"name: lookup
+        id: core
+        run: echo
+      - name: already on crates.io — verify
+        if: ${{ steps.core.outputs.published == 'true' }}
+        env:
+          VER: ${{ steps.core.outputs.version }}
+        run: bash ci/verify-published-core.sh "${VER}"
+      - name: Publish
+        if: ${{ steps.token.outputs.has_token == 'true' && steps.core.outputs.published != 'true' }}
+        run: cargo publish -p noetl-orchestrate-core
+"#;
+    let steps = |b: &str| {
+        steps_of(b)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let check = |b: &str| {
+        let s = steps(b);
+        published_skip_violations(&s.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    assert!(check(good).is_empty(), "{:?}", check(good));
+    // The #616 r0 skip: an echo, no content check.
+    let r0 = good.replace(
+        r#"run: bash ci/verify-published-core.sh "${VER}""#,
+        r#"run: echo "already on crates.io; skipping publish.""#,
+    );
+    assert_eq!(check(&r0).len(), 1);
+    // Ignored failures, a different version, a commented-out check.
+    let ignored = good.replace(r#""${VER}""#, r#""${VER}" || true"#);
+    assert_eq!(check(&ignored).len(), 1);
+    let coe = good.replace(
+        "        env:\n          VER",
+        "        continue-on-error: true\n        env:\n          VER",
+    );
+    assert_eq!(check(&coe).len(), 1);
+    let other_ver = good.replace("VER: ${{ steps.core.outputs.version }}", "VER: 0.2.0");
+    assert_eq!(check(&other_ver).len(), 1);
+    let commented = good.replace(
+        "        run: bash ci/verify",
+        "        # run: bash ci/verify",
+    );
+    assert_eq!(check(&commented).len(), 1);
+    // No already-published branch at all.
+    assert_eq!(check("name: x\n        run: true\n").len(), 1);
+
+    // Release body: the image line is conditional on has_dockerfile.
+    let body = format!("- crate: `noetl-orchestrate-core x`\n            {IMAGE_LINE}\n");
+    assert!(release_body_violations(&body).is_empty());
+    let r0 =
+        "- crate: x\n- image: `ghcr.io/noetl/server:${{ needs.verify-version.outputs.version }}`\n";
+    assert_eq!(release_body_violations(r0).len(), 1);
+    let both = format!("{body}- image: `ghcr.io/noetl/server:1`\n");
+    assert_eq!(release_body_violations(&both).len(), 1);
+}
+
+/// ⚠ The already-published skip compares content, and the comparison is the
+/// one the review ruled: the published .crate (checksum-verified) against a
+/// clean `cargo package --no-verify` of this checkout, `diff -r` after
+/// removing only the ROOT Cargo.toml (cargo's normalised manifest) and root
+/// .cargo_vcs_info.json from both trees (#616 r5: no by-name `--exclude`,
+/// which would also hide nested Cargo.toml files).
+#[test]
+fn verify_published_core_script_shape() {
+    let script = include_str!("../ci/verify-published-core.sh");
+    for needle in [
+        "set -euo pipefail",
+        r#"INDEX_URL="${NOETL_CRATES_INDEX_URL:-https://index.crates.io}""#,
+        r#"STATIC_URL="${NOETL_CRATES_STATIC_URL:-https://static.crates.io/crates}""#,
+        r#""${INDEX_URL}/no/et/${CRATE}""#,
+        r#""${STATIC_URL}/${CRATE}/${CRATE}-${VER}.crate""#,
+        "select(.vers == $v) | .cksum",
+        r#"if [[ "${GOT}" != "${WANT}" ]]; then"#,
+        r#"cargo package -p "${CRATE}" --no-verify"#,
+        r#"rm -f "${tree}/Cargo.toml" "${tree}/.cargo_vcs_info.json""#,
+        r#"for tree in "${WORK}/published/${CRATE}-${VER}" "${WORK}/local/${CRATE}-${VER}"; do"#,
+        "core source differs from published ${VER}; bump the version",
+    ] {
+        assert!(
+            script.contains(needle),
+            "ci/verify-published-core.sh lost `{needle}`"
+        );
+    }
+    let code: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    assert!(
+        !code.iter().any(|l| l.contains("--allow-dirty")),
+        "the packaged comparison must come from a clean tree"
+    );
+    assert!(
+        !code.iter().any(|l| l.contains("--exclude")),
+        "diff --exclude matches a basename at ANY depth (it would hide a nested \
+         Cargo.toml); drop only the root generated files instead"
+    );
+    assert_eq!(
+        code.iter().filter(|l| l.starts_with("rm ")).count(),
+        1,
+        "only the root Cargo.toml and .cargo_vcs_info.json may be removed before the diff"
+    );
+    // The test seams (#616 r3) are for tests/verify_published_core_script.rs
+    // only: no workflow may point the check at another index/archive or hand
+    // it a prebuilt local crate instead of a fresh `cargo package`.
+    for wf in [
+        include_str!("../.github/workflows/release.yml"),
+        include_str!("../.github/workflows/test.yml"),
+        include_str!("../.github/workflows/semantic-release.yml"),
+    ] {
+        for seam in [
+            "NOETL_CRATES_INDEX_URL",
+            "NOETL_CRATES_STATIC_URL",
+            "NOETL_CORE_LOCAL_CRATE",
+        ] {
+            assert!(
+                !wf.contains(seam),
+                "a workflow sets the verify-published-core test seam {seam}"
+            );
+        }
+    }
+}
+
+/// ⚠ A change under orchestrate-core/ must come with a new core version, and
+/// both the PR test workflow and publish-crate must enforce it. publish-crate
+/// skips the upload when the version is already on crates.io; without this,
+/// an unbumped parser change ships in the server while CLI builds keep the
+/// older crate under the same version (server PR #613 review r5).
+#[test]
+fn core_version_bump_guard_is_wired() {
+    let script = include_str!("../ci/check-core-version.sh");
+    for needle in [
+        "--points-at HEAD",
+        "git tag --merged HEAD --list 'v*'",
+        r#"git diff --quiet "${BASE}" -- "${CORE_DIR}/""#,
+        r#"semver_gt "${NOW}" "${THEN}""#,
+        r#"if [[ "${GT}" -eq 1 ]]; then"#,
+        "bump noetl-orchestrate-core",
+    ] {
+        assert!(
+            script.contains(needle),
+            "ci/check-core-version.sh lost `{needle}`"
+        );
+    }
+
+    let test_wf = include_str!("../.github/workflows/test.yml");
+    let bad = core_check_violations(test_wf, None);
+    assert!(bad.is_empty(), "test.yml: {bad:?}");
+
+    let pc = release_jobs()
+        .into_iter()
+        .find(|(j, _)| j == "publish-crate")
+        .map(|(_, b)| b)
+        .expect("release.yml has no `publish-crate` job");
+    // Before `id: core`: "already published" may only skip the upload once the
+    // source/version check has passed (a failing step ends the job).
+    let bad = core_check_violations(&pc, Some("core"));
+    assert!(bad.is_empty(), "release.yml publish-crate: {bad:?}");
+}
+
 /// ⚠ The GitHub Release must wait for the noetl-orchestrate-core publish.
 ///
 /// Before, `github-release` depended only on the image jobs, so a failed core
@@ -618,10 +1495,12 @@ fn github_release_waits_for_the_core_publish() {
         "github-release must need publish-crate: `{needs}`"
     );
     let cond = key(&rel, "if").expect("github-release has no `if:`");
+    let gate = release_gate_violations(&needs, &cond);
     assert!(
-        cond.contains("needs.publish-crate.result == 'success'"),
-        "github-release must require publish-crate to SUCCEED (it runs under \
-         always(), so `needs` alone does not gate it): `{cond}`"
+        gate.is_empty(),
+        "github-release runs under always(), so `needs` alone gates nothing; \
+         its `if:` must require publish-crate to SUCCEED and publish-image / \
+         publish-manifest to succeed or be skipped: {gate:?}"
     );
 
     // The release body names the crate this workflow actually publishes.
@@ -637,6 +1516,8 @@ fn github_release_waits_for_the_core_publish() {
         !body.contains("`noetl-server`"),
         "the release body advertises the noetl-server crate, which is never published"
     );
+    let bad = release_body_violations(body);
+    assert!(bad.is_empty(), "github-release body: {bad:?}");
 
     let pc = job("publish-crate");
     assert!(
@@ -649,15 +1530,33 @@ fn github_release_waits_for_the_core_publish() {
             && pc.contains("core_version: ${{ steps.core.outputs.version }}"),
         "publish-crate must export core_version for the release body"
     );
-    let steps: Vec<&str> = pc.split("\n      - ").collect();
-    let step_if = |s: &str| {
-        s.lines()
-            .map(str::trim)
-            .find(|l| l.starts_with("if:"))
-            .map(str::to_string)
-    };
-    // The step's own `id:` line, not a comment that mentions it.
-    let has_id = |s: &str, id: &str| s.lines().any(|l| l.trim() == format!("id: {id}"));
+    let steps = steps_of(&pc);
+
+    // 0. Every sparse-index read treats a yanked matching version as a hard
+    //    failure (it can never be re-published), and both reads exist.
+    let readers: Vec<&&str> = steps
+        .iter()
+        .filter(|s| {
+            code_lines(s)
+                .join("\n")
+                .contains("https://index.crates.io/")
+        })
+        .collect();
+    assert_eq!(
+        readers.len(),
+        2,
+        "expected two sparse-index reads in publish-crate (the lookup and the \
+         post-failure re-check)"
+    );
+    for s in &readers {
+        let bad = index_read_violations(s);
+        assert!(bad.is_empty(), "a publish-crate index read: {bad:?}\n{s}");
+    }
+
+    // 0b. "Already published" only skips the upload after the published .crate
+    //     is shown to match this checkout (#616 r1).
+    let bad = published_skip_violations(&steps);
+    assert!(bad.is_empty(), "publish-crate: {bad:?}");
 
     // 1. The lookup: exact version from orchestrate-core/Cargo.toml against the
     //    public sparse index, not gated on the token (it must always run).
@@ -708,7 +1607,7 @@ fn github_release_waits_for_the_core_publish() {
         );
         assert!(
             code.contains("https://index.crates.io/no/et/noetl-orchestrate-core")
-                && code.contains("grep -Fxq \"${VER}\"")
+                && code.contains(YANKED_STATE)
                 && s.contains("VER: ${{ steps.core.outputs.version }}"),
             "after a failed cargo publish the step must re-query the sparse \
              index for the exact core version"
@@ -723,7 +1622,7 @@ fn github_release_waits_for_the_core_publish() {
             .collect();
         let matched = raw
             .iter()
-            .position(|l| l.contains("grep -Fxq \"${VER}\""))
+            .position(|l| l.contains(r#"[[ "${STATE}" == "live" ]]"#))
             .unwrap_or(usize::MAX);
         for (i, l) in raw.iter().enumerate() {
             if l.contains("exit 0") {
@@ -740,6 +1639,10 @@ fn github_release_waits_for_the_core_publish() {
             Some("exit 1"),
             "the publish step must end in `exit 1` (version not found after a failed publish)"
         );
+        // ...and finding it is not enough: its content must be this checkout's
+        // (#616 r2).
+        let bad = publish_recovery_violations(s);
+        assert!(bad.is_empty(), "publish-crate recovery: {bad:?}");
     }
 
     // 3. The crates.io token is step-scoped: never in a job- or workflow-level
@@ -794,13 +1697,11 @@ fn github_release_waits_for_the_core_publish() {
             "the has-token step must write has_token=true/false (`{want}`)"
         );
     }
+    let extra = token_step_violations(token_step);
     assert!(
-        !token_lines.iter().any(|l| l.contains("CRATES_IO_TOKEN")
-            && !l.contains("[[ -n \"${CRATES_IO_TOKEN:-}\" ]]")
-            && !l.starts_with("CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}")
-            && !l.starts_with("- name:")
-            && !l.starts_with("name:")),
-        "the has-token step may only test the token for emptiness, never print or reuse it"
+        extra.is_empty(),
+        "the has-token step may only test the token for emptiness and write a \
+         boolean; these lines are not on its exact allowlist: {extra:?}"
     );
     for s in &steps {
         if s.contains("secrets.CRATES_IO_TOKEN") {
@@ -903,4 +1804,379 @@ fn semantic_release_does_not_push_to_main() {
          (GH006) — the commit is [skip ci], so the check never runs on it and \
          stays `expected` forever."
     );
+}
+
+// ---------------------------------------------------------------------------
+// Every server artifact publication waits for the core publish (#616 r4).
+//
+// An image carries the parser. If publish-crate fails (core changed without a
+// bump, published content differs, yanked, crates.io down) the image must not
+// go public anyway: gating only github-release withholds the marker, not the
+// artifact. These guards parse release.yml with a real YAML parser
+// (serde_yaml, already a dependency) and walk the `needs` graph.
+// ---------------------------------------------------------------------------
+
+type Graph = std::collections::BTreeMap<String, GraphJob>;
+
+/// One release.yml job as the graph guards see it.
+struct GraphJob {
+    needs: Vec<String>,
+    cond: Option<String>,
+    /// The job re-serialized without comments, for publication detection.
+    text: String,
+}
+
+/// Parse a workflow into its jobs (name -> needs / if / text).
+fn workflow_graph(wf: &str) -> Graph {
+    let doc: serde_yaml::Value = serde_yaml::from_str(wf).expect("workflow is not valid YAML");
+    let jobs = doc
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("workflow has no `jobs:` mapping");
+    let mut out = Graph::new();
+    for (name, job) in jobs {
+        let name = name.as_str().expect("job name is not a string").to_string();
+        let needs = match job.get("needs") {
+            None => Vec::new(),
+            Some(serde_yaml::Value::String(s)) => vec![s.clone()],
+            Some(serde_yaml::Value::Sequence(seq)) => seq
+                .iter()
+                .map(|n| {
+                    n.as_str()
+                        .expect("`needs` entry is not a string")
+                        .to_string()
+                })
+                .collect(),
+            Some(other) => panic!("job `{name}` has an unsupported `needs`: {other:?}"),
+        };
+        let cond = job.get("if").map(|c| match c {
+            serde_yaml::Value::String(s) => s.clone(),
+            serde_yaml::Value::Bool(b) => format!("${{{{ '{b}' }}}}"),
+            other => panic!("job `{name}` has an unsupported `if`: {other:?}"),
+        });
+        let text = serde_yaml::to_string(job).expect("re-serialize job");
+        out.insert(name, GraphJob { needs, cond, text });
+    }
+    out
+}
+
+/// Does this job push a server image, a manifest / `latest` tag, or an Artifact
+/// Registry artifact? Detected from what it DOES, not from its name, so a new
+/// or renamed publishing job is covered without editing a list.
+fn publishes_server_artifact(job: &GraphJob) -> bool {
+    let t = &job.text;
+    [
+        "docker/build-push-action",
+        "imagetools create",
+        "docker push",
+        "podman push",
+        "crane copy",
+        "crane cp",
+        "gcloud builds submit",
+        "gcloud artifacts docker",
+        "ghcr.io/noetl/server:latest",
+    ]
+    .iter()
+    .any(|m| t.contains(m))
+}
+
+/// Does `if:` opt out of the implicit success() (so `needs` alone gates nothing)?
+fn has_status_fn(cond: &str) -> bool {
+    ["always()", "failure()", "cancelled()", "success()"]
+        .iter()
+        .any(|f| cond.contains(f))
+}
+
+/// Simulate one run: `forced` fixes some job results; every other job runs (and,
+/// worst case, succeeds) iff its `needs` all succeeded — unless its `if:` uses a
+/// status function — and its `if:` evaluates true under `ctx` (GitHub's
+/// implicit success()). Returns job -> "success" | "skipped" | forced result.
+fn simulate(
+    graph: &Graph,
+    forced: &[(&str, &str)],
+    ctx: &[(&str, &str)],
+) -> std::collections::BTreeMap<String, String> {
+    let mut result: std::collections::BTreeMap<String, String> = forced
+        .iter()
+        .map(|(j, r)| (j.to_string(), r.to_string()))
+        .collect();
+    while result.len() < graph.len() {
+        let before = result.len();
+        for (name, job) in graph {
+            if result.contains_key(name) || !job.needs.iter().all(|n| result.contains_key(n)) {
+                continue;
+            }
+            let mut owned: Vec<(String, String)> = job
+                .needs
+                .iter()
+                .map(|n| (format!("needs.{n}.result"), result[n].clone()))
+                .collect();
+            owned.extend(ctx.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            let refs: Vec<(&str, &str)> = owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let needs_ok = job.cond.as_deref().is_some_and(has_status_fn)
+                || job.needs.iter().all(|n| result[n] == "success");
+            let runs = needs_ok && job.cond.as_deref().is_none_or(|c| eval_gate(c, &refs));
+            let r = if runs { "success" } else { "skipped" };
+            result.insert(name.clone(), r.to_string());
+        }
+        assert!(result.len() > before, "cycle or unknown job in `needs`");
+    }
+    result
+}
+
+/// Every publishing path can be enabled: an image exists, the AR variables are
+/// set, and either AR source is selected.
+const AR_SOURCES: [&str; 2] = ["", "cloudbuild"];
+
+fn publish_ctx(ar_source: &str) -> Vec<(&'static str, &str)> {
+    vec![
+        ("needs.verify-version.outputs.has_dockerfile", "true"),
+        ("vars.GCP_WIF_PROVIDER", "projects/1/providers/p"),
+        (
+            "vars.GCP_CLOUDBUILD_SA",
+            "sa@example.iam.gserviceaccount.com",
+        ),
+        ("vars.SERVER_AR_SOURCE", ar_source),
+    ]
+}
+
+fn publishers(graph: &Graph) -> Vec<String> {
+    graph
+        .iter()
+        .filter(|(_, j)| publishes_server_artifact(j))
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// What is wrong with how the workflow's publishing jobs wait for publish-crate.
+/// Empty = every one transitively needs it, lists it in its own `needs`, names
+/// `needs.publish-crate.result == 'success'` in its `if:`, and none runs in a
+/// simulated run where publish-crate failed, was skipped or was cancelled.
+fn publication_gate_violations(wf: &str) -> Vec<String> {
+    let graph = workflow_graph(wf);
+    if !graph.contains_key("publish-crate") {
+        return vec!["no publish-crate job".to_string()];
+    }
+    let pubs = publishers(&graph);
+    let mut v = Vec::new();
+    for p in &pubs {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![p.clone()];
+        while let Some(j) = stack.pop() {
+            for n in graph.get(&j).map(|g| g.needs.clone()).unwrap_or_default() {
+                if seen.insert(n.clone()) {
+                    stack.push(n);
+                }
+            }
+        }
+        if !seen.contains("publish-crate") {
+            v.push(format!(
+                "`{p}` publishes a server artifact but does not (transitively) need publish-crate"
+            ));
+        }
+        let job = &graph[p];
+        if !job.needs.iter().any(|n| n == "publish-crate") {
+            v.push(format!(
+                "`{p}` does not list publish-crate in its own `needs`"
+            ));
+        }
+        if !job
+            .cond
+            .as_deref()
+            .unwrap_or("")
+            .contains("needs.publish-crate.result == 'success'")
+        {
+            v.push(format!(
+                "`{p}`'s `if:` lacks `needs.publish-crate.result == 'success'`"
+            ));
+        }
+    }
+    for crate_r in ["failure", "skipped", "cancelled"] {
+        for src in AR_SOURCES {
+            let ran = simulate(
+                &graph,
+                &[("verify-version", "success"), ("publish-crate", crate_r)],
+                &publish_ctx(src),
+            );
+            for p in &pubs {
+                if ran[p] == "success" {
+                    v.push(format!(
+                        "`{p}` publishes although publish-crate is {crate_r} (SERVER_AR_SOURCE='{src}')"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// ⚠ #616 r4, on the REAL workflow: no image, manifest, `latest` or Artifact
+/// Registry publication can run unless publish-crate succeeded.
+#[test]
+fn every_server_artifact_publication_waits_for_the_core_publish() {
+    let wf = include_str!("../.github/workflows/release.yml");
+    let graph = workflow_graph(wf);
+    let pubs = publishers(&graph);
+    // Detection must see every known publication path, or the guard is vacuous.
+    for want in [
+        "publish-image",
+        "publish-manifest",
+        "publish-ar",
+        "publish-ar-cloudbuild",
+    ] {
+        assert!(
+            pubs.iter().any(|p| p == want),
+            "publication detection no longer sees `{want}`; found {pubs:?}"
+        );
+    }
+    assert!(
+        !pubs
+            .iter()
+            .any(|p| p == "publish-crate" || p == "github-release"),
+        "publication detection is too broad: {pubs:?}"
+    );
+
+    let bad = publication_gate_violations(wf);
+    assert!(
+        bad.is_empty(),
+        "server artifacts can go public without the core on crates.io: {bad:?}"
+    );
+
+    // Positive control: with publish-crate green, every publication path runs
+    // for the AR source that selects it (the gate is not "never").
+    let mut ran_somewhere = std::collections::BTreeSet::new();
+    for src in AR_SOURCES {
+        let ran = simulate(
+            &graph,
+            &[("verify-version", "success"), ("publish-crate", "success")],
+            &publish_ctx(src),
+        );
+        for p in &pubs {
+            if ran[p] == "success" {
+                ran_somewhere.insert(p.clone());
+            }
+        }
+        assert_eq!(
+            ran["github-release"], "success",
+            "release blocked with everything green (SERVER_AR_SOURCE='{src}')"
+        );
+    }
+    assert_eq!(
+        ran_somewhere.len(),
+        pubs.len(),
+        "with publish-crate green some publication never runs: ran {ran_somewhere:?} of {pubs:?}"
+    );
+}
+
+/// Mutation fixtures: each weakening of the real release.yml must be caught.
+#[test]
+fn publication_gate_mutation_fixtures() {
+    let wf = include_str!("../.github/workflows/release.yml");
+    assert!(publication_gate_violations(wf).is_empty());
+    let mutate = |src: &str, from: &str, to: &str| -> String {
+        assert_eq!(
+            src.matches(from).count(),
+            1,
+            "fixture anchor drifted: `{from}`"
+        );
+        src.replace(from, to)
+    };
+    let expect = |label: &str, mutated: &str, needle: &str| {
+        let v = publication_gate_violations(mutated);
+        assert!(
+            v.iter().any(|m| m.contains(needle)),
+            "mutation `{label}` not caught (want `{needle}`); got {v:?}"
+        );
+    };
+
+    // 1. The pre-r4 shape: publish-image needs only verify-version.
+    let m = mutate(
+        wf,
+        "    needs: [verify-version, publish-crate]\n    if: ${{ needs.publish-crate.result == 'success' && needs.verify-version.outputs.has_dockerfile == 'true' }}\n    steps:",
+        "    needs: verify-version\n    if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' }}\n    steps:",
+    );
+    expect(
+        "publish-image ungated",
+        &m,
+        "`publish-image` publishes although publish-crate is failure",
+    );
+    expect(
+        "publish-image ungated",
+        &m,
+        "`publish-image` publishes a server artifact but does not (transitively) need publish-crate",
+    );
+
+    // 2. The pre-r4 Cloud Build fallback: only verify-version.
+    let m = mutate(
+        wf,
+        "    needs: [verify-version, publish-crate]\n    # Fallback only",
+        "    needs: [verify-version]\n    # Fallback only",
+    );
+    let m = mutate(
+        &m,
+        "if: ${{ needs.publish-crate.result == 'success' && needs.verify-version.outputs.has_dockerfile == 'true' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_CLOUDBUILD_SA != '' && vars.SERVER_AR_SOURCE == 'cloudbuild' }}",
+        "if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_CLOUDBUILD_SA != '' && vars.SERVER_AR_SOURCE == 'cloudbuild' }}",
+    );
+    expect(
+        "cloudbuild ungated",
+        &m,
+        "`publish-ar-cloudbuild` publishes although publish-crate is failure (SERVER_AR_SOURCE='cloudbuild')",
+    );
+
+    // 3. always() on the manifest without the explicit result check: `needs`
+    //    stops gating, so a skipped crate (and image) no longer skips it.
+    let m = mutate(
+        wf,
+        "    needs: [verify-version, publish-crate, publish-image]\n    if: ${{ needs.publish-crate.result == 'success' && needs.verify-version.outputs.has_dockerfile == 'true' }}",
+        "    needs: [verify-version, publish-crate, publish-image]\n    if: ${{ always() && needs.verify-version.outputs.has_dockerfile == 'true' }}",
+    );
+    expect(
+        "manifest under always()",
+        &m,
+        "`publish-manifest` publishes although publish-crate is skipped",
+    );
+
+    // 4. A NEW publishing job, named innocently, wired only to verify-version:
+    //    caught by what it does, not by its name.
+    let m = format!(
+        "{wf}\n  retag-stable:\n    runs-on: ubuntu-latest\n    needs: verify-version\n    steps:\n      - run: docker buildx imagetools create -t ghcr.io/noetl/server:stable ghcr.io/noetl/server:1.0.0\n"
+    );
+    expect(
+        "new retag job",
+        &m,
+        "`retag-stable` publishes a server artifact but does not (transitively) need publish-crate",
+    );
+    expect(
+        "new retag job",
+        &m,
+        "`retag-stable` publishes although publish-crate is cancelled",
+    );
+
+    // 5. publish-ar keeps only the transitive edge: still flagged, because one
+    //    always() upstream would open it.
+    let m = mutate(
+        wf,
+        "    needs: [verify-version, publish-crate, publish-manifest]",
+        "    needs: [verify-version, publish-manifest]",
+    );
+    expect(
+        "publish-ar direct edge",
+        &m,
+        "`publish-ar` does not list publish-crate in its own `needs`",
+    );
+
+    // The simulator honours GitHub's implicit success(): without a status
+    // function a skipped need skips the job even when its `if:` is true.
+    let g = workflow_graph(
+        "jobs:\n  a:\n    runs-on: x\n  b:\n    needs: a\n    if: ${{ vars.X == '' }}\n    runs-on: x\n  c:\n    needs: a\n    if: ${{ always() }}\n    runs-on: x\n  d:\n    needs: a\n    runs-on: x\n",
+    );
+    let r = simulate(&g, &[("a", "skipped")], &[]);
+    assert_eq!(r["b"], "skipped");
+    assert_eq!(r["c"], "success");
+    assert_eq!(r["d"], "skipped");
+    let r = simulate(&g, &[("a", "success")], &[]);
+    assert_eq!((r["b"].as_str(), r["d"].as_str()), ("success", "success"));
 }
