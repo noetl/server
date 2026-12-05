@@ -38,27 +38,142 @@ fn release_jobs() -> Vec<(String, String)> {
     jobs
 }
 
-/// The lines of a job that are CODE: comment lines and `echo` prose dropped.
+/// The LOGICAL lines of a job with comment lines dropped: shell backslash
+/// continuations are joined, so a command split over several physical lines is
+/// one entry. Order is preserved (the ordering guard relies on it).
+///
+/// ⚠ Without the join, `cargo publish -p X \` + `  --allow-dirty` is two lines
+/// and a per-line check never sees the flag next to the command.
+fn logical_lines(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for raw in body.lines() {
+        let l = raw.trim();
+        if l.starts_with('#') {
+            continue;
+        }
+        if let Some(head) = l.strip_suffix('\\') {
+            cur.push_str(head.trim_end());
+            cur.push(' ');
+            continue;
+        }
+        cur.push_str(l);
+        out.push(std::mem::take(&mut cur));
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// The logical lines of a job that are CODE: comments and `echo` prose dropped.
 ///
 /// ⚠ The tag-authoritative comment in `verify-version` literally contains the
 /// words "cargo publish", and publish-crate's skip step `echo`es "...forbid
 /// cargo publish". Matching prose classified those jobs as publishers.
 /// Comments and log lines are not code — this repo has paid for that lesson
 /// more than once.
-fn code_lines(body: &str) -> Vec<&str> {
-    body.lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('#'))
+fn code_lines(body: &str) -> Vec<String> {
+    logical_lines(body)
+        .into_iter()
         .filter(|l| !l.starts_with("echo ") && !l.starts_with("run: echo "))
         .collect()
 }
 
 /// Every `cargo publish` invocation in a job's code, as the text from
-/// `cargo publish` to the end of its line.
+/// `cargo publish` to the end of its logical line.
 fn cargo_publishes(body: &str) -> Vec<String> {
     code_lines(body)
         .into_iter()
         .filter_map(|l| l.find("cargo publish").map(|i| l[i..].to_string()))
+        .collect()
+}
+
+/// Every operation in a job that builds or publishes a SERVER artifact, as
+/// `(logical line index, line)`. `members` are the independently versioned
+/// workspace members, whose publishes are not server artifacts.
+fn server_build_ops(body: &str, members: &[&str]) -> Vec<(usize, String)> {
+    code_lines(body)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            let publishes_server = l.find("cargo publish").is_some_and(|i| {
+                published_package(&l[i..]).is_none_or(|p| !members.contains(&p.as_str()))
+            });
+            publishes_server
+                || l.contains("docker/build-push-action")
+                // `gcloud builds submit --no-source` uploads no tree and compiles
+                // nothing (publish-ar copies the already-stamped GHCR image), so
+                // there is nothing for it to stamp. Checked per (joined) command.
+                || (l.contains("gcloud builds submit") && !l.contains("--no-source"))
+        })
+        .collect()
+}
+
+/// For one job: every server build/publish op that is NOT preceded by a
+/// `ci/stamp-version.sh` run. Empty means the job is correctly stamped (or
+/// builds nothing).
+fn unstamped_server_ops(body: &str, members: &[&str]) -> Vec<String> {
+    let stamp_at = code_lines(body)
+        .iter()
+        .position(|l| l.contains("ci/stamp-version.sh"));
+    server_build_ops(body, members)
+        .into_iter()
+        .filter(|(i, _)| stamp_at.is_none_or(|s| s > *i))
+        .map(|(_, l)| l)
+        .collect()
+}
+
+/// For one job: every logical code line (comments dropped, `echo` lines KEPT,
+/// `env:` values included) that carries `--allow-dirty`. Scanning the whole job
+/// rather than just the `cargo publish` text also catches the flag smuggled in
+/// through a variable or chained after an `echo`.
+fn allow_dirty_lines(body: &str) -> Vec<String> {
+    logical_lines(body)
+        .into_iter()
+        .filter(|l| l.contains("--allow-dirty"))
+        .collect()
+}
+
+/// The `[workspace].members` array of a Cargo manifest — a minimal section
+/// parser (the `toml` crate is not a dependency here). Handles single- and
+/// multi-line arrays and `#` comments; ignores `members` keys in other tables.
+fn workspace_members(manifest: &str) -> Vec<String> {
+    let mut in_workspace = false;
+    let mut collecting = false;
+    let mut buf = String::new();
+    for raw in manifest.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if !collecting && line.starts_with('[') {
+            in_workspace = line == "[workspace]";
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        if collecting {
+            buf.push_str(line);
+        } else if let Some(v) = line
+            .strip_prefix("members")
+            .and_then(|r| r.trim_start().strip_prefix('='))
+        {
+            collecting = true;
+            buf.push_str(v);
+        }
+        if collecting && buf.contains(']') {
+            break;
+        }
+    }
+    assert!(
+        collecting && buf.contains(']'),
+        "no `members = [...]` array found under [workspace]"
+    );
+    let inner = buf.trim().trim_start_matches('[');
+    let inner = &inner[..inner.find(']').unwrap_or(inner.len())];
+    inner
+        .split(',')
+        .map(|m| m.trim().trim_matches('"').to_string())
+        .filter(|m| !m.is_empty())
         .collect()
 }
 
@@ -90,12 +205,14 @@ fn independently_versioned_members() -> Vec<&'static str> {
         "orchestrate-core",
         include_str!("../orchestrate-core/Cargo.toml"),
     )];
-    let root = include_str!("../Cargo.toml");
+    let workspace = workspace_members(include_str!("../Cargo.toml"));
     members
         .into_iter()
         .filter(|(name, dir, manifest)| {
+            // ⚠ A manifest-wide substring search for `"orchestrate-core"` is
+            // satisfied by the `path = "orchestrate-core"` dependency alone.
             assert!(
-                root.contains(&format!("\"{dir}\"")),
+                workspace.iter().any(|m| m == dir),
                 "`{dir}` is no longer a workspace member in the root Cargo.toml \
                  — update independently_versioned_members()"
             );
@@ -109,6 +226,47 @@ fn independently_versioned_members() -> Vec<&'static str> {
         })
         .map(|(name, _, _)| name)
         .collect()
+}
+
+#[test]
+fn workspace_members_parser_fixtures() {
+    let single = "[package]\nname = \"x\"\n\n[workspace]\nmembers = [\"orchestrate-core\"]\nexclude = [\"p\"]\n";
+    assert_eq!(workspace_members(single), ["orchestrate-core"]);
+
+    let multi = "\
+[workspace]
+# members of the build
+members = [
+    \"a\",  # first
+    \"orchestrate-core\",
+]
+";
+    assert_eq!(workspace_members(multi), ["a", "orchestrate-core"]);
+
+    // The r2 false positive: removed from members, still a path dependency.
+    let dep_only = "\
+[workspace]
+members = []
+
+[dependencies]
+noetl-orchestrate-core = { version = \"0.2.0\", path = \"orchestrate-core\" }
+";
+    assert!(workspace_members(dep_only).is_empty());
+
+    // `members` under another table is not the workspace's.
+    let other_table = "\
+[package.metadata.thing]
+members = [\"orchestrate-core\"]
+
+[workspace]
+members = [\"b\"]
+";
+    assert_eq!(workspace_members(other_table), ["b"]);
+
+    // And the real manifest.
+    assert!(
+        workspace_members(include_str!("../Cargo.toml")).contains(&"orchestrate-core".to_string())
+    );
 }
 
 /// ⚠⚠ **Every job that builds or publishes a SERVER artifact MUST stamp the
@@ -135,34 +293,80 @@ fn every_server_artifact_job_stamps_the_version() {
 
     let builders: Vec<(String, String)> = release_jobs()
         .into_iter()
-        .filter(|(_, b)| {
-            let code = code_lines(b).join("\n");
-            let publishes_server = cargo_publishes(b)
-                .iter()
-                .any(|inv| published_package(inv).is_none_or(|p| !members.contains(&p.as_str())));
-            publishes_server
-                || code.contains("docker/build-push-action")
-                // `gcloud builds submit --no-source` uploads no tree and compiles
-                // nothing (publish-ar copies the already-stamped GHCR image), so
-                // there is nothing for it to stamp.
-                || (code.contains("gcloud builds submit") && !code.contains("--no-source"))
-        })
+        .filter(|(_, b)| !server_build_ops(b, &members).is_empty())
         .collect();
-    assert!(
-        !builders.is_empty(),
-        "no server-artifact job found in release.yml — the detector is \
-         matching nothing, which would make this guard vacuously green"
-    );
-
-    for (job, b) in &builders {
+    let names: Vec<&str> = builders.iter().map(|(j, _)| j.as_str()).collect();
+    for expected in ["publish-image", "publish-ar-cloudbuild"] {
         assert!(
-            code_lines(b).join("\n").contains("ci/stamp-version.sh"),
-            "release.yml job `{job}` builds or publishes a server artifact but \
-             never runs ci/stamp-version.sh. The artifact would ship carrying \
-             the version in the committed Cargo.toml floor, which is stale by \
-             design since the bot stopped pushing to main."
+            names.contains(&expected),
+            "the server-artifact detector no longer sees `{expected}` (found \
+             {names:?}) — it is not inspecting what it claims to"
         );
     }
+
+    for (job, b) in &builders {
+        // ⚠ ORDER, not presence: a stamp that runs after the build ships the
+        // stale floor just the same.
+        let unstamped = unstamped_server_ops(b, &members);
+        assert!(
+            unstamped.is_empty(),
+            "release.yml job `{job}` builds or publishes a server artifact \
+             without running ci/stamp-version.sh FIRST: {unstamped:?}. The \
+             artifact would ship carrying the version in the committed \
+             Cargo.toml floor, which is stale by design since the bot stopped \
+             pushing to main."
+        );
+    }
+}
+
+#[test]
+fn stamp_ordering_guard_fixtures() {
+    let members = ["noetl-orchestrate-core"];
+    let stamped = "\
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./ci/stamp-version.sh \"1.2.3\"
+      - uses: docker/build-push-action@v5
+";
+    assert!(unstamped_server_ops(stamped, &members).is_empty());
+
+    let late = "\
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/build-push-action@v5
+      - run: ./ci/stamp-version.sh \"1.2.3\"
+";
+    assert_eq!(unstamped_server_ops(late, &members).len(), 1);
+
+    // Stamp between two builds: the first one is unstamped.
+    let between = "\
+        run: |
+          gcloud builds submit \\
+            --config=cloudbuild.yaml \\
+            .
+          ./ci/stamp-version.sh \"$VERSION\"
+          cargo publish
+";
+    let bad = unstamped_server_ops(between, &members);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].starts_with("gcloud builds submit"));
+
+    // --no-source is judged on the joined command, and a member-only publish
+    // is not a server artifact.
+    let neither = "\
+        run: |
+          gcloud builds submit --no-source \\
+            --config=cloudbuild-copy.yaml
+          cargo publish -p noetl-orchestrate-core
+";
+    assert!(server_build_ops(neither, &members).is_empty());
+
+    // A commented-out stamp does not count.
+    let commented = "\
+      # - run: ./ci/stamp-version.sh \"1.2.3\"
+      - uses: docker/build-push-action@v5
+";
+    assert_eq!(unstamped_server_ops(commented, &members).len(), 1);
 }
 
 /// ⚠ No `cargo publish` in release.yml may bypass cargo's dirty-tree check.
@@ -177,18 +381,111 @@ fn every_server_artifact_job_stamps_the_version() {
 fn no_cargo_publish_uses_allow_dirty() {
     let mut seen = 0;
     for (job, b) in release_jobs() {
-        for inv in cargo_publishes(&b) {
-            seen += 1;
-            assert!(
-                !inv.contains("--allow-dirty"),
-                "release.yml job `{job}` runs `{inv}`. Publish from a clean \
-                 checkout instead of disabling cargo's dirty-tree check."
-            );
-        }
+        seen += cargo_publishes(&b).len();
+        let dirty = allow_dirty_lines(&b);
+        assert!(
+            dirty.is_empty(),
+            "release.yml job `{job}` carries --allow-dirty: {dirty:?}. Publish \
+             from a clean checkout instead of disabling cargo's dirty-tree check."
+        );
     }
     assert!(
         seen > 0,
         "found no `cargo publish` in release.yml — this guard is vacuously green"
+    );
+}
+
+#[test]
+fn allow_dirty_guard_fixtures() {
+    // The r2 bypass: the flag on a continuation line.
+    let continued = "\
+        run: |
+          cargo publish -p noetl-orchestrate-core \\
+            --allow-dirty
+";
+    let pubs = cargo_publishes(continued);
+    assert_eq!(pubs.len(), 1);
+    assert!(pubs[0].contains("--allow-dirty"), "{pubs:?}");
+    assert_eq!(allow_dirty_lines(continued).len(), 1);
+
+    // Through a variable / env value, and chained after an echo.
+    let via_var = "\
+        env:
+          PUBLISH_FLAGS: --allow-dirty
+        run: |
+          cargo publish -p noetl-orchestrate-core $PUBLISH_FLAGS
+";
+    assert_eq!(allow_dirty_lines(via_var).len(), 1);
+    let after_echo = "\
+        run: echo publishing && cargo publish -p noetl-orchestrate-core --allow-dirty
+";
+    assert_eq!(allow_dirty_lines(after_echo).len(), 1);
+
+    // Comments explaining why the flag is NOT used are not code.
+    let commented = "\
+      # Publish from a clean checkout instead of reaching for --allow-dirty.
+      - run: cargo publish -p noetl-orchestrate-core
+";
+    assert!(allow_dirty_lines(commented).is_empty());
+}
+
+/// ⚠ The GitHub Release must wait for the noetl-orchestrate-core publish.
+///
+/// Before, `github-release` depended only on the image jobs, so a failed core
+/// upload still produced the image + GitHub Release with the crate missing
+/// (the v3.166.0 partial release). And a missing CRATES_IO_TOKEN must still let
+/// the release finish: publish-crate has no job-level `if`, gates only its
+/// publish STEP on the token, and so succeeds without one.
+#[test]
+fn github_release_waits_for_the_core_publish() {
+    let jobs = release_jobs();
+    let job = |n: &str| {
+        jobs.iter()
+            .find(|(j, _)| j == n)
+            .map(|(_, b)| b.clone())
+            .unwrap_or_else(|| panic!("release.yml has no `{n}` job"))
+    };
+    // Job-level keys sit at exactly 4 spaces of indent.
+    let key = |body: &str, k: &str| -> Option<String> {
+        body.lines()
+            .find(|l| l.starts_with(&format!("    {k}:")) && !l.starts_with("     "))
+            .map(|l| l.trim().to_string())
+    };
+
+    let rel = job("github-release");
+    let needs = key(&rel, "needs").expect("github-release has no inline `needs:`");
+    assert!(
+        needs.contains("publish-crate"),
+        "github-release must need publish-crate: `{needs}`"
+    );
+    let cond = key(&rel, "if").expect("github-release has no `if:`");
+    assert!(
+        cond.contains("needs.publish-crate.result == 'success'"),
+        "github-release must require publish-crate to SUCCEED (it runs under \
+         always(), so `needs` alone does not gate it): `{cond}`"
+    );
+
+    let pc = job("publish-crate");
+    assert!(
+        key(&pc, "if").is_none(),
+        "publish-crate gained a job-level `if:`. If it can be SKIPPED, the \
+         release (which requires success) would stop finishing; gate the \
+         publish step on the token instead."
+    );
+    let code = code_lines(&pc).join("\n");
+    assert!(
+        code.contains("if: ${{ env.CRATES_IO_TOKEN != '' }}"),
+        "publish-crate's publish step must be gated on CRATES_IO_TOKEN so a \
+         token-less release still succeeds"
+    );
+    let ungated_publish = pc
+        .split("\n      - ")
+        // code only: the noetl-server skip step `echo`es "...forbid cargo publish".
+        .filter(|step| !cargo_publishes(step).is_empty())
+        .any(|step| !step.contains("env.CRATES_IO_TOKEN != ''"));
+    assert!(
+        !ungated_publish,
+        "a publish-crate step runs cargo publish without the token gate"
     );
 }
 

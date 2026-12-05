@@ -230,7 +230,7 @@ jobs:
   # WHY THIS IS DECOUPLED: `needs` lists only ``verify-version`` -- not
   # publish-image.  The GHCR path is the release artifact of record and
   # must not be able to fail because of an AR problem, and
-  # ``github-release`` gates on publish-image only, so nothing here can
+  # ``github-release`` does not gate on any AR job, so nothing here can
   # block a release.  This job is purely additive.
   #
   # WHY IT IS OFF BY DEFAULT: the `if` requires two repo *variables*
@@ -330,10 +330,17 @@ jobs:
             --substitutions=_VERSION="${VERSION}" \
             .
 
+  # The GitHub Release is the "this version shipped" marker, so it waits for the
+  # noetl-orchestrate-core publish as well as the image: a failed core upload
+  # must not leave a published image + release with the crate missing (the
+  # v3.166.0 partial release). publish-crate has no job-level `if`, and with no
+  # CRATES_IO_TOKEN its publish step is skipped and the job still SUCCEEDS, so
+  # a token-less release finishes exactly as before. Guarded by
+  # tests/release_pipeline_guards.rs.
   github-release:
     runs-on: ubuntu-latest
-    needs: [verify-version, publish-image, publish-manifest]
-    if: ${{ always() && needs.verify-version.result == 'success' && (needs.publish-image.result == 'success' || needs.publish-image.result == 'skipped') }}
+    needs: [verify-version, publish-crate, publish-image, publish-manifest]
+    if: ${{ always() && needs.verify-version.result == 'success' && needs.publish-crate.result == 'success' && (needs.publish-image.result == 'success' || needs.publish-image.result == 'skipped') }}
     steps:
       - uses: softprops/action-gh-release@v2
         with:
