@@ -549,6 +549,44 @@ mod tests {
         );
     }
 
+    /// noetl/server#617: the parsed-but-not-enforced loop/frame numeric fields
+    /// keep their `ignored_field` warning whether the value is a literal or a
+    /// template, and a template does not change validity.
+    #[test]
+    fn unenforced_loop_numerics_warn_for_literals_and_templates() {
+        let unenforced = [
+            "workflow[0].loop.spec.max_in_flight",
+            "workflow[0].loop.spec.frame.max_seconds",
+            "workflow[0].loop.spec.frame.max_bytes",
+            "workflow[0].loop.spec.frame.lease_seconds",
+            "workflow[0].loop.spec.frame.heartbeat_seconds",
+        ];
+        for value in ["3", "\"{{ workload.n }}\""] {
+            let doc = GOOD.replace(
+                "  tool:\n    kind: python\n",
+                &format!(
+                    "  loop:\n    iterator: row\n    cursor: {{ claim: \"select 1\" }}\n    \
+                     spec:\n      mode: cursor\n      max_in_flight: {value}\n      frame:\n        \
+                     max_rows: {value}\n        max_seconds: {value}\n        max_bytes: {value}\n        \
+                     lease_seconds: {value}\n        heartbeat_seconds: {value}\n  \
+                     tool:\n    kind: python\n"
+                ),
+            );
+            assert_ne!(doc, GOOD);
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{value}: {r}");
+            assert_eq!(r["execute_verdict"], "accept", "{value}: {r}");
+            let ignored: Vec<&str> = r["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["rule"] == "ignored_field")
+                .map(|w| w["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(ignored, unenforced, "{value}: {r}");
+        }
+    }
+
     #[test]
     fn a_shape_error_is_playbook_parse() {
         let doc = GOOD.replace("  tool:\n    kind: noop\n", "");

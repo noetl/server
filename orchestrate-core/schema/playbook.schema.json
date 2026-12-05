@@ -167,45 +167,129 @@
       "description": "Frame sizing / leasing policy for a `mode: cursor` loop.\n\nOnly `max_rows` is load-bearing in the orchestrator-driven port (it caps\neach claim and is injected as `__frame_max_rows` into the claim render\ncontext).  The lease/heartbeat/byte fields are accepted for playbook\ncompatibility with the Python engine; stale-reclaim is handled by the\nplaybook's own claim SQL (its `reclaim_stale` CTE), so they are advisory.",
       "properties": {
         "heartbeat_seconds": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "description": "A Jinja template rendered at run time to a number.",
+                  "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                },
+                {
+                  "description": "A decimal with leading zeros (`01`), read as a number. A leading-zero string is accepted when it parses to a finite number; the schema pattern cannot express finiteness.",
+                  "pattern": "^[+-]?0[0-9]+$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
+          "description": "Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "lease_seconds": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "description": "A Jinja template rendered at run time to a number.",
+                  "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                },
+                {
+                  "description": "A decimal with leading zeros (`01`), read as a number. A leading-zero string is accepted when it parses to a finite number; the schema pattern cannot express finiteness.",
+                  "pattern": "^[+-]?0[0-9]+$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
+          "description": "Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "max_bytes": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                {
+                  "description": "A Jinja template rendered at run time to a number.",
+                  "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
+          "description": "Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "max_rows": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                {
+                  "description": "A Jinja template rendered at run time to a number.",
+                  "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "description": "Max rows claimed per frame (the claim SQL's `LIMIT {{ __frame_max_rows }}`).",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
+          "description": "Max rows claimed per frame (the claim SQL's `LIMIT {{ __frame_max_rows }}`)."
         },
         "max_seconds": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "description": "A Jinja template rendered at run time to a number.",
+                  "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                },
+                {
+                  "description": "A decimal with leading zeros (`01`), read as a number. A leading-zero string is accepted when it parses to a finite number; the schema pattern cannot express finiteness.",
+                  "pattern": "^[+-]?0[0-9]+$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
+          "description": "Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "process": {
           "default": null,
@@ -216,13 +300,26 @@
           ]
         },
         "row_concurrency": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "int32",
+                  "type": "integer"
+                },
+                {
+                  "description": "A Jinja template rendered at run time to a number.",
+                  "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "description": "Rows of one frame to dispatch concurrently (1 = sequential within frame).",
-          "format": "int32",
-          "type": [
-            "integer",
-            "null"
-          ]
+          "description": "Rows of one frame to dispatch concurrently (1 = sequential within frame)."
         }
       },
       "type": "object"
@@ -401,13 +498,26 @@
           "description": "Frame sizing/leasing policy (cursor mode only)."
         },
         "max_in_flight": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "format": "int32",
+                  "type": "integer"
+                },
+                {
+                  "description": "A Jinja template rendered at run time to a number.",
+                  "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "description": "Maximum concurrent iterations in parallel mode / frames in cursor mode.",
-          "format": "int32",
-          "type": [
-            "integer",
-            "null"
-          ]
+          "description": "Maximum concurrent iterations in parallel mode / frames in cursor mode.\nParsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "mode": {
           "$ref": "#/$defs/LoopMode",
@@ -888,7 +998,7 @@
   },
   "$id": "https://noetl.ai/schema/v2/playbook.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "NoETL playbook grammar (noetl.io/v2), generated from the Rust authoring types in noetl-orchestrate-core 0.2.2. Permissive like the parser (unknown keys are not rejected); `tool.kind` is closed to the kinds this server accepts. Semantic rules (a `start` step, unique step names, existing `next` targets) are enforced by the shared validator (noetl-orchestrate-core `parse`, used by the server and the CLI), not by this schema.",
+  "description": "NoETL playbook grammar (noetl.io/v2), generated from the Rust authoring types in noetl-orchestrate-core 0.3.0. Permissive like the parser (unknown keys are not rejected); `tool.kind` is closed to the kinds this server accepts. Semantic rules (a `start` step, unique step names, existing `next` targets) are enforced by the shared validator (noetl-orchestrate-core `parse`, used by the server and the CLI), not by this schema.",
   "properties": {
     "apiVersion": {
       "description": "API version (noetl.io/v2).",
