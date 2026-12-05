@@ -232,3 +232,38 @@ async fn row_cap_fires_instead_of_truncating() {
         .await
         .unwrap();
 }
+
+/// The row cap must not leave the pool's only connection draining a huge
+/// result: the query below would take ~1000 s to finish (10 ms per row), so
+/// the next request only gets a connection quickly if the capped one was
+/// closed rather than returned.
+#[tokio::test]
+async fn row_cap_frees_the_connection_for_the_next_request() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipped: NOETL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let limits = ExecuteLimits {
+        timeout_ms: 30_000,
+        max_rows: 5,
+    };
+    let slow = "SELECT n, pg_sleep(0.01)::text AS s FROM generate_series(1, 100000) AS n";
+    for read_only in [false, true] {
+        let err = run_statement(&pool, slow, None, read_only, limits)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecuteError::TooManyRows { max_rows: 5 }),
+            "{err:?}"
+        );
+
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_statement(&pool, "SELECT 1 AS one", None, false, LIMITS),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("pool still busy after the row cap (read_only={read_only})"))
+        .unwrap();
+        assert_eq!(next[0]["one"], 1);
+    }
+}

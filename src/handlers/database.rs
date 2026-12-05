@@ -19,23 +19,27 @@ pub struct PostgresExecuteRequest {
     /// Base64-encoded SQL query (alternative to query field).
     pub query_base64: Option<String>,
 
-    /// Stored procedure to call.
+    /// Not supported: refused with 400 (no stored-procedure calls).
     pub procedure: Option<String>,
 
-    /// Parameters for the query or procedure.
+    /// Not supported: a non-empty list is refused with 400 (no bind
+    /// parameters; `null` or `[]` count as absent).
     pub parameters: Option<Vec<serde_json::Value>>,
 
-    /// Database schema to use (sets search_path).
+    /// Schema for the statement: exactly one identifier, applied as a
+    /// transaction-local `search_path`.
     #[serde(alias = "schema")]
     pub db_schema: Option<String>,
 
-    /// Database name to connect to.
+    /// Not supported: refused with 400. The endpoint only runs on the NoETL
+    /// server database.
     pub database: Option<String>,
 
-    /// Credential name from credential table.
+    /// Not supported: refused with 400 (no credential lookup).
     pub credential: Option<String>,
 
-    /// Custom connection string (highest priority).
+    /// Not supported: refused with 400 (no remote connections). The value is
+    /// never echoed back.
     pub connection_string: Option<String>,
 }
 
@@ -238,19 +242,6 @@ pub async fn execute_postgres(
     State(db): State<DbPool>,
     Json(request): Json<PostgresExecuteRequest>,
 ) -> Result<Json<PostgresExecuteResponse>, AppError> {
-    // Decode query if base64 encoded
-    let query = if let Some(ref q64) = request.query_base64 {
-        let decoded = BASE64
-            .decode(q64)
-            .map_err(|e| AppError::Validation(format!("Invalid base64: {}", e)))?;
-        Some(
-            String::from_utf8(decoded)
-                .map_err(|e| AppError::Validation(format!("Invalid UTF-8 in query: {}", e)))?,
-        )
-    } else {
-        request.query.clone()
-    };
-
     // noetl/ai-meta#312 — the staged policy. `open` (default) is a no-op and
     // this whole block costs one enum read.
     let pol = crate::handlers::db_routes_policy::policy();
@@ -265,8 +256,22 @@ pub async fn execute_postgres(
         )));
     }
 
-    // product-fix plan #2 — refuse fields that used to be silently ignored.
+    // product-fix plan #2 — refuse fields that used to be silently ignored,
+    // before looking at the query, so they always get a 400.
     reject_unsupported_fields(&request)?;
+
+    // Decode query if base64 encoded
+    let query = if let Some(ref q64) = request.query_base64 {
+        let decoded = BASE64
+            .decode(q64)
+            .map_err(|e| AppError::Validation(format!("Invalid base64: {}", e)))?;
+        Some(
+            String::from_utf8(decoded)
+                .map_err(|e| AppError::Validation(format!("Invalid UTF-8 in query: {}", e)))?,
+        )
+    } else {
+        request.query.clone()
+    };
 
     let sql = match query {
         Some(q) => q.trim().to_string(),
@@ -391,10 +396,12 @@ fn classify(e: sqlx::Error, limits: ExecuteLimits) -> ExecuteError {
 ///   `statement_timeout`, both via `set_config(..., true)` with bound values.
 ///   Nothing outlives the transaction, so nothing leaks back into the pool.
 /// * otherwise → straight on the acquired connection, no transaction, so
-///   `VACUUM` / `CREATE INDEX CONCURRENTLY` keep working; the timeout is
-///   enforced client-side and a timed-out connection is closed, not returned.
+///   `VACUUM` / `CREATE INDEX CONCURRENTLY` keep working.
 ///
-/// Rows are streamed and counted; more than `limits.max_rows` is an error.
+/// `limits.timeout_ms` is enforced client-side in both modes. Rows are
+/// streamed and counted; more than `limits.max_rows` is an error. On either
+/// limit the connection is closed, not returned to the pool, because it may
+/// still be mid-statement.
 pub async fn run_statement(
     db: &DbPool,
     sql: &str,
@@ -405,15 +412,10 @@ pub async fn run_statement(
     let mut conn = db.acquire().await?;
     let transactional = schema.is_some() || read_only;
 
-    // Client-side deadline. Without a transaction it is THE timeout; with one
-    // it is a backstop (the caller's SQL could reset the transaction-local
-    // statement_timeout), with a grace period so the server-side timeout
-    // normally reports first.
-    let deadline = std::time::Duration::from_millis(if transactional {
-        limits.timeout_ms.saturating_add(2_000)
-    } else {
-        limits.timeout_ms
-    });
+    // Client-side deadline, the hard limit in both modes. In a transaction the
+    // server-side statement_timeout is set too, but caller SQL can reset it
+    // (`SELECT set_config('statement_timeout', ...)`), so it is not relied on.
+    let deadline = std::time::Duration::from_millis(limits.timeout_ms);
 
     let run = async {
         if transactional {
@@ -423,6 +425,15 @@ pub async fn run_statement(
         }
     };
     match tokio::time::timeout(deadline, run).await {
+        Ok(Err(e @ ExecuteError::TooManyRows { .. })) => {
+            // The statement is still producing rows. A dropped sqlx stream is
+            // not cancelled: returning the connection would make the pool
+            // drain the rest of the result first, holding the connection for
+            // as long as that takes. Detach it instead; dropping it closes the
+            // socket and the backend aborts on its next write.
+            drop(conn.detach());
+            Err(e)
+        }
         Ok(result) => result,
         Err(_) => {
             // The connection is mid-statement; do not hand it back to the
@@ -721,6 +732,34 @@ mod tests {
         let r = req(r#"{"query":"SELECT 1","credential":"pg_prod"}"#);
         let resp = reject_unsupported_fields(&r).unwrap_err().into_response();
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    /// Through the real handler: unsupported fields are refused with 400 before
+    /// the query is decoded, so an invalid `query_base64` cannot turn it into
+    /// a 422. The pool is lazy and never connects.
+    #[tokio::test]
+    async fn handler_refuses_unsupported_fields_before_decoding_the_query() {
+        use axum::response::IntoResponse;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        for body in [
+            r#"{"query_base64":"!","connection_string":"postgres://u:hunter2@h/db"}"#,
+            r#"{"query_base64":"//8=","credential":"pg_prod"}"#,
+            r#"{"procedure":"p"}"#,
+            r#"{"database":"other"}"#,
+        ] {
+            let err = execute_postgres(State(pool.clone()), Json(req(body)))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AppError::BadRequest(_)), "{body}: {err:?}");
+            assert!(!err.to_string().contains("hunter2"));
+            assert_eq!(
+                err.into_response().status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+        }
     }
 
     #[test]
