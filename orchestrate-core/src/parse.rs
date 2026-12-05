@@ -257,10 +257,13 @@ fn resolve_workbook_references(playbook: &mut Playbook) -> ParseResult<()> {
 /// Reject YAML non-finite floats (`.nan`, `.inf`, `-.inf`, any spelling) in
 /// the `next` fields the runtime keeps (review r4).
 ///
-/// `NextSpec` decodes through a `serde_json::Value` buffer, and JSON has no
-/// NaN or infinity: such a float becomes `null`. So `when: .nan` decoded as
-/// "no condition" (an unconditional transition) and a `.nan` in `args`, `set`
-/// or `spec` silently vanished. Only retained fields are checked: `next`
+/// `NextSpec` used to decode through a `serde_json::Value` buffer, and JSON
+/// has no NaN or infinity: such a float became `null`. So `when: .nan` decoded
+/// as "no condition" (an unconditional transition) and a `.nan` in `args`,
+/// `set` or `spec` silently vanished. The buffer is gone (review r8), but
+/// `args`/`set` values are still `serde_json::Value`, and a non-finite float
+/// is never a meaningful `next` value, so the rule stays. Only retained fields
+/// are checked: `next`
 /// itself, list entries and their `step`/`when`/`args`, router `spec` and its
 /// known keys, `arcs`, and arc `step`/`when`/`set`. Unknown keys and the
 /// ignored fields (list-entry `set`, arc `args`) are left alone; they only
@@ -1596,6 +1599,118 @@ workflow:
             .collect();
         keys.sort();
         assert_eq!(keys, vec!["0x1", "True", "~"]);
+    }
+
+    /// Review r8: legal YAML that JSON cannot represent, inside an unknown key
+    /// or an ignored field (`arcs[].args`, list-entry `set`), parses with only
+    /// the warning. A complex key (`? [a, b]: 1`) there also parses on
+    /// origin/main (crates.io 0.2.0); the `serde_json::Value` buffer had made
+    /// it a hard error. Tagged values (`!custom`) failed on main too (serde's
+    /// untagged buffer rejects enum input); they now skip like any other
+    /// ignored value.
+    #[test]
+    fn complex_keys_and_tags_in_unknown_or_ignored_next_fields_only_warn() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "{arcs: [{step: end, args: {? [a, b]: 1}}]}",
+                "next.arcs[0].args",
+            ),
+            (
+                "{arcs: [{step: end, args: {x: {? {k: v}: [1]}}}]}",
+                "next.arcs[0].args",
+            ),
+            (
+                "{arcs: [{step: end, extension: {? [a, b]: 1}}]}",
+                "next.arcs[0].extension",
+            ),
+            (
+                "{arcs: [{step: end}], extension: {? {k: v}: 1}}",
+                "next.extension",
+            ),
+            (
+                "{spec: {mode: exclusive, extension: {? [a]: 1}}, arcs: [{step: end}]}",
+                "next.spec.extension",
+            ),
+            ("[{step: end, set: {? [a, b]: 1}}]", "next[0].set"),
+            (
+                "[{step: end, extension: {? [a, b]: 1}}]",
+                "next[0].extension",
+            ),
+            (
+                "{arcs: [{step: end, args: !custom {x: 1}}]}",
+                "next.arcs[0].args",
+            ),
+            (
+                "{arcs: [{step: end, args: {x: !custom y}}]}",
+                "next.arcs[0].args",
+            ),
+            (
+                "{arcs: [{step: end}], extension: !custom 1}",
+                "next.extension",
+            ),
+            ("[{step: end, set: !custom x}]", "next[0].set"),
+        ];
+        for (next, path) in cases {
+            let parsed = parse_playbook_with(&with_next(next), &ParseOptions::default())
+                .unwrap_or_else(|e| panic!("next: {next}: {e:?}"));
+            let paths: Vec<&str> = parsed.warnings.iter().map(|w| w.path.as_str()).collect();
+            assert_eq!(paths, vec![format!("workflow[0].{path}")], "next: {next}");
+            let pb = parse_playbook(&with_next(next)).unwrap_or_else(|e| panic!("{next}: {e:?}"));
+            let step = match pb.workflow[0].next.as_ref().expect("next") {
+                NextSpec::Router(r) => r.arcs[0].step.clone(),
+                NextSpec::Targets(t) => t[0].step.clone(),
+                other => panic!("next: {next} decoded as {other:?}"),
+            };
+            assert_eq!(step, "end", "next: {next}");
+        }
+    }
+
+    /// Review r8: a duplicate router `spec`/`arcs` (or a duplicate field in an
+    /// arc, target or router spec) is rejected on the direct decode paths, as
+    /// the derived untagged decoder on origin/main did; the
+    /// `serde_json::Value` buffer had kept the last one silently. Duplicate
+    /// unknown keys stay accepted (main ignored them too).
+    #[test]
+    fn duplicate_router_members_are_rejected_on_direct_paths() {
+        let no_match = "did not match any variant of untagged enum NextSpec";
+        for bad in [
+            r#"{"arcs":[],"arcs":[{"step":"end"}]}"#,
+            r#"{"arcs":[{"step":"end"}],"arcs":[]}"#,
+            r#"{"spec":{"mode":"exclusive"},"spec":{"mode":"inclusive"},"arcs":[{"step":"end"}]}"#,
+            r#"{"spec":null,"spec":{"mode":"inclusive"},"arcs":[{"step":"end"}]}"#,
+            r#"{"spec":{"mode":"exclusive","mode":"inclusive"},"arcs":[{"step":"end"}]}"#,
+            r#"{"arcs":[{"step":"end","step":"other"}]}"#,
+            r#"{"arcs":[{"step":"end","when":"a","when":"b"}]}"#,
+            r#"[{"step":"end","step":"other"}]"#,
+        ] {
+            let err = serde_json::from_str::<NextSpec>(bad)
+                .map(|n| format!("{n:?}"))
+                .expect_err(bad);
+            assert!(err.to_string().contains(no_match), "{bad}: {err}");
+        }
+        for bad in [
+            "{arcs: [], arcs: [{step: end}]}",
+            "{spec: {mode: exclusive}, spec: {mode: inclusive}, arcs: [{step: end}]}",
+        ] {
+            assert!(serde_yaml::from_str::<NextSpec>(bad).is_err(), "{bad}");
+            let pb = with_next(bad);
+            assert!(serde_yaml::from_str::<Playbook>(&pb).is_err(), "{bad}");
+            assert!(parse_playbook(&pb).is_err(), "{bad}");
+        }
+        // Duplicate unknown keys are skipped, as before.
+        let n: NextSpec =
+            serde_json::from_str(r#"{"arcs":[{"step":"end"}],"ext":1,"ext":[2]}"#).unwrap();
+        assert!(matches!(n, NextSpec::Router(r) if r.arcs.len() == 1));
+        // The router still round-trips through JSON (the server re-reads
+        // stored playbooks).
+        let n: NextSpec = serde_json::from_str(
+            r#"{"spec":{"mode":"inclusive"},"arcs":[{"step":"end","set":{"x":1}}]}"#,
+        )
+        .unwrap();
+        let back: NextSpec = serde_json::from_value(serde_json::to_value(&n).unwrap()).unwrap();
+        assert!(matches!(back, NextSpec::Router(r)
+            if r.arcs[0].step == "end"
+                && r.spec.as_ref().and_then(|s| s.mode.as_deref()) == Some("inclusive")));
     }
 
     /// Review r3: one `$schema` policy. A top-level `$schema` is known, so

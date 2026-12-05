@@ -997,61 +997,292 @@ pub enum NextSpec {
 // Anything else, or a shape whose variants all fail, gets the error text the
 // untagged derive produced. `Serialize` and the JSON Schema stay untagged (the
 // attribute above), so the wire and schema forms are unchanged.
+//
+// The value is decoded in one streaming pass, with no intermediate buffer
+// (review r8). An earlier version staged it in a `serde_json::Value`, which
+// (a) failed on legal YAML that JSON cannot hold, such as a complex mapping
+// key (`? [a, b]: 1`) inside an unknown key or an ignored `args`/`set`, which
+// must only warn; and (b) collapsed duplicate members, so a direct JSON/YAML
+// decode silently kept the last of two `arcs` (or `spec`). Here unknown and
+// ignored members are skipped with `IgnoredAny` whatever they hold, and the
+// typed structs (`CanonicalNextTarget`, `NextArc`, `NextRouterSpec`) decode
+// straight from the input map, so their derived duplicate-field checks apply.
+// Retained `args`/`set` maps still read their keys as strings, so key
+// spelling (`True`, `~`, `0x1`) is kept.
+mod next_spec_de {
+    use super::{CanonicalNextTarget, NextArc, NextRouter, NextRouterSpec, NextSpec};
+    use serde::de::{
+        self, value::MapAccessDeserializer, DeserializeSeed, Deserializer, IgnoredAny, MapAccess,
+        SeqAccess, Visitor,
+    };
+    use serde::Deserialize;
+    use std::fmt;
+
+    /// Same text the untagged derive emitted, so error messages for malformed
+    /// `next` values keep their established wording.
+    pub(super) const NO_MATCH: &str = "data did not match any variant of untagged enum NextSpec";
+
+    fn no_match<E: de::Error>() -> E {
+        E::custom(NO_MATCH)
+    }
+
+    pub(super) struct NextSpecVisitor;
+
+    impl<'de> Visitor<'de> for NextSpecVisitor {
+        type Value = NextSpec;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a step name, a list of step names or targets, or a router map")
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<NextSpec, E> {
+            Ok(NextSpec::Single(s.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, s: String) -> Result<NextSpec, E> {
+            Ok(NextSpec::Single(s))
+        }
+
+        // A sequence is `Targets` (all maps; also the empty list) or `List`
+        // (all strings). Anything else, including a mix, is an error: an entry
+        // written as a sequence must never fill a target's fields by position.
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NextSpec, A::Error> {
+            let mut names = Vec::new();
+            let mut targets = Vec::new();
+            while let Some(item) = seq.next_element::<SeqItem>()? {
+                match item {
+                    SeqItem::Name(n) => names.push(n),
+                    SeqItem::Target(t) => targets.push(t),
+                }
+            }
+            match (names.is_empty(), targets.is_empty()) {
+                (true, _) => Ok(NextSpec::Targets(targets)),
+                (false, true) => Ok(NextSpec::List(names)),
+                (false, false) => Err(no_match()),
+            }
+        }
+
+        // A map is a router. `spec` and `arcs` may each appear once (as the
+        // derived struct decoder enforced); every other key, whatever its type
+        // or value, is skipped (it only warns, see `parse`).
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NextSpec, A::Error> {
+            let mut spec: Option<Option<NextRouterSpec>> = None;
+            let mut arcs: Option<Vec<NextArc>> = None;
+            while let Some(key) = map.next_key::<RouterKey>()? {
+                match key {
+                    RouterKey::Spec => {
+                        if spec.is_some() {
+                            return Err(no_match());
+                        }
+                        spec = Some(map.next_value::<SpecSlot>()?.0);
+                    }
+                    RouterKey::Arcs => {
+                        if arcs.is_some() {
+                            return Err(no_match());
+                        }
+                        arcs = Some(map.next_value::<ArcsSlot>()?.0);
+                    }
+                    RouterKey::Other => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(NextSpec::Router(NextRouter {
+                spec: spec.flatten(),
+                arcs: arcs.unwrap_or_default(),
+            }))
+        }
+    }
+
+    /// One entry of the list form.
+    enum SeqItem {
+        Name(String),
+        Target(CanonicalNextTarget),
+    }
+
+    impl<'de> Deserialize<'de> for SeqItem {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = SeqItem;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a step name or a { step, when?, args? } map")
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<SeqItem, E> {
+                    Ok(SeqItem::Name(s.to_owned()))
+                }
+                fn visit_string<E: de::Error>(self, s: String) -> Result<SeqItem, E> {
+                    Ok(SeqItem::Name(s))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SeqItem, A::Error> {
+                    CanonicalNextTarget::deserialize(MapAccessDeserializer::new(map))
+                        .map(SeqItem::Target)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// A router-level key: `spec`, `arcs`, or anything else (any type,
+    /// including a complex or tagged key), which is consumed and skipped.
+    enum RouterKey {
+        Spec,
+        Arcs,
+        Other,
+    }
+
+    impl<'de> Deserialize<'de> for RouterKey {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RouterKey;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a router key")
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<RouterKey, E> {
+                    Ok(match s {
+                        "spec" => RouterKey::Spec,
+                        "arcs" => RouterKey::Arcs,
+                        _ => RouterKey::Other,
+                    })
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_i128<E: de::Error>(self, _: i128) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_u128<E: de::Error>(self, _: u128) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_none<E: de::Error>(self) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<RouterKey, D2::Error> {
+                    IgnoredAny::deserialize(d).map(|_| RouterKey::Other)
+                }
+                fn visit_newtype_struct<D2: Deserializer<'de>>(
+                    self,
+                    d: D2,
+                ) -> Result<RouterKey, D2::Error> {
+                    IgnoredAny::deserialize(d).map(|_| RouterKey::Other)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_seq(seq).map(|_| RouterKey::Other)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_map(map).map(|_| RouterKey::Other)
+                }
+                fn visit_enum<A: de::EnumAccess<'de>>(
+                    self,
+                    data: A,
+                ) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_enum(data).map(|_| RouterKey::Other)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// `next.spec`: a map, or null (absent). A sequence (`spec: [exclusive]`)
+    /// or a scalar is an error.
+    struct SpecSlot(Option<NextRouterSpec>);
+
+    impl<'de> Deserialize<'de> for SpecSlot {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = SpecSlot;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a router spec map")
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<SpecSlot, E> {
+                    Ok(SpecSlot(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<SpecSlot, E> {
+                    Ok(SpecSlot(None))
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<SpecSlot, D2::Error> {
+                    d.deserialize_any(V)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SpecSlot, A::Error> {
+                    NextRouterSpec::deserialize(MapAccessDeserializer::new(map))
+                        .map(|s| SpecSlot(Some(s)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// `next.arcs`: a sequence of maps. An arc written as a sequence
+    /// (`arcs: [[end]]`) is an error, never a positional `NextArc`.
+    struct ArcsSlot(Vec<NextArc>);
+
+    impl<'de> Deserialize<'de> for ArcsSlot {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = ArcsSlot;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a list of arc maps")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ArcsSlot, A::Error> {
+                    let mut arcs = Vec::new();
+                    while let Some(arc) = seq.next_element_seed(ArcSeed)? {
+                        arcs.push(arc);
+                    }
+                    Ok(ArcsSlot(arcs))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct ArcSeed;
+
+    impl<'de> DeserializeSeed<'de> for ArcSeed {
+        type Value = NextArc;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<NextArc, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = NextArc;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("an arc map { step, when?, set? }")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<NextArc, A::Error> {
+                    NextArc::deserialize(MapAccessDeserializer::new(map))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for NextSpec {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::Error;
-        use serde_json::Value;
-
-        /// The sequence-shaped forms, tried in the old variant order.
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum SeqForm {
-            Targets(Vec<CanonicalNextTarget>),
-            List(Vec<String>),
-        }
-
-        // Same text the untagged derive emitted, so error messages for
-        // malformed `next` values keep their established wording.
-        let no_match =
-            || D::Error::custom("data did not match any variant of untagged enum NextSpec");
-
-        // The same positional trap one level down: a target, arc or router
-        // spec written as a sequence (`[[end]]`, `arcs: [[end]]`,
-        // `spec: [exclusive]`) would fill the struct's fields by position.
-        // Only maps may decode into those structs.
-        let all_maps = |items: &[Value]| items.iter().all(Value::is_object);
-
-        match Value::deserialize(deserializer)? {
-            Value::String(s) => Ok(NextSpec::Single(s)),
-            Value::Array(items) => {
-                let shape_ok = all_maps(&items) || items.iter().all(Value::is_string);
-                if !shape_ok {
-                    return Err(no_match());
-                }
-                match serde_json::from_value::<SeqForm>(Value::Array(items)) {
-                    Ok(SeqForm::Targets(t)) => Ok(NextSpec::Targets(t)),
-                    Ok(SeqForm::List(l)) => Ok(NextSpec::List(l)),
-                    Err(_) => Err(no_match()),
-                }
-            }
-            Value::Object(map) => {
-                let spec_ok = !matches!(map.get("spec"), Some(Value::Array(_)));
-                let arcs_ok = match map.get("arcs") {
-                    Some(Value::Array(arcs)) => all_maps(arcs),
-                    _ => true,
-                };
-                if !(spec_ok && arcs_ok) {
-                    return Err(no_match());
-                }
-                serde_json::from_value::<NextRouter>(Value::Object(map))
-                    .map(NextSpec::Router)
-                    .map_err(|_| no_match())
-            }
-            _ => Err(no_match()),
-        }
+        // Every failure (wrong shape, duplicate `spec`/`arcs`, a bad target
+        // or arc) reports the established untagged-enum text.
+        deserializer
+            .deserialize_any(next_spec_de::NextSpecVisitor)
+            .map_err(|_| serde::de::Error::custom(next_spec_de::NO_MATCH))
     }
 }
 
