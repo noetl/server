@@ -2171,14 +2171,23 @@ kind: Playbook
 metadata:
   name: t
 @PB@workbook:
-  - {name: wb, tool: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@WEV@}, {else: {do: continue}@WEE@}]}@WB@}
+  - {name: wb, tool: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@WEV@}, {else: {do: continue@WEI@}@WEE@}]}@WB@}
 workflow:
   - step: start
     spec: {next_mode: exclusive@SS@}
     loop: {in: \"{{ [1] }}\", iterator: i, spec: {mode: sequential, frame: {max_rows: 1@FR@}@LS@}@LP@}
-    tool: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@EV@}]}
+    tool: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@EV@}, {else: {do: continue@EI@}@EE@}]}
+    next: [{step: flat}]
+@ST@  - step: flat
+    tool: [{name: a, kind: noop, eval: [{expr: \"{{ x }}\", do: continue@FV@}, {else: {do: continue@FI@}@FE@}]}]
+    next: [{step: nested}]
+  - step: nested
+    tool: [{lbl: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@NV@}, {else: {do: continue@NI@}@NE@}]}}]
+    next: [{step: kind_label}]
+  - step: kind_label
+    tool: [{kind: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@KV@}, {else: {do: continue@KI@}@KE@}]}}]
     next: [{step: cursor}]
-@ST@  - step: cursor
+  - step: cursor
     loop: {iterator: r, cursor: {claim: select 1@CU@}, spec: {mode: cursor}}
     tool: {kind: noop}
 ";
@@ -2190,11 +2199,23 @@ workflow:
             ("@LP@", None, "workflow[0].loop"),
             ("@LS@", None, "workflow[0].loop.spec"),
             ("@FR@", None, "workflow[0].loop.spec.frame"),
-            ("@CU@", None, "workflow[1].loop.cursor"),
+            ("@CU@", None, "workflow[4].loop.cursor"),
             ("@WB@", None, "workbook[0]"),
-            ("@EV@", None, "workflow[0].tool.eval[0]"),
             ("@WEV@", None, "workbook[0].tool.eval[0]"),
             ("@WEE@", None, "workbook[0].tool.eval[1]"),
+            ("@WEI@", None, "workbook[0].tool.eval[1].else"),
+            ("@EV@", None, "workflow[0].tool.eval[0]"),
+            ("@EE@", None, "workflow[0].tool.eval[1]"),
+            ("@EI@", None, "workflow[0].tool.eval[1].else"),
+            ("@FV@", None, "workflow[1].tool[0].eval[0]"),
+            ("@FE@", None, "workflow[1].tool[0].eval[1]"),
+            ("@FI@", None, "workflow[1].tool[0].eval[1].else"),
+            ("@NV@", None, "workflow[2].tool[0].lbl.eval[0]"),
+            ("@NE@", None, "workflow[2].tool[0].lbl.eval[1]"),
+            ("@NI@", None, "workflow[2].tool[0].lbl.eval[1].else"),
+            ("@KV@", None, "workflow[3].tool[0].kind.eval[0]"),
+            ("@KE@", None, "workflow[3].tool[0].kind.eval[1]"),
+            ("@KI@", None, "workflow[3].tool[0].kind.eval[1].else"),
         ];
         let render = |at: &str, block: &str, flow: &str| -> String {
             let mut yaml = TEMPLATE.to_string();
@@ -2259,12 +2280,13 @@ workflow:
             }
 
             // Contrast: a custom-tagged scalar key is read as its plain name,
-            // an unknown key that parses and warns. Not inside `tool:`, which
-            // decodes through serde's untagged buffer: that refuses any
-            // custom tag ("untagged and internally tagged enums do not
-            // support enum input"), unchanged here and not part of #622.
+            // an unknown key that parses and warns. Not inside `tool` (a
+            // single tool or a pipeline item), which decodes through serde's
+            // untagged buffer: that refuses any custom tag ("untagged and
+            // internally tagged enums do not support enum input"), unchanged
+            // here and not part of #622.
             let yaml = render(marker, "!custom zz_unknown: 1", "!custom zz_unknown: 1");
-            if path.contains(".tool.") {
+            if path.contains(".tool") {
                 assert!(
                     matches!(parse_playbook(&yaml), Err(ParseError::Parse(_))),
                     "tagged scalar key at '{path}'"
