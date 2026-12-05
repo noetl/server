@@ -23,10 +23,20 @@
 # Run from the repository root. Needs curl, jq, tar, sha256sum/shasum, cargo.
 # Scratch files go to $RUNNER_TEMP (or a mktemp dir), never into the checkout.
 # Wired into .github/workflows/release.yml (publish-crate); guarded by
-# tests/release_pipeline_guards.rs.
+# tests/release_pipeline_guards.rs and exercised offline by
+# tests/verify_published_core_script.rs.
+#
+# Test seams (server PR #616 review r3). Unset in CI, so the production path is
+# the real crates.io + a fresh `cargo package`:
+#   NOETL_CRATES_INDEX_URL   sparse-index root   (default https://index.crates.io)
+#   NOETL_CRATES_STATIC_URL  .crate download root (default https://static.crates.io/crates)
+#   NOETL_CORE_LOCAL_CRATE   a prebuilt local .crate used INSTEAD of `cargo package`
+# file:// URLs work (curl). release.yml must never set these (guard test).
 set -euo pipefail
 
 CRATE="noetl-orchestrate-core"
+INDEX_URL="${NOETL_CRATES_INDEX_URL:-https://index.crates.io}"
+STATIC_URL="${NOETL_CRATES_STATIC_URL:-https://static.crates.io/crates}"
 VER="${1:-}"
 if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
   echo "usage: $0 <version>   (got '${VER}')" >&2
@@ -47,14 +57,14 @@ sha256() {
 
 # 1. The published .crate, checked against the index checksum.
 curl -fsS --retry 5 --retry-delay 3 -A 'noetl-release-ci' -o "${WORK}/index" \
-  "https://index.crates.io/no/et/${CRATE}"
+  "${INDEX_URL}/no/et/${CRATE}"
 WANT="$(jq -r --arg v "${VER}" 'select(.vers == $v) | .cksum' "${WORK}/index")"
 if [[ -z "${WANT}" ]]; then
   echo "::error::${CRATE} ${VER} is not on the crates.io sparse index; nothing to verify against."
   exit 1
 fi
 curl -fsS --retry 5 --retry-delay 3 -A 'noetl-release-ci' -o "${WORK}/published.crate" \
-  "https://static.crates.io/crates/${CRATE}/${CRATE}-${VER}.crate"
+  "${STATIC_URL}/${CRATE}/${CRATE}-${VER}.crate"
 GOT="$(sha256 "${WORK}/published.crate")"
 if [[ "${GOT}" != "${WANT}" ]]; then
   echo "::error::downloaded ${CRATE}-${VER}.crate has sha256 ${GOT}, the index says ${WANT}; refusing to compare."
@@ -68,8 +78,13 @@ if [[ "${LOCAL_VER}" != "${VER}" ]]; then
   echo "::error::orchestrate-core/Cargo.toml says ${LOCAL_VER}, asked to verify ${VER}."
   exit 1
 fi
-cargo package -p "${CRATE}" --no-verify --quiet --target-dir "${WORK}/target"
-LOCAL_CRATE="${WORK}/target/package/${CRATE}-${VER}.crate"
+if [[ -n "${NOETL_CORE_LOCAL_CRATE:-}" ]]; then
+  LOCAL_CRATE="${NOETL_CORE_LOCAL_CRATE}"
+  echo "verify-published-core: TEST SEAM: using prebuilt ${LOCAL_CRATE} instead of cargo package." >&2
+else
+  cargo package -p "${CRATE}" --no-verify --quiet --target-dir "${WORK}/target"
+  LOCAL_CRATE="${WORK}/target/package/${CRATE}-${VER}.crate"
+fi
 
 # 3. Unpack both (the .crate tarballs hold a single <name>-<ver>/ directory)
 #    and compare.

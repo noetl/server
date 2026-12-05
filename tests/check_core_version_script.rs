@@ -140,6 +140,70 @@ fn core_changed_requires_a_strict_semver_increase() {
     }
 }
 
+/// ⚠ Strict SemVer 2.0 syntax (server PR #616 review r3). Each `now` below is
+/// numerically HIGHER than 0.2.0 if parsed leniently, so a lenient parser
+/// would let it pass as an increase. Invalid syntax on either side fails with
+/// its own message, not the bump message.
+#[test]
+fn invalid_semver_syntax_is_rejected() {
+    let invalid_now = [
+        "01.2.3",         // leading zero, major
+        "0.03.0",         // leading zero, minor
+        "0.2.01",         // leading zero, patch
+        "0.3.0-01",       // leading zero, numeric prerelease identifier
+        "0.3.0-alpha.01", // leading zero, later numeric identifier
+        "0.3.0-alpha..1", // empty identifier
+        "0.3.0-",         // empty prerelease
+        "0.3.0-alpha.",   // trailing empty identifier
+        "0.3.0+",         // empty build metadata
+        "0.3.0+build..1", // empty build identifier
+        "0.3.0-alpha_1",  // character outside [0-9A-Za-z-]
+        "0.3",            // missing patch
+        "v0.3.0",         // prefix
+        "0.3.0-\u{0661}", // non-ASCII digit
+    ];
+    for now in invalid_now {
+        let o = run("0.2.0", now, true);
+        assert!(
+            !o.status.success(),
+            "0.2.0 -> {now} must fail:\n{}",
+            describe(&o)
+        );
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains("invalid noetl-orchestrate-core version"),
+            "0.2.0 -> {now}: failed for the wrong reason:\n{}",
+            describe(&o)
+        );
+    }
+    // An invalid version at the base tag fails the same way.
+    let o = run("0.02.0", "0.3.0", true);
+    assert!(!o.status.success(), "{}", describe(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("invalid noetl-orchestrate-core version"),
+        "{}",
+        describe(&o)
+    );
+    // Valid edge cases stay valid: zero identifiers, hyphens, alphanumerics
+    // that start with digits, and build metadata with leading zeros (allowed
+    // by §10).
+    for now in [
+        "0.3.0-0",
+        "0.3.0-0.alpha",
+        "0.3.0-x-y-z.--",
+        "0.3.0-0a.1",
+        "0.3.0+001",
+        "0.3.0-rc.1+build.007",
+        "1.0.0",
+    ] {
+        let o = run("0.2.0", now, true);
+        assert!(
+            o.status.success(),
+            "0.2.0 -> {now} must pass:\n{}",
+            describe(&o)
+        );
+    }
+}
+
 /// On a tag-push release run the new tag points AT HEAD; the base must be the
 /// previous release, otherwise the diff is empty and anything passes.
 #[test]

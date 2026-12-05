@@ -1366,7 +1366,10 @@ fn verify_published_core_script_shape() {
     let script = include_str!("../ci/verify-published-core.sh");
     for needle in [
         "set -euo pipefail",
-        "https://static.crates.io/crates/${CRATE}/${CRATE}-${VER}.crate",
+        r#"INDEX_URL="${NOETL_CRATES_INDEX_URL:-https://index.crates.io}""#,
+        r#"STATIC_URL="${NOETL_CRATES_STATIC_URL:-https://static.crates.io/crates}""#,
+        r#""${INDEX_URL}/no/et/${CRATE}""#,
+        r#""${STATIC_URL}/${CRATE}/${CRATE}-${VER}.crate""#,
         "select(.vers == $v) | .cksum",
         r#"if [[ "${GOT}" != "${WANT}" ]]; then"#,
         r#"cargo package -p "${CRATE}" --no-verify"#,
@@ -1398,6 +1401,25 @@ fn verify_published_core_script_shape() {
             .any(|l| l.contains("--exclude") && l.matches("--exclude=").count() != 2),
         "the diff excludes something other than Cargo.toml and .cargo_vcs_info.json"
     );
+    // The test seams (#616 r3) are for tests/verify_published_core_script.rs
+    // only: no workflow may point the check at another index/archive or hand
+    // it a prebuilt local crate instead of a fresh `cargo package`.
+    for wf in [
+        include_str!("../.github/workflows/release.yml"),
+        include_str!("../.github/workflows/test.yml"),
+        include_str!("../.github/workflows/semantic-release.yml"),
+    ] {
+        for seam in [
+            "NOETL_CRATES_INDEX_URL",
+            "NOETL_CRATES_STATIC_URL",
+            "NOETL_CORE_LOCAL_CRATE",
+        ] {
+            assert!(
+                !wf.contains(seam),
+                "a workflow sets the verify-published-core test seam {seam}"
+            );
+        }
+    }
 }
 
 /// ⚠ A change under orchestrate-core/ must come with a new core version, and
@@ -1412,7 +1434,8 @@ fn core_version_bump_guard_is_wired() {
         "--points-at HEAD",
         "git tag --merged HEAD --list 'v*'",
         r#"git diff --quiet "${BASE}" -- "${CORE_DIR}/""#,
-        r#"if ! semver_gt "${NOW}" "${THEN}"; then"#,
+        r#"semver_gt "${NOW}" "${THEN}""#,
+        r#"if [[ "${GT}" -eq 1 ]]; then"#,
         "bump noetl-orchestrate-core",
     ] {
         assert!(
