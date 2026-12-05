@@ -251,15 +251,13 @@ fn schema_and_parser_agree_on_numeric_loop_fields() {
     const FLOAT_FIELDS: &[&str] = &["max_seconds", "lease_seconds", "heartbeat_seconds"];
     let v = validator();
     let mut mismatches = Vec::new();
-    // Review r9: long leading-zero decimals. Up to 308 digits after the `0`
-    // is always a finite f64; 309 nines overflows, so both refuse 309 digits
-    // (even the finite all-zero one) and the 400-digit overflow.
+    // Review r10: long leading-zero decimals, finite at any length (no digit
+    // cap, as the old plain `Option<f64>` field read them).
     let long_cases = [
         (format!("\"0{}\"", "9".repeat(308)), false, true),
         (format!("\"-0{}\"", "9".repeat(308)), false, true),
-        (format!("\"0{}\"", "9".repeat(309)), false, false),
-        (format!("\"0{}\"", "0".repeat(309)), false, false),
-        (format!("\"0{}\"", "9".repeat(400)), false, false),
+        (format!("\"0{}\"", "0".repeat(309)), false, true),
+        (format!("\"0{}1\"", "0".repeat(398)), false, true),
     ];
     let cases = NUMERIC_FIELD_CASES
         .iter()
@@ -285,6 +283,33 @@ fn schema_and_parser_agree_on_numeric_loop_fields() {
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// noetl/server#617 review r10: the one known superset. A JSON Schema pattern
+/// cannot express "parses to a finite number", so the float fields' schema
+/// admits a leading-zero string that overflows to infinity, which the parser
+/// refuses (as the old plain `Option<f64>` field did). Recorded here so the
+/// gap stays explicit; the parity test above does not claim the schema
+/// rejects it.
+#[test]
+fn schema_admits_overflowing_leading_zero_float_parser_refuses() {
+    const FLOAT_FIELDS: &[&str] = &["max_seconds", "lease_seconds", "heartbeat_seconds"];
+    let v = validator();
+    for digits in [309, 399] {
+        let value = format!("\"0{}\"", "9".repeat(digits));
+        for field in FLOAT_FIELDS {
+            let yaml = playbook_with_loop_field(field, &value);
+            let instance: serde_json::Value = serde_yaml::from_str(&yaml).unwrap();
+            assert!(
+                v.is_valid(&instance),
+                "{field}: schema superset ({digits} nines)"
+            );
+            assert!(
+                parse_playbook(&yaml).is_err(),
+                "{field}: parser refuses the non-finite value ({digits} nines)"
+            );
+        }
+    }
 }
 
 /// The router definition carries the keyword that encodes the r9/r10 rule, so

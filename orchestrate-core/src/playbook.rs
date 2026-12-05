@@ -851,31 +851,33 @@ pub trait TemplatedNumber: Copy + Sized {
     /// reports as a string.
     fn from_leading_zero_digits(s: &str) -> Option<Self>;
     /// The JSON Schema `pattern` of the non-template strings
-    /// [`Self::from_leading_zero_digits`] accepts, so the published schema
-    /// admits exactly the strings the parser does (review r3). `None` = no
-    /// non-template string is accepted.
+    /// [`Self::from_leading_zero_digits`] accepts (review r3). `None` = no
+    /// non-template string is accepted. The pattern cannot express "parses to
+    /// a finite number", so it admits a known superset: a leading-zero string
+    /// that overflows to infinity matches it but is refused by the parser
+    /// (review r10).
     const LEADING_ZERO_PATTERN: Option<&'static str>;
 }
 
-/// `[+-]0` followed by 1 to [`LEADING_ZERO_MAX_DIGITS`] digits: a string under
-/// YAML 1.2, but a number to a plain `f64` field (serde_yaml's
-/// `digits_but_not_number`). The same set as [`LEADING_ZERO_DIGITS_PATTERN`].
+/// `[+-]0` followed by digits: a string under YAML 1.2, but a number to a
+/// plain `f64` field (serde_yaml's `digits_but_not_number`). The same set as
+/// [`LEADING_ZERO_DIGITS_PATTERN`]; no length cap (review r10), so a finite
+/// literal of any length is read as the plain field read it.
 fn leading_zero_digits(s: &str) -> bool {
     let s = s.strip_prefix(['-', '+']).unwrap_or(s);
-    (2..=LEADING_ZERO_MAX_DIGITS + 1).contains(&s.len())
-        && s.starts_with('0')
-        && s[1..].bytes().all(|b| b.is_ascii_digit())
+    s.len() > 1 && s.starts_with('0') && s[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The most digits after the leading `0` (review r9). A JSON Schema pattern
-/// cannot say "parses to a finite `f64`", so the set is bounded by length
-/// instead: 308 digits are below 10^308 < `f64::MAX`, so every accepted string
-/// is finite, while 309 nines would overflow to infinity. Must match the
-/// `{1,308}` in [`LEADING_ZERO_DIGITS_PATTERN`].
-const LEADING_ZERO_MAX_DIGITS: usize = 308;
+/// [`leading_zero_digits`] as a JSON Schema pattern. Deliberately permissive
+/// for `f64` fields: a leading-zero string is accepted when it parses to a
+/// finite number, which a pattern cannot express (review r10).
+const LEADING_ZERO_DIGITS_PATTERN: &str = "^[+-]?0[0-9]+$";
 
-/// [`leading_zero_digits`] as a JSON Schema pattern.
-const LEADING_ZERO_DIGITS_PATTERN: &str = "^[+-]?0[0-9]{1,308}$";
+/// The schema description of [`LEADING_ZERO_DIGITS_PATTERN`].
+#[cfg_attr(not(feature = "json-schema"), allow(dead_code))]
+const LEADING_ZERO_DESCRIPTION: &str = "A decimal with leading zeros (`01`), read as a number. \
+     A leading-zero string is accepted when it parses to a finite number; the schema pattern \
+     cannot express finiteness.";
 
 /// A string that a [`NumberOrTemplate`] reads as a template: `{{` followed
 /// later by `}}`, or `{%` followed later by `%}`. Exactly the schema's
@@ -1075,7 +1077,9 @@ fn truncate_template_for_error(t: &str) -> std::borrow::Cow<'_, str> {
 /// field, plus, on an `f64` field only, a leading-zero decimal (the schema's
 /// [`TemplatedNumber::LEADING_ZERO_PATTERN`]; plain `01` is that same string
 /// in YAML's JSON data model). Every other string, `"5"` and `"abc"`
-/// included, is refused by both.
+/// included, is refused by both. One known superset (review r10): the schema
+/// pattern cannot express finiteness, so it also admits a leading-zero string
+/// that overflows to infinity, which the parser refuses as the plain field did.
 impl<'de, T: Deserialize<'de> + TemplatedNumber> Deserialize<'de> for NumberOrTemplate<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         d.deserialize_any(number_or_template::NotVisitor(std::marker::PhantomData))
@@ -1169,7 +1173,7 @@ impl<T: schemars::JsonSchema + TemplatedNumber> schemars::JsonSchema for NumberO
         if let Some(pattern) = T::LEADING_ZERO_PATTERN {
             any_of.push(serde_json::json!({
                 "type": "string",
-                "description": "A decimal with leading zeros (`01`), read as a number.",
+                "description": LEADING_ZERO_DESCRIPTION,
                 "pattern": pattern
             }));
         }
@@ -2578,15 +2582,31 @@ mod tests {
         // Finite only, as the plain field: `0` then 400 digits overflows.
         let huge = format!("0{}", "9".repeat(400));
         assert_eq!(both::<f64>(&huge), ("None".into(), "None".into()));
-        // Review r9: the schema bounds the digits by length, and so does the
-        // parser: 308 digits after the `0` are always finite, 309 are refused.
-        assert!(LEADING_ZERO_DIGITS_PATTERN.contains(&format!("{{1,{LEADING_ZERO_MAX_DIGITS}}}")));
-        let max = f64::from_leading_zero_digits(&format!("0{}", "9".repeat(308)));
-        assert!(max.is_some_and(f64::is_finite));
+        // Review r10: no length cap. Beyond 308 digits after the `0`, the new
+        // field reads exactly what the old plain `Option<f64>` read: a finite
+        // literal of any length is accepted, an overflow refused by both.
+        let zeros_309 = format!("0{}", "0".repeat(309));
         assert_eq!(
-            f64::from_leading_zero_digits(&format!("0{}", "0".repeat(309))),
-            None
+            both::<f64>(&zeros_309),
+            ("Some(Some(0.0))".into(), "Some(Some(0.0))".into())
         );
+        let neg_zeros_309 = format!("-0{}", "0".repeat(309));
+        assert_eq!(
+            both::<f64>(&neg_zeros_309),
+            ("Some(Some(-0.0))".into(), "Some(Some(-0.0))".into())
+        );
+        // 400 digits, non-zero: finite (`...1` = 1.0) and overflowing (nines).
+        let one_400 = format!("0{}1", "0".repeat(398));
+        assert_eq!(
+            both::<f64>(&one_400),
+            ("Some(Some(1.0))".into(), "Some(Some(1.0))".into())
+        );
+        let nines_400 = format!("0{}", "9".repeat(399));
+        assert_eq!(both::<f64>(&nines_400), ("None".into(), "None".into()));
+        for s in [&zeros_309, &neg_zeros_309, &one_400, &nines_400] {
+            let (plain, templated) = both::<f64>(s);
+            assert_eq!(plain, templated, "f64: {} digits", s.len());
+        }
     }
 
     /// Review r3: a string is a template exactly when the schema's template

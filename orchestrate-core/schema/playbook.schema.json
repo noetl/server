@@ -180,8 +180,8 @@
                   "type": "string"
                 },
                 {
-                  "description": "A decimal with leading zeros (`01`), read as a number.",
-                  "pattern": "^[+-]?0[0-9]{1,308}$",
+                  "description": "A decimal with leading zeros (`01`), read as a number. A leading-zero string is accepted when it parses to a finite number; the schema pattern cannot express finiteness.",
+                  "pattern": "^[+-]?0[0-9]+$",
                   "type": "string"
                 }
               ]
@@ -207,8 +207,8 @@
                   "type": "string"
                 },
                 {
-                  "description": "A decimal with leading zeros (`01`), read as a number.",
-                  "pattern": "^[+-]?0[0-9]{1,308}$",
+                  "description": "A decimal with leading zeros (`01`), read as a number. A leading-zero string is accepted when it parses to a finite number; the schema pattern cannot express finiteness.",
+                  "pattern": "^[+-]?0[0-9]+$",
                   "type": "string"
                 }
               ]
@@ -278,8 +278,8 @@
                   "type": "string"
                 },
                 {
-                  "description": "A decimal with leading zeros (`01`), read as a number.",
-                  "pattern": "^[+-]?0[0-9]{1,308}$",
+                  "description": "A decimal with leading zeros (`01`), read as a number. A leading-zero string is accepted when it parses to a finite number; the schema pattern cannot express finiteness.",
+                  "pattern": "^[+-]?0[0-9]+$",
                   "type": "string"
                 }
               ]
