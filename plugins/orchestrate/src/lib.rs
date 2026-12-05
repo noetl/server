@@ -416,9 +416,48 @@ workflow:
         .unwrap();
         assert!(err.contains("duplicate key `x`"), "{err}");
 
-        // The state entry point runs the same check.
-        let err = error_of(&orchestrate_state(br#"{"a":1,"a":2}"#)).unwrap();
+        // The state entry point runs the same check: an otherwise valid
+        // `OrchestrateStateInput` decodes, and the same text with a repeated
+        // map key (which serde alone would accept, keeping the last copy) is
+        // refused by the duplicate-key checker.
+        let ok = state_input_with_set(r#"{"x":1}"#);
+        if let Some(err) = error_of(&orchestrate_state(&ok)) {
+            assert!(
+                !err.starts_with("decode"),
+                "valid state input must decode: {err}"
+            );
+        }
+        let err = error_of(&orchestrate_state(&state_input_with_set(
+            r#"{"x":1,"x":2}"#,
+        )))
+        .expect("expected an error envelope");
         assert!(err.starts_with("decode OrchestrateStateInput"), "{err}");
+        assert!(err.contains("duplicate key `x`"), "{err}");
+    }
+
+    /// An `OrchestrateStateInput` (state after `playbook_started`) around a
+    /// playbook whose start step routes to `end` with the given arc `set`.
+    fn state_input_with_set(set: &str) -> Vec<u8> {
+        let started = Event {
+            event_id: 1,
+            execution_id: 12345,
+            catalog_id: 67890,
+            event_type: "playbook_started".to_string(),
+            node_name: None,
+            status: String::new(),
+            context: Some(serde_json::json!({ "workload": {}, "path": "t" })),
+            result: None,
+            meta: None,
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            parent_execution_id: None,
+            attempt: None,
+        };
+        let state = WorkflowState::from_events(&[started]).expect("build state");
+        let state = serde_json::to_string(&state).expect("encode state");
+        format!(
+            r#"{{"state":{state},"latest_ts":null,"trigger_event_type":null,"playbook":{{"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{{"name":"t"}},"workflow":[{{"step":"start","tool":{{"kind":"noop"}},"next":{{"arcs":[{{"step":"end","set":{set}}}]}}}},{{"step":"end","tool":{{"kind":"noop"}}}}]}}}}"#
+        )
+        .into_bytes()
     }
 
     /// Non-finite floats cannot reach a `next` field over the JSON ABI.
