@@ -134,10 +134,12 @@ jobs:
       # orchestrate-core/Cargo.toml on crates.io (downstream crates such as the
       # CLI depend on it; noetl/ai-meta#108). So, in order:
       #   1. look the version up on the public sparse index (no auth needed);
-      #   2. already there  -> nothing to do (re-runs, or a release that did not
-      #      bump the core, which moves far less often than the server). Only
-      #      reached when ci/check-core-version.sh passed, i.e. the source is
-      #      unchanged since the last release or the version was bumped;
+      #   2. already there  -> nothing to upload (re-runs, or a release that did
+      #      not bump the core, which moves far less often than the server),
+      #      but ONLY once ci/verify-published-core.sh shows the published
+      #      .crate is this checkout's orchestrate-core/; different -> FAIL.
+      #      Also only reached when ci/check-core-version.sh passed (source
+      #      unchanged since the last release, or the version strictly bumped);
       #      yanked -> FAIL (it can never be re-published; bump the version);
       #   3. absent + token -> publish it; if cargo publish fails for ANY reason,
       #      succeed only if the exact version is on the index afterwards;
@@ -179,9 +181,19 @@ jobs:
           if [[ "${STATE}" == "live" ]]; then PUBLISHED=true; else PUBLISHED=false; fi
           echo "published=${PUBLISHED}" >> "${GITHUB_OUTPUT}"
           echo "noetl-orchestrate-core ${VER} on crates.io: ${PUBLISHED}"
-      - name: noetl-orchestrate-core already on crates.io (nothing to publish)
+      # ⚠ "Already on crates.io" is not proof of content (server PR #616 review
+      # r1): a version published by hand from commit A, then a parser change B
+      # without a bump, passes ci/check-core-version.sh (the version did move
+      # since the last tag) and would skip the upload while the server ships B.
+      # So the skip is only taken when the published .crate matches what
+      # `cargo package` builds from this checkout; otherwise the job FAILS with
+      # "core source differs from published <ver>; bump the version".
+      # Guarded by tests/release_pipeline_guards.rs.
+      - name: noetl-orchestrate-core already on crates.io — verify it is this source (nothing to publish)
         if: ${{ steps.core.outputs.published == 'true' }}
-        run: echo "noetl-orchestrate-core ${{ steps.core.outputs.version }} is already on crates.io; skipping publish."
+        env:
+          VER: ${{ steps.core.outputs.version }}
+        run: bash ci/verify-published-core.sh "${VER}"
       - name: Publish noetl-orchestrate-core
         if: ${{ steps.token.outputs.has_token == 'true' && steps.core.outputs.published != 'true' }}
         env:
@@ -427,14 +439,17 @@ jobs:
   # v3.166.0 partial release). publish-crate has no job-level `if` and succeeds
   # only when the exact core version ends up on crates.io (already there, or
   # published now); with no CRATES_IO_TOKEN and the version absent it FAILS.
-  # The same goes for publish-manifest: it creates the unsuffixed
-  # ghcr.io/noetl/server:<version> tag the release body advertises, so a
-  # failed manifest must not produce a release (skipped = no Dockerfile).
+  # The same goes for publish-image and publish-manifest: the manifest creates
+  # the unsuffixed ghcr.io/noetl/server:<version> tag the release body
+  # advertises. ⚠ "skipped" is accepted ONLY when there is no image artifact
+  # (has_dockerfile false), and then the body omits the image line (server PR
+  # #616 review r1): any other skip — a future condition, a mistake — must not
+  # produce a release that advertises a tag nobody pushed.
   # Guarded by tests/release_pipeline_guards.rs.
   github-release:
     runs-on: ubuntu-latest
     needs: [verify-version, publish-crate, publish-image, publish-manifest]
-    if: ${{ always() && needs.verify-version.result == 'success' && needs.publish-crate.result == 'success' && (needs.publish-image.result == 'success' || needs.publish-image.result == 'skipped') && (needs.publish-manifest.result == 'success' || needs.publish-manifest.result == 'skipped') }}
+    if: ${{ always() && needs.verify-version.result == 'success' && needs.publish-crate.result == 'success' && (needs.publish-image.result == 'success' || (needs.publish-image.result == 'skipped' && needs.verify-version.outputs.has_dockerfile != 'true')) && (needs.publish-manifest.result == 'success' || (needs.publish-manifest.result == 'skipped' && needs.verify-version.outputs.has_dockerfile != 'true')) }}
     steps:
       - uses: softprops/action-gh-release@v2
         with:
@@ -442,4 +457,4 @@ jobs:
           generate_release_notes: true
           body: |
             - crate: `noetl-orchestrate-core ${{ needs.publish-crate.outputs.core_version }}`
-            - image: `ghcr.io/noetl/server:${{ needs.verify-version.outputs.version }}`
+            ${{ needs.verify-version.outputs.has_dockerfile == 'true' && format('- image: `ghcr.io/noetl/server:{0}`', needs.verify-version.outputs.version) || '' }}
