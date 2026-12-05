@@ -14,11 +14,14 @@
 #
 # How: download the published .crate (its sha256 checked against the sparse
 # index `cksum`), `cargo package` the local crate (clean tree, --no-verify), and
-# `diff -r` the two unpacked trees. Excluded from the diff:
-#   * Cargo.toml            cargo's normalised manifest (rewritten on package,
-#                           depends on the cargo version); Cargo.toml.orig, the
-#                           manifest as written, IS compared;
-#   * .cargo_vcs_info.json  records the commit sha it was packaged from.
+# `diff -r` the two unpacked trees. Removed from BOTH trees before the diff,
+# at the package root only (server PR #616 review r5: `diff --exclude` matches
+# a basename at any depth, so it would also hide a changed nested Cargo.toml):
+#   * <root>/Cargo.toml            cargo's normalised manifest (rewritten on
+#                                  package, depends on the cargo version);
+#                                  Cargo.toml.orig, the manifest as written, IS
+#                                  compared, and so is every nested Cargo.toml;
+#   * <root>/.cargo_vcs_info.json  records the commit sha it was packaged from.
 #
 # Run from the repository root. Needs curl, jq, tar, sha256sum/shasum, cargo.
 # Scratch files go to $RUNNER_TEMP (or a mktemp dir), never into the checkout.
@@ -31,6 +34,8 @@
 #   NOETL_CRATES_INDEX_URL   sparse-index root   (default https://index.crates.io)
 #   NOETL_CRATES_STATIC_URL  .crate download root (default https://static.crates.io/crates)
 #   NOETL_CORE_LOCAL_CRATE   a prebuilt local .crate used INSTEAD of `cargo package`
+# (The `cargo package` branch itself is exercised offline too, against a tiny
+# temp workspace, in tests/verify_published_core_script.rs.)
 # file:// URLs work (curl). release.yml must never set these (guard test).
 set -euo pipefail
 
@@ -88,10 +93,18 @@ fi
 
 # 3. Unpack both (the .crate tarballs hold a single <name>-<ver>/ directory)
 #    and compare.
+#    Only the two root-level generated files are dropped; nothing is excluded
+#    by name, so a nested Cargo.toml (or .cargo_vcs_info.json) is compared.
 tar -xzf "${WORK}/published.crate" -C "${WORK}/published"
 tar -xzf "${LOCAL_CRATE}" -C "${WORK}/local"
+for tree in "${WORK}/published/${CRATE}-${VER}" "${WORK}/local/${CRATE}-${VER}"; do
+  if [[ ! -d "${tree}" ]]; then
+    echo "::error::a .crate does not hold ${CRATE}-${VER}/ (${tree#"${WORK}"/})."
+    exit 1
+  fi
+  rm -f "${tree}/Cargo.toml" "${tree}/.cargo_vcs_info.json"
+done
 if ! diff -r \
-  --exclude=Cargo.toml --exclude=.cargo_vcs_info.json \
   "${WORK}/published/${CRATE}-${VER}" "${WORK}/local/${CRATE}-${VER}" >"${WORK}/diff"; then
   echo "::error::core source differs from published ${VER}; bump the version in orchestrate-core/Cargo.toml."
   echo "  Differences (published vs this checkout):" >&2

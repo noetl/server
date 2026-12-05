@@ -1359,8 +1359,10 @@ fn published_skip_and_release_body_fixtures() {
 
 /// ⚠ The already-published skip compares content, and the comparison is the
 /// one the review ruled: the published .crate (checksum-verified) against a
-/// clean `cargo package --no-verify` of this checkout, `diff -r` excluding
-/// only cargo's normalised Cargo.toml and .cargo_vcs_info.json.
+/// clean `cargo package --no-verify` of this checkout, `diff -r` after
+/// removing only the ROOT Cargo.toml (cargo's normalised manifest) and root
+/// .cargo_vcs_info.json from both trees (#616 r5: no by-name `--exclude`,
+/// which would also hide nested Cargo.toml files).
 #[test]
 fn verify_published_core_script_shape() {
     let script = include_str!("../ci/verify-published-core.sh");
@@ -1373,7 +1375,8 @@ fn verify_published_core_script_shape() {
         "select(.vers == $v) | .cksum",
         r#"if [[ "${GOT}" != "${WANT}" ]]; then"#,
         r#"cargo package -p "${CRATE}" --no-verify"#,
-        "--exclude=Cargo.toml --exclude=.cargo_vcs_info.json \\",
+        r#"rm -f "${tree}/Cargo.toml" "${tree}/.cargo_vcs_info.json""#,
+        r#"for tree in "${WORK}/published/${CRATE}-${VER}" "${WORK}/local/${CRATE}-${VER}"; do"#,
         "core source differs from published ${VER}; bump the version",
     ] {
         assert!(
@@ -1390,16 +1393,15 @@ fn verify_published_core_script_shape() {
         !code.iter().any(|l| l.contains("--allow-dirty")),
         "the packaged comparison must come from a clean tree"
     );
-    assert_eq!(
-        code.iter().filter(|l| l.contains("--exclude")).count(),
-        1,
-        "only Cargo.toml and .cargo_vcs_info.json may be excluded (Cargo.toml.orig IS compared)"
-    );
     assert!(
-        !code
-            .iter()
-            .any(|l| l.contains("--exclude") && l.matches("--exclude=").count() != 2),
-        "the diff excludes something other than Cargo.toml and .cargo_vcs_info.json"
+        !code.iter().any(|l| l.contains("--exclude")),
+        "diff --exclude matches a basename at ANY depth (it would hide a nested \
+         Cargo.toml); drop only the root generated files instead"
+    );
+    assert_eq!(
+        code.iter().filter(|l| l.starts_with("rm ")).count(),
+        1,
+        "only the root Cargo.toml and .cargo_vcs_info.json may be removed before the diff"
     );
     // The test seams (#616 r3) are for tests/verify_published_core_script.rs
     // only: no workflow may point the check at another index/archive or hand

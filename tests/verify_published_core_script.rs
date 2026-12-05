@@ -11,8 +11,12 @@
 //! `NOETL_CORE_LOCAL_CRATE`; release.yml never sets them, see
 //! tests/release_pipeline_guards.rs).
 //!
-//! Needs `bash`, `curl`, `jq`, `tar` and `sha256sum` or `shasum` on PATH (all
-//! present on ubuntu-latest and the build hosts). A missing tool fails the test
+//! The `real_cargo_package_*` tests (review r5) drop the prebuilt-crate seam
+//! and run the script's real `cargo package` branch on a tiny temp git
+//! workspace, offline, with the cargo that runs the tests.
+//!
+//! Needs `bash`, `curl`, `jq`, `tar`, `git` and `sha256sum` or `shasum` on
+//! PATH (all present on ubuntu-latest and the build hosts). A missing tool fails the test
 //! instead of skipping it: a guard that silently skips cannot fail.
 
 use sha2::{Digest, Sha256};
@@ -336,6 +340,275 @@ fn manifest_only_differences() {
     let both = local.with("src/lib.rs", "pub fn parse() { /* new */ }\n");
     let f = fixture(&Pkg::base(), &both, Index::Correct, VER);
     assert_differs(&exec(&f, VER), "src/lib.rs");
+}
+
+/// #616 r5: only the ROOT generated Cargo.toml / .cargo_vcs_info.json are
+/// dropped. `diff --exclude=Cargo.toml` used to hide every file of that name
+/// at any depth, so a changed nested manifest (e.g. a test fixture crate, or
+/// anything a hand publish slipped in) passed as "same content".
+#[test]
+fn nested_manifests_are_compared() {
+    let published = Pkg::base()
+        .with(
+            "tests/fixture/Cargo.toml",
+            "[package]\nname = \"fixture\"\n",
+        )
+        .with("tests/fixture/.cargo_vcs_info.json", "{}\n");
+    let f = fixture(&published, &published, Index::Correct, VER);
+    let o = exec(&f, VER);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+
+    let changed = published.clone().with(
+        "tests/fixture/Cargo.toml",
+        "[package]\nname = \"fixture\"\n\n[features]\nmcp = []\n",
+    );
+    let f = fixture(&published, &changed, Index::Correct, VER);
+    let o = exec(&f, VER);
+    assert_differs(&o, "tests/fixture/Cargo.toml");
+    ran_through_seam(&f, &o);
+
+    let vcs = published
+        .clone()
+        .with("tests/fixture/.cargo_vcs_info.json", "{\"changed\":1}\n");
+    let f = fixture(&published, &vcs, Index::Correct, VER);
+    assert_differs(&exec(&f, VER), "tests/fixture/.cargo_vcs_info.json");
+
+    // Present on one side only: still a difference.
+    let f = fixture(&published, &Pkg::base(), Index::Correct, VER);
+    assert_differs(&exec(&f, VER), "tests");
+}
+
+/// A .crate whose top directory is not `<CRATE>-<VER>/` cannot be compared.
+#[test]
+fn archive_without_the_expected_top_directory_fails() {
+    let f = fixture(&Pkg::base(), &Pkg::base(), Index::Correct, VER);
+    // Re-pack the local crate under a different top directory.
+    let scratch = f.root.parent().unwrap().join("scratch-wrong-top");
+    let top = scratch.join("something-else");
+    std::fs::create_dir_all(top.join("src")).unwrap();
+    std::fs::write(top.join("src/lib.rs"), "pub fn parse() {}\n").unwrap();
+    let st = Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-czf")
+        .arg(&f.local_crate)
+        .arg("-C")
+        .arg(&scratch)
+        .arg("something-else")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let o = exec(&f, VER);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+    assert!(
+        stdout(&o).contains(&format!("a .crate does not hold {CRATE}-{VER}/")),
+        "{}",
+        describe(&o)
+    );
+    assert!(!stdout(&o).contains("matches"), "{}", describe(&o));
+}
+
+// ---------------------------------------------------------------------------
+// The real `cargo package` branch (#616 r5). No NOETL_CORE_LOCAL_CRATE: the
+// script packages a tiny temp workspace (a git repo, so cargo also writes
+// .cargo_vcs_info.json) with the same cargo that runs these tests, offline.
+// The "published" .crate is produced the same way from an earlier commit and
+// served through file:// index/static URLs.
+// ---------------------------------------------------------------------------
+
+fn run_ok(cmd: &mut Command) {
+    let o = cmd.output().expect("failed to spawn");
+    assert!(o.status.success(), "{cmd:?}\n{}", describe(&o));
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    run_ok(
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=verify-core-test",
+                "-c",
+                "user.email=verify-core-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir),
+    );
+}
+
+/// The cargo running this test, first on PATH, plus an offline, isolated env.
+fn cargo_env(cmd: &mut Command) -> &mut Command {
+    let cargo = PathBuf::from(env!("CARGO"));
+    let mut path = vec![cargo.parent().unwrap().to_path_buf()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    cmd.env("PATH", std::env::join_paths(path).unwrap())
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("NOETL_CORE_LOCAL_CRATE")
+}
+
+struct Workspace {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    index: PathBuf,
+    statik: PathBuf,
+    runner_temp: PathBuf,
+}
+
+fn write(p: &Path, body: &str) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+/// A git workspace with orchestrate-core/ = `<CRATE>` `VER` (no dependencies,
+/// so packaging needs no registry), packaged once and "published".
+fn workspace() -> Workspace {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path().to_path_buf();
+    let root = t.join("checkout");
+    write(
+        &root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"orchestrate-core\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root.join("orchestrate-core/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"{CRATE}\"\nversion = \"{VER}\"\nedition = \"2021\"\n\
+             description = \"verify-published-core test crate\"\nlicense = \"MIT\"\n"
+        ),
+    );
+    write(
+        &root.join("orchestrate-core/src/lib.rs"),
+        "pub mod parse;\n",
+    );
+    write(
+        &root.join("orchestrate-core/src/parse.rs"),
+        "pub fn validate() {}\n",
+    );
+    write(&root.join(".gitignore"), "/target\n");
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "published"]);
+
+    let target = t.join("publish-target");
+    run_ok(
+        cargo_env(&mut Command::new("cargo"))
+            .args([
+                "package",
+                "-p",
+                CRATE,
+                "--no-verify",
+                "--quiet",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .current_dir(&root),
+    );
+    let statik = t.join("static");
+    let published = statik.join(CRATE).join(format!("{CRATE}-{VER}.crate"));
+    std::fs::create_dir_all(published.parent().unwrap()).unwrap();
+    std::fs::copy(
+        target.join("package").join(format!("{CRATE}-{VER}.crate")),
+        &published,
+    )
+    .unwrap();
+    let index = t.join("index");
+    write(
+        &index.join("no/et").join(CRATE),
+        &format!(
+            "{{\"name\":\"{CRATE}\",\"vers\":\"{VER}\",\"deps\":[],\"cksum\":\"{}\",\"features\":{{}},\"yanked\":false}}\n",
+            sha256_hex(&published)
+        ),
+    );
+    let runner_temp = t.join("runner-temp");
+    std::fs::create_dir_all(&runner_temp).unwrap();
+    Workspace {
+        _tmp: tmp,
+        root,
+        index,
+        statik,
+        runner_temp,
+    }
+}
+
+fn exec_real(w: &Workspace) -> Output {
+    cargo_env(&mut Command::new("bash"))
+        .arg(SCRIPT)
+        .arg(VER)
+        .current_dir(&w.root)
+        .env("NOETL_CRATES_INDEX_URL", url(&w.index))
+        .env("NOETL_CRATES_STATIC_URL", url(&w.statik))
+        .env("RUNNER_TEMP", &w.runner_temp)
+        .output()
+        .expect("bash is required for these fixtures")
+}
+
+fn ran_cargo_package(w: &Workspace, o: &Output) {
+    assert!(
+        !stderr(o).contains("TEST SEAM"),
+        "the run used the prebuilt-crate seam instead of cargo package:\n{}",
+        describe(o)
+    );
+    let left: Vec<_> = std::fs::read_dir(&w.runner_temp).unwrap().collect();
+    assert!(
+        left.is_empty(),
+        "scratch files left in RUNNER_TEMP: {left:?}"
+    );
+    assert!(
+        !w.root.join("target").exists(),
+        "cargo package wrote into the checkout instead of the scratch dir"
+    );
+}
+
+#[test]
+fn real_cargo_package_same_source_passes_across_commits() {
+    let w = workspace();
+    // A later commit that does not touch the crate: .cargo_vcs_info.json now
+    // records another sha, which must be ignored.
+    write(&w.root.join("README.md"), "unrelated\n");
+    git(&w.root, &["add", "-A"]);
+    git(&w.root, &["commit", "-q", "-m", "unrelated"]);
+    let o = exec_real(&w);
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    assert!(
+        stdout(&o).contains(&format!("{CRATE} {VER} on crates.io matches")),
+        "{}",
+        describe(&o)
+    );
+    ran_cargo_package(&w, &o);
+}
+
+#[test]
+fn real_cargo_package_changed_source_fails() {
+    let w = workspace();
+    write(
+        &w.root.join("orchestrate-core/src/parse.rs"),
+        "pub fn validate() { /* new dialect, no version bump */ }\n",
+    );
+    git(
+        &w.root,
+        &["commit", "-q", "-am", "parser change without a bump"],
+    );
+    let o = exec_real(&w);
+    assert_differs(&o, "src/parse.rs");
+    ran_cargo_package(&w, &o);
+}
+
+#[test]
+fn real_cargo_package_changed_manifest_fails() {
+    let w = workspace();
+    let m = w.root.join("orchestrate-core/Cargo.toml");
+    let body = std::fs::read_to_string(&m).unwrap();
+    write(&m, &format!("{body}\n[features]\nmcp = []\n"));
+    git(&w.root, &["commit", "-q", "-am", "feature without a bump"]);
+    let o = exec_real(&w);
+    assert_differs(&o, "Cargo.toml.orig");
+    ran_cargo_package(&w, &o);
 }
 
 #[test]
