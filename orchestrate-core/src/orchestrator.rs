@@ -18,6 +18,7 @@ use crate::commands::{Command, CommandBuilder, IteratorMetadata};
 use crate::evaluator::ConditionEvaluator;
 use crate::state::{
     apply_set_mutations, extract_user_data, ExecutionState, StepState, WorkflowState,
+    CURSOR_FRAME_LIMITS_KEY,
 };
 use crate::template::TemplateRenderer;
 
@@ -990,11 +991,13 @@ impl WorkflowOrchestrator {
                 // noetl/server#617: use the limits resolved at entry, against
                 // the entry context (transition args, arc set); this pass's
                 // `context` does not carry those. Re-resolve only for a
-                // `step.enter` written before the limits were recorded.
+                // `step.enter` written before the limits were recorded, and
+                // always for literal limits (they resolve the same each pass).
                 let entry_limits = state
                     .steps
                     .get(&step_name)
-                    .and_then(|si| si.cursor_frame_limits);
+                    .and_then(|si| si.cursor_frame_limits)
+                    .filter(|_| cursor_frame_limits_templated(loop_cfg));
                 let (max_rows, row_concurrency) = match entry_limits {
                     Some(limits) => limits,
                     None => cursor_frame_limits(&self.renderer, &step_name, loop_cfg, context)?,
@@ -1772,15 +1775,18 @@ impl WorkflowOrchestrator {
                                 // literal re-resolves to the same value on
                                 // every pass, and leaving it out keeps a
                                 // literal-limit loop's step.enter and state
-                                // (digest) exactly as before #617.
+                                // (digest) exactly as before #617. The key is
+                                // orchestrator-owned: a user-supplied value
+                                // under the same name (from `next[].args`) is
+                                // dropped first (review r5).
+                                enter_obj.remove(CURSOR_FRAME_LIMITS_KEY);
                                 if cursor_frame_limits_templated(loop_cfg) {
                                     enter_obj.insert(
-                                        "__frame_max_rows".to_string(),
-                                        serde_json::json!(max_rows),
-                                    );
-                                    enter_obj.insert(
-                                        "__frame_row_concurrency".to_string(),
-                                        serde_json::json!(row_concurrency),
+                                        CURSOR_FRAME_LIMITS_KEY.to_string(),
+                                        serde_json::json!({
+                                            "max_rows": max_rows,
+                                            "row_concurrency": row_concurrency,
+                                        }),
                                     );
                                 }
                                 events_to_emit.push(EventToEmit {
@@ -2561,10 +2567,9 @@ workflow:
             .and_then(|c| c.as_object_mut())
             .expect("step.enter context");
         assert!(
-            ctx.remove("__frame_max_rows").is_some(),
+            ctx.remove(CURSOR_FRAME_LIMITS_KEY).is_some(),
             "fixture lacks key"
         );
-        assert!(ctx.remove("__frame_row_concurrency").is_some());
         let old = WorkflowState::from_events(&stripped).expect("fold");
         assert_eq!(old.steps["cur"].cursor_frame_limits, None);
         assert_ne!(canonical_state_digest(&old), canonical_state_digest(&live));
@@ -2631,6 +2636,189 @@ workflow:
             assert!(!serde_json::to_string(&state)
                 .unwrap()
                 .contains("cursor_frame_limits"));
+        }
+    }
+
+    /// Review r5 helper: `start` enters `cur` via `next`, frame 0 claims three
+    /// rows, then the body pass and (all bodies done) the re-claim pass are
+    /// each driven three ways (`drive_three_ways`). Returns what every pass
+    /// saw (frame-0 claim SQL, body count, re-claim SQL) and the canonical
+    /// digests of the fresh fold, handoff and snapshot-restored states.
+    fn cursor_limits_seen(next: &str, frame: &str) -> (Vec<String>, Vec<String>) {
+        use crate::state::{canonical_state_digest, WorkflowState};
+        let playbook: crate::playbook::Playbook = serde_yaml::from_str(&format!(
+            r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: {{ name: t, path: t }}
+workflow:
+  - step: start
+    tool: {{ kind: python, code: "result = {{}}" }}
+{next}
+  - step: cur
+    loop:
+      iterator: row
+      cursor: {{ claim: "select id from q limit {{{{ __frame_max_rows }}}}" }}
+      spec:
+        mode: cursor
+        frame: {frame}
+    tool: {{ kind: python, code: "result = {{}}" }}
+"#
+        ))
+        .unwrap();
+        let phase = |c: &Command| {
+            c.metadata
+                .as_ref()
+                .and_then(|m| m.pointer("/cursor/phase"))
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+        };
+        let mut seen = Vec::new();
+        let mut digests = Vec::new();
+        let mut events = started_then_start_done(serde_json::json!({}));
+
+        let entry = WorkflowOrchestrator::new()
+            .evaluate(&events, &playbook, Some("command.completed"))
+            .expect("entry");
+        let claim0 = entry
+            .commands
+            .iter()
+            .find(|c| c.step_name == "cur")
+            .expect("frame-0 claim");
+        seen.push(format!("entry: {}", claim_sql(claim0)));
+        let enter_ctx = entry
+            .events_to_emit
+            .iter()
+            .find(|e| e.event_type == "step.enter" && e.node_name.as_deref() == Some("cur"))
+            .and_then(|e| e.context.clone())
+            .expect("cursor step.enter emitted");
+
+        let mut enter = make_event("step.enter", Some("cur"));
+        enter.event_id = 5;
+        enter.context = Some(enter_ctx);
+        let mut claim = make_event("command.issued", Some("cur"));
+        claim.event_id = 6;
+        claim.meta =
+            Some(serde_json::json!({"command_id": "c0", "cursor": {"phase": "claim", "frame": 0}}));
+        let mut claim_data = make_event("call.done", Some("cur"));
+        claim_data.event_id = 7;
+        claim_data.result = Some(serde_json::json!({
+            "context": {"command_id": "c0", "data": {"rows": [{"id": 1}, {"id": 2}, {"id": 3}]}}
+        }));
+        let mut claim_done = make_event("command.completed", Some("cur"));
+        claim_done.event_id = 8;
+        claim_done.meta = Some(serde_json::json!({"command_id": "c0"}));
+        events.extend([enter, claim, claim_data, claim_done]);
+
+        let snapshot_at = 5;
+        let record_digests = |events: &[Event], digests: &mut Vec<String>| {
+            let round_trip = |s: &WorkflowState| -> WorkflowState {
+                serde_json::from_str(&serde_json::to_string(s).unwrap()).unwrap()
+            };
+            let fold = WorkflowState::from_events(events).unwrap();
+            let mut restored =
+                round_trip(&WorkflowState::from_events(&events[..snapshot_at]).unwrap());
+            for e in &events[snapshot_at..] {
+                restored.apply_event(e);
+            }
+            for s in [&fold, &round_trip(&fold), &restored] {
+                digests.push(canonical_state_digest(s));
+            }
+        };
+
+        record_digests(&events, &mut digests);
+        for (mode, r) in drive_three_ways(&events, &playbook, snapshot_at) {
+            let r = r.unwrap_or_else(|e| panic!("body pass ({mode}): {e}"));
+            let bodies = r
+                .commands
+                .iter()
+                .filter(|c| phase(c).as_deref() == Some("body"))
+                .count();
+            seen.push(format!("body pass ({mode}): {bodies} bodies"));
+        }
+
+        let mut id = 9;
+        for r in 0..3 {
+            let cid = format!("b{r}");
+            let mut issued = make_event("command.issued", Some("cur"));
+            issued.event_id = id;
+            issued.meta = Some(serde_json::json!({
+                "command_id": cid, "cursor": {"phase": "body", "frame": 0}
+            }));
+            let mut done = make_event("command.completed", Some("cur"));
+            done.event_id = id + 1;
+            done.meta = Some(serde_json::json!({ "command_id": cid }));
+            id += 2;
+            events.extend([issued, done]);
+        }
+        record_digests(&events, &mut digests);
+        for (mode, r) in drive_three_ways(&events, &playbook, snapshot_at) {
+            let r = r.unwrap_or_else(|e| panic!("re-claim pass ({mode}): {e}"));
+            let claims: Vec<String> = r
+                .commands
+                .iter()
+                .filter(|c| c.step_name == "cur" && phase(c).as_deref() != Some("body"))
+                .map(|c| claim_sql(c).to_string())
+                .collect();
+            seen.push(format!("re-claim pass ({mode}): {claims:?}"));
+        }
+        (seen, digests)
+    }
+
+    /// The frame limits a three-row frame with max_rows 3 / row_concurrency 2
+    /// shows on every pass and drive mode.
+    fn expected_limits_3_2() -> Vec<String> {
+        let mut want = vec!["entry: select id from q limit 3".to_string()];
+        for mode in ["fresh fold", "handoff", "snapshot restore"] {
+            want.push(format!("body pass ({mode}): 2 bodies"));
+        }
+        for mode in ["fresh fold", "handoff", "snapshot restore"] {
+            want.push(format!(
+                "re-claim pass ({mode}): [\"select id from q limit 3\"]"
+            ));
+        }
+        want
+    }
+
+    /// `next[].args` that collide with the claim-render names and with the
+    /// orchestrator's frame-limits key.
+    const COLLIDING_ARGS: &str = "__frame_max_rows: 50, __frame_row_concurrency: 10, \
+                                  __cursor_frame_limits: { max_rows: 50, row_concurrency: 10 }";
+
+    /// noetl/server#617 review r5: a literal-limit cursor loop reached with
+    /// `next[].args` named like the frame limits keeps its literal limits on
+    /// every pass (fresh fold, handoff, snapshot restore), and its state hashes
+    /// the same as without those args.
+    #[test]
+    fn literal_frame_limits_ignore_colliding_transition_args() {
+        let frame = "{ max_rows: 3, row_concurrency: 2 }";
+        let (plain_seen, plain_digests) = cursor_limits_seen("    next: cur", frame);
+        let (args_seen, args_digests) = cursor_limits_seen(
+            &format!("    next: [{{ step: cur, args: {{ {COLLIDING_ARGS} }} }}]"),
+            frame,
+        );
+        assert_eq!(plain_seen, expected_limits_3_2());
+        assert_eq!(args_seen, expected_limits_3_2());
+        assert_eq!(args_digests, plain_digests);
+        // Fresh fold, handoff and snapshot restore agree at each pass.
+        for pass in plain_digests.chunks(3) {
+            assert!(pass.iter().all(|d| d == &pass[0]), "{pass:?}");
+        }
+    }
+
+    /// noetl/server#617 review r5: a templated-limit loop reached with the
+    /// same colliding args still uses its entry-resolved limits on every pass.
+    #[test]
+    fn templated_frame_limits_ignore_colliding_transition_args() {
+        let (seen, digests) = cursor_limits_seen(
+            &format!(
+                "    next: [{{ step: cur, args: {{ batch: 3, conc: 2, {COLLIDING_ARGS} }} }}]"
+            ),
+            r#"{ max_rows: "{{ batch }}", row_concurrency: "{{ conc }}" }"#,
+        );
+        assert_eq!(seen, expected_limits_3_2());
+        for pass in digests.chunks(3) {
+            assert!(pass.iter().all(|d| d == &pass[0]), "{pass:?}");
         }
     }
 
