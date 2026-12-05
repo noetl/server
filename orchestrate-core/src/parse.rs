@@ -2803,8 +2803,9 @@ workflow:
         ] {
             let yaml = base.replace(&format!("{field}: 1\n"), &format!("{field}: {bad}\n"));
             assert_ne!(yaml, base, "{field} substituted");
-            let err = parse_playbook_with(&yaml, &ParseOptions::default())
-                .expect_err(&format!("{field}: {bad} must be rejected"));
+            let Err(err) = parse_playbook_with(&yaml, &ParseOptions::default()) else {
+                panic!("{field}: {bad} must be rejected");
+            };
             assert!(
                 matches!(err, ParseError::Parse(_)) && err.message().contains(expect),
                 "{field}: {bad} -> {err}"
