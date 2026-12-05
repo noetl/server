@@ -605,22 +605,29 @@ mod tests {
             assert_eq!(r["register_verdict"], "accept", "{kind}: {r}");
             assert!(!rules(&r).iter().any(|x| x == "retired_tool_kind"), "{r}");
         }
-        // gcs and gateway name no replacement: there is no admissible one.
-        let r = validate_document_with(kb(ToolKindGates::OFF), &nested, false);
-        let msg = r["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["rule"] == "retired_tool_kind")
-            .unwrap()["message"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let retired_msg = |doc: &str| {
+            let r = validate_document_with(kb(ToolKindGates::OFF), doc, false);
+            r["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["rule"] == "retired_tool_kind")
+                .unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // gcs names no replacement: there is no admissible one.
+        let msg = retired_msg(&nested);
         assert!(msg.contains("no direct replacement"), "{msg}");
         assert!(
             !msg.contains("provider") && !msg.contains("output.store"),
             "{msg}"
         );
+        // gateway points at `kind: http`, which is admitted.
+        let msg = retired_msg(&workbook);
+        assert!(msg.contains("use `kind: http`"), "{msg}");
+        assert!(!msg.contains("no direct replacement"), "{msg}");
     }
 
     #[tokio::test]

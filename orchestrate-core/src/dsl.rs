@@ -359,8 +359,11 @@ pub fn manifest(gates: ToolKindGates) -> Value {
         "catalog_features": catalog_features(),
         "worker_runtime": worker_runtime(),
         "executable": "not_reported",
-        "executable_note": "Kinds the parser accepts. Which kinds a live worker can execute is \
-                            reported by workers (RFC dsl-knowledge-base Phase 3) and is not \
+        "executable_note": "enabled_tool_kinds is the default admission/advertised set: \
+                            live kinds whose feature gate (if any) is on; retired kinds are \
+                            excluded and refused at registration by default. Execution \
+                            decoding still accepts retired variants. Which kinds a live worker \
+                            can execute is reported by workers (RFC dsl-knowledge-base Phase 3) and is not \
                             known to this process.",
     })
 }
