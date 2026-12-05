@@ -230,6 +230,8 @@ fn validate_input(headers: &HeaderMap, body: &[u8]) -> Result<String, String> {
 pub fn validate_document(kb: &DslKb, content: &str) -> Value {
     use crate::services::catalog as cat;
     let mut findings: Vec<Value> = Vec::new();
+    // Retry advice that does not change either verdict (and so does not affect `valid`).
+    let mut retry_warnings: Vec<Value> = Vec::new();
 
     let (register_verdict, kind, path) = match cat::registration_identity(content, "playbook") {
         Err(e) => {
@@ -264,6 +266,13 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
                 };
                 findings.push(finding(rule, msg, Some(step), None));
             }
+            for f in cat::tool_retry_findings(&yaml) {
+                let item = finding(f.rule, f.message, Some(f.step), None);
+                match f.severity {
+                    cat::RetrySeverity::Error => findings.push(item),
+                    cat::RetrySeverity::Warning => retry_warnings.push(item),
+                }
+            }
             for f in crate::services::secret_material::scan(&yaml).findings {
                 findings.push(finding(
                     "inline_secret",
@@ -291,21 +300,23 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
     // shared core parser so the CLI shows the same list; they never change
     // `valid` or either verdict. This is the only warning walk for the request:
     // `parse_verdict` goes through `parse_playbook`, which does no warning work.
-    let warnings: Vec<Value> = match (kind.as_deref(), serde_yaml::from_str(content)) {
-        (Some("playbook"), Ok(doc)) => noetl_orchestrate_core::parse::playbook_warnings(&doc)
-            .into_iter()
-            .map(|w| finding(w.rule, w.message, w.step, Some(w.path)))
-            .collect(),
-        _ => Vec::new(),
-    };
+    // The tool-retry advice (e.g. retry on an append transfer) is listed first.
+    let mut warnings: Vec<Value> = retry_warnings;
+    if let (Some("playbook"), Ok(doc)) = (kind.as_deref(), serde_yaml::from_str(content)) {
+        warnings.extend(
+            noetl_orchestrate_core::parse::playbook_warnings(&doc)
+                .into_iter()
+                .map(|w| finding(w.rule, w.message, w.step, Some(w.path))),
+        );
+    }
     json!({
         "valid": findings.is_empty(),
-        "warnings": warnings,
         "register_verdict": register_verdict,
         "execute_verdict": execute_verdict,
         "kind": kind,
         "path": path,
         "findings": findings,
+        "warnings": warnings,
         "schema_digest": kb.schema_digest,
         "api_version": dsl::API_VERSION,
         "note": "Dry run: nothing was registered, stored or executed.",
@@ -564,6 +575,118 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("NOETL_TOOL_KIND_MCP=true"));
+    }
+
+    /// product-fix plan #8: a malformed tool `retry:` is a finding that rejects
+    /// registration; a legacy shape is accepted.
+    #[test]
+    fn tool_retry_shape_is_validated() {
+        let ok = GOOD.replace(
+            "    code: \"result = 1\"\n",
+            "    code: \"result = 1\"\n    retry:\n      max_attempts: 2\n      retry_on: [\"timeout\"]\n      backoff: 5\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &ok);
+        assert_eq!(r["valid"], true, "{r}");
+        assert_eq!(r["warnings"], json!([]));
+
+        let bad = GOOD.replace(
+            "    code: \"result = 1\"\n",
+            "    code: \"result = 1\"\n    retry:\n      max_attempts: 2\n      max_retries: 1\n      retry_onn: [\"timeout\"]\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &bad);
+        assert_eq!(r["register_verdict"], "reject", "{r}");
+        let f = r["findings"].as_array().unwrap();
+        let unknown = f
+            .iter()
+            .find(|x| x["rule"] == "retry_unknown_key")
+            .expect("unknown key");
+        assert_eq!(unknown["step"], "start");
+        assert!(unknown["message"].as_str().unwrap().contains("retry_onn"));
+        assert!(f.iter().any(|x| x["rule"] == "retry_count_conflict"), "{r}");
+    }
+
+    /// The shared parser's warnings and the tool-retry advice are both listed
+    /// (a shadowed binding once dropped the retry advice).
+    #[test]
+    fn retry_advice_and_parser_warnings_coexist() {
+        let doc = GOOD
+            .replace(
+                "    kind: python\n    code: \"result = 1\"\n",
+                "    kind: transfer\n    retry:\n      max_attempts: 2\n",
+            )
+            .replace("  next: end\n", "  vars: { total: 1 }\n  next: end\n");
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        let rules: Vec<&str> = r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["rule"].as_str().unwrap())
+            .collect();
+        assert!(rules.contains(&"retry_on_append_transfer"), "{r}");
+        assert!(rules.contains(&"ignored_field"), "{r}");
+        assert_eq!(r["valid"], true, "{r}");
+    }
+
+    /// `retry:` on an append transfer is advice, not a rejection.
+    #[test]
+    fn retry_on_append_transfer_is_a_warning() {
+        let doc = GOOD.replace(
+            "    kind: python\n    code: \"result = 1\"\n",
+            "    kind: transfer\n    retry:\n      max_attempts: 2\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["register_verdict"], "accept", "{r}");
+        assert!(!rules(&r).iter().any(|x| x.starts_with("retry")), "{r}");
+        let w = r["warnings"].as_array().unwrap();
+        assert_eq!(w.len(), 1, "{r}");
+        assert_eq!(w[0]["rule"], "retry_on_append_transfer");
+        assert_eq!(w[0]["step"], "start");
+    }
+
+    /// A `kind: workbook` step runs the named workbook task's tool, so a
+    /// `workbook[].tool` `retry:` is validated like one on the step: malformed
+    /// shapes and child kinds reject, an append transfer warns, each named
+    /// `workbook.<task>`.
+    #[test]
+    fn workbook_tool_retry_is_validated() {
+        let doc = GOOD.replace(
+            "workflow:\n",
+            "workbook:\n\
+             - name: fetch\n\
+             \x20 tool:\n\
+             \x20   kind: http\n\
+             \x20   url: https://example.invalid\n\
+             \x20   retry: true\n\
+             - name: child\n\
+             \x20 tool:\n\
+             \x20   kind: playbook\n\
+             \x20   path: x/y\n\
+             \x20   retry:\n\
+             \x20     max_attempts: 2\n\
+             - name: load\n\
+             \x20 tool:\n\
+             \x20   kind: transfer\n\
+             \x20   retry:\n\
+             \x20     max_attempts: 2\n\
+             workflow:\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["register_verdict"], "reject", "{r}");
+        let f = r["findings"].as_array().unwrap();
+        let shape = f
+            .iter()
+            .find(|x| x["rule"] == "retry_value")
+            .expect("malformed retry");
+        assert_eq!(shape["step"], "workbook.fetch", "{r}");
+        let child = f
+            .iter()
+            .find(|x| x["rule"] == "retry_on_child_kind")
+            .expect("child kind");
+        assert_eq!(child["step"], "workbook.child", "{r}");
+        let w = r["warnings"].as_array().unwrap();
+        assert_eq!(w.len(), 1, "{r}");
+        assert_eq!(w[0]["rule"], "retry_on_append_transfer");
+        assert_eq!(w[0]["step"], "workbook.load");
     }
 
     #[test]

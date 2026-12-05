@@ -549,6 +549,11 @@ pub(crate) fn registration_checks(yaml: &serde_yaml::Value, kind: &str) -> AppRe
     // user at invocation.
     validate_tool_kinds(yaml)?;
 
+    // product-fix plan #8 — a tool `retry:` block is checked before the tools registry
+    // starts applying it: unknown keys used to be dropped silently and replaced by
+    // the defaults, and `retry:` on a child-dispatching kind would run the child twice.
+    validate_tool_retry(yaml)?;
+
     // noetl/ai-meta#455 P5 — a catalog entry names a secret by REFERENCE; the material
     // lives in the keychain. Refuse inline material here because registration is the
     // last point at which the answer can still be "no": the catalog is EHDB-backed and
@@ -650,6 +655,27 @@ fn collect_tool_kinds(
     step: Option<String>,
     out: &mut Vec<(String, String)>,
 ) {
+    let mut blocks = Vec::new();
+    collect_tool_blocks(node, step, &mut blocks);
+    for (label, block) in blocks {
+        if let Some(k) = block
+            .get(serde_yaml::Value::from("kind"))
+            .and_then(|v| v.as_str())
+        {
+            out.push((label, k.to_string()));
+        }
+    }
+}
+
+/// Collect every tool block (the mapping that carries `kind`, `retry`, …) in a
+/// workflow tree, labelled with the step — or, for a pipeline item, the item's own
+/// `name` or label key ([`collect_one_tool_blocks`]) — it belongs to. Shared by the kind check and the retry check so the
+/// two can never disagree about which blocks exist.
+fn collect_tool_blocks<'a>(
+    node: &'a serde_yaml::Value,
+    step: Option<String>,
+    out: &mut Vec<(String, &'a serde_yaml::Value)>,
+) {
     match node {
         serde_yaml::Value::Mapping(map) => {
             let here = map
@@ -676,50 +702,97 @@ fn collect_tool_kinds(
                 // nothing to validate, so an unknown kind registered cleanly and
                 // failed when the step ran — the precise failure noetl/ai-meta#256
                 // exists to prevent. noetl/ai-meta#432.
-                match tool {
-                    serde_yaml::Value::Sequence(items) => {
-                        for item in items {
-                            if let Some(k) = item
-                                .get(serde_yaml::Value::from("kind"))
-                                .and_then(|v| v.as_str())
-                            {
-                                // Prefer the tool item's own `name`: a step with
-                                // several tools would otherwise report every kind
-                                // against the step name, and the error message would
-                                // not say which tool was wrong.
-                                let label = item
-                                    .get(serde_yaml::Value::from("name"))
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string)
-                                    .or_else(|| here.clone())
-                                    .unwrap_or_else(|| "<unnamed>".into());
-                                out.push((label, k.to_string()));
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(k) = tool
-                            .get(serde_yaml::Value::from("kind"))
-                            .and_then(|v| v.as_str())
-                        {
-                            out.push((
-                                here.clone().unwrap_or_else(|| "<unnamed>".into()),
-                                k.to_string(),
-                            ));
-                        }
-                    }
-                }
+                collect_one_tool_blocks(tool, here.clone(), out);
             }
             for (_k, v) in map {
-                collect_tool_kinds(v, here.clone(), out);
+                collect_tool_blocks(v, here.clone(), out);
             }
         }
         serde_yaml::Value::Sequence(seq) => {
             for v in seq {
-                collect_tool_kinds(v, step.clone(), out);
+                collect_tool_blocks(v, step.clone(), out);
             }
         }
         _ => {}
+    }
+}
+
+/// Collect the tool block(s) of one `tool:` value, in every shape the DSL accepts
+/// (`ToolDefinition` / `PipelineItem` in orchestrate-core):
+///
+/// - mapping form: `tool: { kind: python, ... }`;
+/// - flat pipeline item: `tool: [ { name: a, kind: python, ... } ]`;
+/// - nested (label-as-key) pipeline item: `tool: [ { a: { kind: python, ... } } ]`.
+///
+/// A pipeline item is labelled by its own name (flat `name`, or the nested key), so a
+/// step with several tools says which one is wrong. Same flat-vs-nested rule as
+/// `PipelineItem`'s untagged decode: an item with a top-level `kind` is flat; one
+/// without is nested, and each of its values carrying a `kind` is a labelled spec.
+fn collect_one_tool_blocks<'a>(
+    tool: &'a serde_yaml::Value,
+    here: Option<String>,
+    out: &mut Vec<(String, &'a serde_yaml::Value)>,
+) {
+    let has_kind = |v: &serde_yaml::Value| v.get(serde_yaml::Value::from("kind")).is_some();
+    let fallback = || here.clone().unwrap_or_else(|| "<unnamed>".into());
+    match tool {
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                let serde_yaml::Value::Mapping(m) = item else {
+                    continue;
+                };
+                let nested: Vec<(String, &'a serde_yaml::Value)> = if has_kind(item) {
+                    Vec::new()
+                } else {
+                    m.iter()
+                        .filter(|(_, spec)| spec.is_mapping() && has_kind(spec))
+                        .map(|(label, spec)| {
+                            let label = label.as_str().map(str::to_string).unwrap_or_else(fallback);
+                            (label, spec)
+                        })
+                        .collect()
+                };
+                if nested.is_empty() {
+                    // Flat item. Prefer its own `name`: a step with several tools
+                    // would otherwise report every finding against the step name.
+                    let label = item
+                        .get(serde_yaml::Value::from("name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(fallback);
+                    out.push((label, item));
+                } else {
+                    out.extend(nested);
+                }
+            }
+        }
+        serde_yaml::Value::Mapping(_) => out.push((fallback(), tool)),
+        _ => {}
+    }
+}
+
+/// Collect the tool block(s) of every top-level `workbook[].tool`.
+///
+/// A workflow step (or pipeline item) with `kind: workbook` is replaced at execute by
+/// the named workbook task's tool, so a malformed `retry:` there must be refused at
+/// admission like one written on the step itself. Every task is checked, referenced
+/// or not, so the check does not depend on resolving the reference.
+fn collect_workbook_tool_blocks<'a>(
+    yaml: &'a serde_yaml::Value,
+    out: &mut Vec<(String, &'a serde_yaml::Value)>,
+) {
+    let Some(serde_yaml::Value::Sequence(tasks)) = yaml.get("workbook") else {
+        return;
+    };
+    for task in tasks {
+        let Some(tool) = task.get(serde_yaml::Value::from("tool")) else {
+            continue;
+        };
+        let name = task
+            .get(serde_yaml::Value::from("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("<unnamed>");
+        collect_one_tool_blocks(tool, Some(format!("workbook.{name}")), out);
     }
 }
 
@@ -790,6 +863,360 @@ pub(crate) fn tool_kind_offenders(
         .collect();
     out.dedup();
     out
+}
+
+/// Keys a tool-level `retry:` mapping may carry (product-fix plan #8).
+///
+/// This mirrors `noetl-tools` `RetryConfig::from_value` (src/retry.rs) key for
+/// key: a playbook the server registers must not then fail to parse on the
+/// worker, and anything the worker would refuse is refused here first.
+pub(crate) const RETRY_KEYS: &[&str] = &[
+    "max_retries",
+    "max_attempts",
+    "initial_delay_ms",
+    "initial_delay",
+    "backoff_seconds",
+    "backoff",
+    "max_delay_ms",
+    "max_delay",
+    "backoff_multiplier",
+    "retry_on_status",
+    "retry_on",
+];
+
+/// Error categories a `retry_on:` entry may name (same list as noetl-tools;
+/// `connection` / `connection_error` are aliases for http, io and database).
+pub(crate) const RETRY_ON_CATEGORIES: &[&str] = &[
+    "timeout",
+    "http",
+    "database",
+    "io",
+    "process",
+    "execution",
+    "connection",
+    "connection_error",
+];
+
+/// noetl-tools clamps `max_retries` to this (with a log warning on the worker).
+const RETRY_MAX_RETRIES_CAP: u64 = 10;
+/// noetl-tools clamps `max_delay_ms` to this (with a log warning on the worker).
+const RETRY_MAX_DELAY_MS_CAP: u64 = 60_000;
+
+/// Tool kinds whose execution dispatches a child execution. Retrying one would
+/// dispatch a second child, so `retry:` on them is refused.
+const RETRY_CHILD_KINDS: &[&str] = &["playbook", "playbooks", "agent"];
+/// Tool kinds whose append-mode write is not idempotent.
+const RETRY_TRANSFER_KINDS: &[&str] = &["transfer", "snowflake_transfer"];
+
+/// How serious a retry finding is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetrySeverity {
+    /// Registration rejects the playbook.
+    Error,
+    /// Reported by `/api/dsl/validate`; registration still accepts it.
+    Warning,
+}
+
+/// One problem with a tool's `retry:` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetryFinding {
+    pub step: String,
+    pub severity: RetrySeverity,
+    /// Stable rule id for `/api/dsl/validate`.
+    pub rule: &'static str,
+    pub message: String,
+}
+
+/// A value that is still a Jinja template; its type is only known after rendering.
+fn is_template(v: &serde_yaml::Value) -> bool {
+    v.as_str().is_some_and(|s| s.contains("{{"))
+}
+
+/// A finite, non-negative number; numeric strings count (noetl-tools `as_f64`).
+fn retry_f64(v: &serde_yaml::Value) -> Option<f64> {
+    let n = match v {
+        serde_yaml::Value::Number(n) => n.as_f64(),
+        serde_yaml::Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    n.filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+/// A non-negative integer; integral floats and numeric strings count
+/// (noetl-tools `as_u64`).
+fn retry_u64(v: &serde_yaml::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let n = retry_f64(v)?;
+    (n.fract() == 0.0 && n <= u64::MAX as f64).then_some(n as u64)
+}
+
+/// A scalar is a one-element list (noetl-tools `as_list`).
+fn retry_list(v: &serde_yaml::Value) -> Vec<&serde_yaml::Value> {
+    match v {
+        serde_yaml::Value::Sequence(items) => items.iter().collect(),
+        other => vec![other],
+    }
+}
+
+/// A `backoff` string naming a strategy (it then does not set the delay).
+fn backoff_strategy(v: &serde_yaml::Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "exponential" | "linear" | "fixed" | "constant"
+        )
+    })
+}
+
+/// Type-check one `retry` value. `None` when it is acceptable. A template
+/// value is accepted: it is only known after rendering on the worker.
+fn retry_value_problem(key: &str, v: &serde_yaml::Value) -> Option<String> {
+    if is_template(v) {
+        return None;
+    }
+    let int = || {
+        retry_u64(v)
+            .is_none()
+            .then(|| "must be a non-negative integer".to_string())
+    };
+    let num = || {
+        retry_f64(v)
+            .is_none()
+            .then(|| "must be a non-negative number".to_string())
+    };
+    match key {
+        "max_retries" | "max_attempts" | "initial_delay_ms" | "max_delay_ms" => int(),
+        "initial_delay" | "backoff_seconds" | "max_delay" => num(),
+        "backoff_multiplier" => match retry_f64(v) {
+            Some(n) if n >= 1.0 => None,
+            _ => Some("must be a number >= 1".to_string()),
+        },
+        "backoff" => (!backoff_strategy(v) && retry_f64(v).is_none()).then(|| {
+            "must be a number of seconds or one of exponential, linear, fixed".to_string()
+        }),
+        "retry_on_status" => retry_list(v)
+            .into_iter()
+            .any(|i| !is_template(i) && !retry_u64(i).is_some_and(|n| (100..=599).contains(&n)))
+            .then(|| "entries must be HTTP status codes (100-599)".to_string()),
+        "retry_on" => retry_list(v).into_iter().find_map(|i| {
+            if is_template(i) {
+                return None;
+            }
+            match i.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                None => Some("entries must be strings".to_string()),
+                Some(c) if RETRY_ON_CATEGORIES.contains(&c.as_str()) => None,
+                Some(c) => Some(format!(
+                    "has unknown category '{c}'; expected one of {}",
+                    RETRY_ON_CATEGORIES.join(", ")
+                )),
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Which mutually exclusive setting a key fills, if any (noetl-tools `claim`).
+/// A strategy-name or templated `backoff` does not claim the delay slot.
+fn retry_slot(key: &str, v: &serde_yaml::Value) -> Option<&'static str> {
+    match key {
+        "max_retries" | "max_attempts" => Some("retry count"),
+        "initial_delay_ms" | "initial_delay" | "backoff_seconds" => Some("initial delay"),
+        "backoff" if !backoff_strategy(v) && !is_template(v) => Some("initial delay"),
+        "max_delay_ms" | "max_delay" => Some("max delay"),
+        _ => None,
+    }
+}
+
+/// Every problem with a tool-level `retry:` block in the playbook's workflow and
+/// top-level `workbook[]` (product-fix plan #8). Same walk as the kind check
+/// ([`collect_tool_blocks`], [`collect_workbook_tool_blocks`]).
+///
+/// The accept/reject set mirrors noetl-tools `RetryConfig::from_value`:
+/// errors for a `retry:` that is not a mapping (`true`, `false`, an integer, a
+/// list), unknown keys, `retry_when` / `stop_when`, two keys for the same
+/// setting, and malformed values; plus `retry:` on a kind that dispatches a
+/// child execution (the worker would ignore it). `retry: null` is no retry.
+/// Warnings: `retry:` on an append-mode transfer (a retry after a partial write
+/// duplicates rows) and values the worker clamps.
+pub(crate) fn tool_retry_findings(yaml: &serde_yaml::Value) -> Vec<RetryFinding> {
+    let Some(workflow) = yaml.get("workflow") else {
+        return Vec::new();
+    };
+    let mut blocks = Vec::new();
+    collect_tool_blocks(workflow, None, &mut blocks);
+    collect_workbook_tool_blocks(yaml, &mut blocks);
+    let mut out = Vec::new();
+    for (step, block) in blocks {
+        let Some(retry) = block.get(serde_yaml::Value::from("retry")) else {
+            continue;
+        };
+        if retry.is_null() {
+            continue;
+        }
+        let kind = block
+            .get(serde_yaml::Value::from("kind"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let finding = |severity, rule: &'static str, message: String| RetryFinding {
+            step: step.clone(),
+            severity,
+            rule,
+            message,
+        };
+        let err = |rule, message| finding(RetrySeverity::Error, rule, message);
+        let warn = |rule, message| finding(RetrySeverity::Warning, rule, message);
+
+        if RETRY_CHILD_KINDS.contains(&kind.as_str()) {
+            out.push(err(
+                "retry_on_child_kind",
+                format!(
+                    "step '{step}': `retry:` is not allowed on kind '{kind}': retry would \
+                     dispatch a second child execution; handle failure in the parent instead"
+                ),
+            ));
+        }
+
+        match retry {
+            serde_yaml::Value::Mapping(map) => {
+                let mut slots: Vec<(&'static str, &str)> = Vec::new();
+                for (k, v) in map {
+                    let key = k.as_str().unwrap_or("<non-string key>");
+                    if matches!(key, "retry_when" | "stop_when") {
+                        out.push(err(
+                            "retry_unknown_key",
+                            format!(
+                                "step '{step}': `retry.{key}` is not supported on a tool \
+                                 `retry:` block; use a policy rule (`spec.policy.rules` with \
+                                 `then: {{do: retry}}`) instead"
+                            ),
+                        ));
+                        continue;
+                    }
+                    if !RETRY_KEYS.contains(&key) {
+                        out.push(err(
+                            "retry_unknown_key",
+                            format!(
+                                "step '{step}': unknown `retry` key '{key}'. Allowed keys: {}",
+                                RETRY_KEYS.join(", ")
+                            ),
+                        ));
+                        continue;
+                    }
+                    if let Some(problem) = retry_value_problem(key, v) {
+                        out.push(err(
+                            "retry_value",
+                            format!("step '{step}': `retry.{key}` {problem}"),
+                        ));
+                    }
+                    let Some(slot) = retry_slot(key, v) else {
+                        continue;
+                    };
+                    if let Some((_, prev)) = slots.iter().find(|(s, _)| *s == slot) {
+                        let hint = if slot == "retry count" {
+                            " (max_attempts = total runs = max_retries + 1)"
+                        } else {
+                            ""
+                        };
+                        out.push(err(
+                            "retry_count_conflict",
+                            format!(
+                                "step '{step}': `retry` keys '{prev}' and '{key}' both set \
+                                 the {slot}; use only one{hint}"
+                            ),
+                        ));
+                    } else {
+                        slots.push((slot, key));
+                    }
+                }
+
+                // Values noetl-tools accepts but clamps.
+                let get = |k: &str| map.get(serde_yaml::Value::from(k));
+                let retries = get("max_retries").and_then(retry_u64).or_else(|| {
+                    get("max_attempts")
+                        .and_then(retry_u64)
+                        .map(|n| n.saturating_sub(1))
+                });
+                if retries.is_some_and(|n| n > RETRY_MAX_RETRIES_CAP) {
+                    out.push(warn(
+                        "retry_clamped",
+                        format!(
+                            "step '{step}': the worker caps retries at {RETRY_MAX_RETRIES_CAP} \
+                             (max_attempts {})",
+                            RETRY_MAX_RETRIES_CAP + 1
+                        ),
+                    ));
+                }
+                let max_delay_ms = get("max_delay_ms").and_then(retry_u64).or_else(|| {
+                    get("max_delay")
+                        .and_then(retry_f64)
+                        .map(|s| (s * 1000.0).round() as u64)
+                });
+                if max_delay_ms.is_some_and(|n| n > RETRY_MAX_DELAY_MS_CAP) {
+                    out.push(warn(
+                        "retry_clamped",
+                        format!(
+                            "step '{step}': the worker caps the retry delay at \
+                             {RETRY_MAX_DELAY_MS_CAP} ms"
+                        ),
+                    ));
+                }
+            }
+            _ if is_template(retry) => {}
+            serde_yaml::Value::Bool(_) | serde_yaml::Value::Number(_) => out.push(err(
+                "retry_value",
+                format!(
+                    "step '{step}': `retry: {}` is not supported; write a mapping, e.g. \
+                     `retry: {{max_attempts: 3}}` (total runs) or `retry: {{max_retries: 2}}` \
+                     (re-runs after the first); `retry: {{}}` uses the defaults (3 retries); \
+                     omit `retry:` for none",
+                    serde_yaml::to_string(retry).unwrap_or_default().trim()
+                ),
+            )),
+            _ => out.push(err(
+                "retry_value",
+                format!(
+                    "step '{step}': `retry` must be a mapping, e.g. `retry: {{max_attempts: 3}}`"
+                ),
+            )),
+        }
+
+        if RETRY_TRANSFER_KINDS.contains(&kind.as_str()) {
+            let mode = block
+                .get(serde_yaml::Value::from("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("append");
+            if mode.eq_ignore_ascii_case("append") {
+                out.push(warn(
+                    "retry_on_append_transfer",
+                    format!(
+                        "step '{step}': `retry:` on an append-mode transfer can duplicate rows \
+                         when a retry follows a partial write; use mode: upsert or replace"
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Reject a playbook whose tool `retry:` blocks are malformed or unsupported
+/// (product-fix plan #8). Warnings do not reject.
+fn validate_tool_retry(yaml: &serde_yaml::Value) -> AppResult<()> {
+    let errors: Vec<String> = tool_retry_findings(yaml)
+        .into_iter()
+        .filter(|f| f.severity == RetrySeverity::Error)
+        .map(|f| f.message)
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::Validation(format!(
+        "invalid tool retry configuration: {}",
+        errors.join("; ")
+    )))
 }
 
 pub(crate) fn validate_subscription_spec(yaml: &serde_yaml::Value) -> AppResult<()> {
@@ -1861,5 +2288,427 @@ mod catalog_paging {
         );
         assert_eq!(o.offset, 10);
         assert!(o.latest_only && o.include_content);
+    }
+}
+
+#[cfg(test)]
+mod tool_retry_validation_tests {
+    use super::*;
+
+    fn pb(tool: &str) -> serde_yaml::Value {
+        let src = format!("workflow:\n  - step: call_api\n    tool:\n{tool}");
+        serde_yaml::from_str(&src).expect("test yaml parses")
+    }
+
+    fn errors(y: &serde_yaml::Value) -> Vec<RetryFinding> {
+        tool_retry_findings(y)
+            .into_iter()
+            .filter(|f| f.severity == RetrySeverity::Error)
+            .collect()
+    }
+
+    /// Positive controls: every shape noetl-tools `RetryConfig::from_value`
+    /// accepts registers (the two legacy shapes live playbooks carry, the
+    /// canonical shape, and each alias / lenient value form the parser allows).
+    #[test]
+    fn every_shape_the_tools_parser_accepts_is_accepted() {
+        for tool in [
+            // legacy: ops troubleshoot agents / amadeus, and the e2e regression suite
+            "      kind: http\n      retry:\n        max_attempts: 3\n        retry_on_status: [429, 500, 502, 503, 504]\n        backoff_seconds: 2\n",
+            "      kind: python\n      retry:\n        max_attempts: 2\n        retry_on: [\"timeout\", \"connection_error\"]\n        backoff: 5\n",
+            // canonical
+            "      kind: http\n      retry:\n        max_retries: 3\n        initial_delay_ms: 500\n        backoff_multiplier: 2.0\n        max_delay_ms: 10000\n",
+            // second-based aliases
+            "      kind: http\n      retry:\n        initial_delay: 0.5\n        max_delay: 30\n",
+            // strategy names, any case, plus `constant`; a strategy does not claim the delay
+            "      kind: http\n      retry:\n        max_attempts: 3\n        backoff: exponential\n",
+            "      kind: http\n      retry:\n        backoff: FIXED\n",
+            "      kind: http\n      retry:\n        backoff: constant\n",
+            "      kind: http\n      retry:\n        backoff: linear\n        backoff_seconds: 2\n",
+            // empty block = defaults; max_attempts 0 / 1 = no retry
+            "      kind: http\n      retry: {}\n",
+            "      kind: http\n      retry:\n        max_attempts: 0\n",
+            "      kind: http\n      retry:\n        max_attempts: 1\n",
+            // numeric strings and integral floats
+            "      kind: http\n      retry:\n        max_attempts: \"4\"\n        backoff_seconds: \"0.5\"\n",
+            "      kind: http\n      retry:\n        max_retries: 2.0\n",
+            "      kind: http\n      retry:\n        backoff: \"5\"\n",
+            // a scalar is a one-element list
+            "      kind: http\n      retry:\n        retry_on_status: 503\n        retry_on: timeout\n",
+            "      kind: http\n      retry:\n        retry_on_status: \"503\"\n",
+            // every category and alias, case/space-insensitive
+            "      kind: http\n      retry:\n        retry_on: [timeout, http, database, io, process, execution, connection, connection_error, \" Timeout \"]\n",
+            // templates are only known after rendering
+            "      kind: http\n      retry:\n        max_attempts: \"{{ workload.attempts }}\"\n",
+            "      kind: http\n      retry: \"{{ workload.retry }}\"\n",
+            // explicit null = no retry
+            "      kind: http\n      retry: null\n",
+        ] {
+            let y = pb(tool);
+            assert!(tool_retry_findings(&y).is_empty(), "{tool}: {:?}", tool_retry_findings(&y));
+            assert!(validate_tool_retry(&y).is_ok(), "{tool}");
+            assert!(registration_checks(&y, "playbook").is_ok(), "{tool}");
+        }
+    }
+
+    /// The tools parser rejects a non-mapping `retry:` (`true`, `false`, an
+    /// integer), so registration does too, and the message gives the mapping form.
+    #[test]
+    fn a_non_mapping_retry_is_rejected_with_the_mapping_form() {
+        for value in ["true", "false", "4", "0", "[1]", "often"] {
+            let y = pb(&format!("      kind: http\n      retry: {value}\n"));
+            let errs = errors(&y);
+            assert_eq!(errs.len(), 1, "{value}: {errs:?}");
+            assert_eq!(errs[0].rule, "retry_value", "{value}");
+            assert!(
+                errs[0].message.contains("retry: {max_attempts: 3}"),
+                "{value}: {}",
+                errs[0].message
+            );
+            assert!(registration_checks(&y, "playbook").is_err(), "{value}");
+        }
+    }
+
+    /// Values the worker accepts but clamps are warned about, not rejected.
+    #[test]
+    fn clamped_values_are_warnings() {
+        for tool in [
+            "        max_retries: 50\n",
+            "        max_attempts: 12\n",
+            "        max_delay_ms: 600000\n",
+            "        max_delay: 61\n",
+        ] {
+            let y = pb(&format!("      kind: http\n      retry:\n{tool}"));
+            let all = tool_retry_findings(&y);
+            assert_eq!(all.len(), 1, "{tool}: {all:?}");
+            assert_eq!(all[0].severity, RetrySeverity::Warning, "{tool}");
+            assert_eq!(all[0].rule, "retry_clamped", "{tool}");
+            assert!(validate_tool_retry(&y).is_ok(), "{tool}");
+        }
+        let y =
+            pb("      kind: http\n      retry:\n        max_attempts: 11\n        max_delay: 60\n");
+        assert!(tool_retry_findings(&y).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_key_is_rejected_naming_step_and_key() {
+        let y = pb("      kind: http\n      retry:\n        max_attempt: 3\n");
+        let e = validate_tool_retry(&y).unwrap_err().to_string();
+        assert!(e.contains("call_api"), "{e}");
+        assert!(e.contains("max_attempt'"), "{e}");
+        assert!(
+            e.contains("max_attempts"),
+            "the allowed keys are offered: {e}"
+        );
+        assert!(registration_checks(&y, "playbook").is_err());
+
+        // retry_when / stop_when are not implemented; refused rather than ignored,
+        // pointing at the policy-rule alternative.
+        for key in ["retry_when", "stop_when"] {
+            let y = pb(&format!(
+                "      kind: http\n      retry:\n        {key}: \"{{{{ true }}}}\"\n"
+            ));
+            let errs = errors(&y);
+            assert_eq!(errs.len(), 1, "{key}: {errs:?}");
+            assert_eq!(errs[0].rule, "retry_unknown_key");
+            assert!(
+                errs[0].message.contains("spec.policy.rules"),
+                "{}",
+                errs[0].message
+            );
+        }
+    }
+
+    /// Same conflict slots as the tools parser's `claim`.
+    #[test]
+    fn two_keys_for_the_same_setting_are_rejected() {
+        for pair in [
+            "max_retries: 2\n        max_attempts: 3",
+            "initial_delay_ms: 1\n        backoff_seconds: 2",
+            "initial_delay_ms: 1\n        initial_delay: 2",
+            "initial_delay: 1\n        backoff_seconds: 2",
+            "backoff: 1\n        backoff_seconds: 2",
+            "backoff: \"1\"\n        initial_delay_ms: 2",
+            "max_delay_ms: 1000\n        max_delay: 2",
+        ] {
+            let y = pb(&format!("      kind: http\n      retry:\n        {pair}\n"));
+            let errs = errors(&y);
+            assert_eq!(errs.len(), 1, "{pair}: {errs:?}");
+            assert_eq!(errs[0].rule, "retry_count_conflict", "{pair}");
+            assert!(errs[0].message.contains("call_api"));
+        }
+    }
+
+    #[test]
+    fn wrong_value_types_are_rejected() {
+        for (tool, key) in [
+            ("max_attempts: three", "max_attempts"),
+            ("max_attempts: true", "max_attempts"),
+            ("max_retries: -1", "max_retries"),
+            ("max_retries: 1.5", "max_retries"),
+            ("initial_delay_ms: 1.5", "initial_delay_ms"),
+            ("initial_delay: -1", "initial_delay"),
+            ("max_delay: soon", "max_delay"),
+            ("backoff_seconds: soon", "backoff_seconds"),
+            ("backoff_seconds: .inf", "backoff_seconds"),
+            ("backoff: wobbly", "backoff"),
+            ("backoff: -2", "backoff"),
+            ("backoff_multiplier: 0", "backoff_multiplier"),
+            ("backoff_multiplier: 0.5", "backoff_multiplier"),
+            ("retry_on_status: [200, 99]", "retry_on_status"),
+            ("retry_on_status: [600]", "retry_on_status"),
+            ("retry_on_status: \"abc\"", "retry_on_status"),
+            ("retry_on: [1, 2]", "retry_on"),
+            ("retry_on: [timout]", "retry_on"),
+            ("retry_on: rate_limit", "retry_on"),
+        ] {
+            let y = pb(&format!("      kind: http\n      retry:\n        {tool}\n"));
+            let errs = errors(&y);
+            assert_eq!(errs.len(), 1, "{tool}: {errs:?}");
+            assert_eq!(errs[0].rule, "retry_value", "{tool}");
+            assert!(errs[0].message.contains(key), "{tool}: {}", errs[0].message);
+        }
+        let y = pb("      kind: http\n      retry: [1]\n");
+        assert_eq!(errors(&y)[0].rule, "retry_value");
+    }
+
+    #[test]
+    fn retry_on_a_child_dispatching_kind_is_rejected() {
+        for kind in ["playbook", "playbooks", "agent"] {
+            let y = pb(&format!(
+                "      kind: {kind}\n      path: x/y\n      retry:\n        max_attempts: 2\n        retry_on: [\"timeout\"]\n"
+            ));
+            let errs = errors(&y);
+            assert_eq!(errs.len(), 1, "{kind}: {errs:?}");
+            assert_eq!(errs[0].rule, "retry_on_child_kind");
+            assert!(
+                errs[0].message.contains("second child execution"),
+                "{}",
+                errs[0].message
+            );
+            assert!(validate_tool_retry(&y).is_err());
+        }
+    }
+
+    /// The list form of `tool:` (and nested task sequences) is walked too, and the
+    /// tool item's own name is reported.
+    #[test]
+    fn list_form_tools_are_checked() {
+        let y: serde_yaml::Value = serde_yaml::from_str(
+            "workflow:\n  - step: s\n    tool:\n      - name: fetch\n        kind: http\n        retry:\n          bogus: 1\n",
+        )
+        .unwrap();
+        let errs = errors(&y);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].step, "fetch");
+    }
+
+    /// Both pipeline item shapes `PipelineItem` decodes — flat (`- name: a` +
+    /// `kind:`) and nested label-as-key (`- a: {kind: ...}`) — are walked, each
+    /// reported under its own label, for every rule: unknown keys, child-kind
+    /// retries, and the append-transfer warning. Checked through
+    /// `registration_checks`, the function `CatalogService::register` runs.
+    #[test]
+    fn both_pipeline_item_forms_are_checked() {
+        for (form, src) in [
+            (
+                "flat",
+                "workflow:\n\
+                 \x20 - step: s\n\
+                 \x20   tool:\n\
+                 \x20     - name: fetch\n\
+                 \x20       kind: http\n\
+                 \x20       retry:\n\
+                 \x20         bogus: 1\n\
+                 \x20     - name: child\n\
+                 \x20       kind: playbook\n\
+                 \x20       path: x/y\n\
+                 \x20       retry:\n\
+                 \x20         max_attempts: 2\n\
+                 \x20     - name: load\n\
+                 \x20       kind: transfer\n\
+                 \x20       retry:\n\
+                 \x20         max_attempts: 2\n",
+            ),
+            (
+                "nested",
+                "workflow:\n\
+                 \x20 - step: s\n\
+                 \x20   tool:\n\
+                 \x20     - fetch:\n\
+                 \x20         kind: http\n\
+                 \x20         retry:\n\
+                 \x20           bogus: 1\n\
+                 \x20     - child:\n\
+                 \x20         kind: playbook\n\
+                 \x20         path: x/y\n\
+                 \x20         retry:\n\
+                 \x20           max_attempts: 2\n\
+                 \x20     - load:\n\
+                 \x20         kind: transfer\n\
+                 \x20         retry:\n\
+                 \x20           max_attempts: 2\n",
+            ),
+        ] {
+            let y: serde_yaml::Value = serde_yaml::from_str(src).unwrap();
+            let all = tool_retry_findings(&y);
+            let got: Vec<(&str, &str)> = all.iter().map(|f| (f.step.as_str(), f.rule)).collect();
+            assert_eq!(
+                got,
+                [
+                    ("fetch", "retry_unknown_key"),
+                    ("child", "retry_on_child_kind"),
+                    ("load", "retry_on_append_transfer"),
+                ],
+                "{form}: {all:?}"
+            );
+            assert_eq!(all[2].severity, RetrySeverity::Warning, "{form}");
+            let e = registration_checks(&y, "playbook")
+                .expect_err(form)
+                .to_string();
+            assert!(e.contains("fetch") && e.contains("child"), "{form}: {e}");
+        }
+
+        // Clean nested and flat items, mixed in one pipeline, register.
+        let ok: serde_yaml::Value = serde_yaml::from_str(
+            "workflow:\n\
+             \x20 - step: s\n\
+             \x20   tool:\n\
+             \x20     - fetch:\n\
+             \x20         kind: http\n\
+             \x20         retry:\n\
+             \x20           max_attempts: 3\n\
+             \x20     - name: shape\n\
+             \x20       kind: python\n\
+             \x20       retry:\n\
+             \x20         retry_on: [timeout]\n",
+        )
+        .unwrap();
+        assert!(tool_retry_findings(&ok).is_empty());
+        assert!(registration_checks(&ok, "playbook").is_ok());
+    }
+
+    /// Top-level `workbook[].tool` blocks are checked too — a `kind: workbook` step
+    /// is replaced by the task's tool before dispatch — in mapping and pipeline
+    /// form, reported as `workbook.<task>` (or the pipeline item's own label), for
+    /// every rule. Referenced or not, every task is checked.
+    #[test]
+    fn workbook_tool_retry_blocks_are_checked() {
+        let y: serde_yaml::Value = serde_yaml::from_str(
+            "workbook:\n\
+             \x20 - name: fetch\n\
+             \x20   tool:\n\
+             \x20     kind: http\n\
+             \x20     retry:\n\
+             \x20       bogus: 1\n\
+             \x20 - name: child\n\
+             \x20   tool:\n\
+             \x20     kind: playbook\n\
+             \x20     path: x/y\n\
+             \x20     retry:\n\
+             \x20       max_attempts: 2\n\
+             \x20 - name: load\n\
+             \x20   tool:\n\
+             \x20     kind: transfer\n\
+             \x20     retry:\n\
+             \x20       max_attempts: 2\n\
+             \x20 - name: piped\n\
+             \x20   tool:\n\
+             \x20     - inner:\n\
+             \x20         kind: http\n\
+             \x20         retry: true\n\
+             workflow:\n\
+             \x20 - step: start\n\
+             \x20   tool:\n\
+             \x20     kind: workbook\n\
+             \x20     name: fetch\n",
+        )
+        .unwrap();
+        let all = tool_retry_findings(&y);
+        let got: Vec<(&str, &str)> = all.iter().map(|f| (f.step.as_str(), f.rule)).collect();
+        assert_eq!(
+            got,
+            [
+                ("workbook.fetch", "retry_unknown_key"),
+                ("workbook.child", "retry_on_child_kind"),
+                ("workbook.load", "retry_on_append_transfer"),
+                ("inner", "retry_value"),
+            ],
+            "{all:?}"
+        );
+        assert_eq!(all[2].severity, RetrySeverity::Warning);
+        let e = registration_checks(&y, "playbook").unwrap_err().to_string();
+        assert!(
+            e.contains("workbook.fetch") && e.contains("workbook.child") && e.contains("inner"),
+            "{e}"
+        );
+        assert!(
+            !e.contains("workbook.load"),
+            "a warning must not reject: {e}"
+        );
+
+        // A clean workbook task registers.
+        let ok: serde_yaml::Value = serde_yaml::from_str(
+            "workbook:\n\
+             \x20 - name: fetch\n\
+             \x20   tool:\n\
+             \x20     kind: http\n\
+             \x20     retry:\n\
+             \x20       max_attempts: 3\n\
+             workflow:\n\
+             \x20 - step: start\n\
+             \x20   tool:\n\
+             \x20     kind: workbook\n\
+             \x20     name: fetch\n",
+        )
+        .unwrap();
+        assert!(tool_retry_findings(&ok).is_empty());
+        assert!(registration_checks(&ok, "playbook").is_ok());
+    }
+
+    /// The kind check shares the walk, so a bad kind in a nested pipeline item is
+    /// refused too, named by its label.
+    #[test]
+    fn a_bad_kind_in_a_nested_pipeline_item_is_refused() {
+        let y: serde_yaml::Value = serde_yaml::from_str(
+            "workflow:\n\
+             \x20 - step: s\n\
+             \x20   tool:\n\
+             \x20     - fetch:\n\
+             \x20         kind: bogus_nested\n",
+        )
+        .unwrap();
+        let e = registration_checks(&y, "playbook").unwrap_err().to_string();
+        assert!(e.contains("step 'fetch' has kind 'bogus_nested'"), "{e}");
+    }
+
+    #[test]
+    fn append_transfer_with_retry_is_a_warning_not_an_error() {
+        for mode in ["", "      mode: append\n"] {
+            let y = pb(&format!(
+                "      kind: transfer\n{mode}      retry:\n        max_attempts: 2\n"
+            ));
+            let all = tool_retry_findings(&y);
+            assert_eq!(all.len(), 1, "{all:?}");
+            assert_eq!(all[0].severity, RetrySeverity::Warning);
+            assert_eq!(all[0].rule, "retry_on_append_transfer");
+            assert!(validate_tool_retry(&y).is_ok(), "a warning must not reject");
+        }
+        for mode in ["upsert", "replace"] {
+            let y = pb(&format!(
+                "      kind: transfer\n      mode: {mode}\n      retry:\n        max_attempts: 2\n"
+            ));
+            assert!(tool_retry_findings(&y).is_empty(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn no_retry_or_null_retry_is_ignored() {
+        for tool in [
+            "      kind: playbook\n      path: x\n",
+            "      kind: playbook\n      path: x\n      retry: null\n",
+        ] {
+            assert!(tool_retry_findings(&pb(tool)).is_empty(), "{tool}");
+        }
     }
 }
