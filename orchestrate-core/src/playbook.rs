@@ -904,18 +904,11 @@ pub struct CanonicalNextTarget {
     pub args: Option<HashMap<String, serde_json::Value>>,
 }
 
-/// Next step specification - supports multiple formats for compatibility.
-///
-/// **Variant order is load-bearing.** `#[serde(untagged)]` tries variants top
-/// to bottom, and serde deserializes a YAML *sequence* into a struct
-/// positionally — so if `Router` (a struct) came first it would greedily eat
-/// the list form `next: [{step: x}]` into a `NextRouter` with `spec` taken from
-/// element 0 and `arcs` defaulting to `[]`, silently dropping every target (and
-/// defeating the unknown-step validation in `validate_next_refs`). The
-/// sequence-shaped variants are therefore declared before the struct `Router`,
-/// which is reached only for the canonical map form `{ spec, arcs }`.
+/// Next step specification - supports multiple formats for compatibility: a
+/// step name, a list of step names, a list of `{ step, when?, args? }` targets,
+/// or a router map `{ spec?, arcs }`. A list is never read as a router.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum NextSpec {
     /// List of step targets with optional `when` (legacy canonical): a
@@ -928,10 +921,76 @@ pub enum NextSpec {
     /// Single step name.
     Single(String),
 
-    /// Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` — a
-    /// map. Declared last so a sequence never deserializes into it positionally
-    /// (see the type-level note above).
+    /// Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` (a map).
     Router(NextRouter),
+}
+
+// Deserialization dispatches on shape, not on variant order. serde decodes a
+// *sequence* into a struct positionally, so a plain `#[serde(untagged)]` derive
+// lets any list that fails `Targets` and `List` (e.g. `next: [{}, []]`) fall
+// through into `Router`, with `spec` from element 0 and `arcs` from element 1:
+// a router with no arcs that validation accepts and that silently ends the
+// run (review r3). So the family is picked from the value's shape first: a
+// string is `Single`, a sequence is `Targets` or `List`, a map is `Router`.
+// Anything else, or a shape whose variants all fail, gets the error text the
+// untagged derive produced. `Serialize` and the JSON Schema stay untagged (the
+// attribute above), so the wire and schema forms are unchanged.
+impl<'de> Deserialize<'de> for NextSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        /// The sequence-shaped forms, tried in the old variant order.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum SeqForm {
+            Targets(Vec<CanonicalNextTarget>),
+            List(Vec<String>),
+        }
+
+        // Same text the untagged derive emitted, so error messages for
+        // malformed `next` values keep their established wording.
+        let no_match =
+            || D::Error::custom("data did not match any variant of untagged enum NextSpec");
+
+        // The same positional trap one level down: a target, arc or router
+        // spec written as a sequence (`[[end]]`, `arcs: [[end]]`,
+        // `spec: [exclusive]`) would fill the struct's fields by position.
+        // Only maps may decode into those structs.
+        let all_maps = |items: &[Value]| items.iter().all(Value::is_object);
+
+        match Value::deserialize(deserializer)? {
+            Value::String(s) => Ok(NextSpec::Single(s)),
+            Value::Array(items) => {
+                let shape_ok = all_maps(&items) || items.iter().all(Value::is_string);
+                if !shape_ok {
+                    return Err(no_match());
+                }
+                match serde_json::from_value::<SeqForm>(Value::Array(items)) {
+                    Ok(SeqForm::Targets(t)) => Ok(NextSpec::Targets(t)),
+                    Ok(SeqForm::List(l)) => Ok(NextSpec::List(l)),
+                    Err(_) => Err(no_match()),
+                }
+            }
+            Value::Object(map) => {
+                let spec_ok = !matches!(map.get("spec"), Some(Value::Array(_)));
+                let arcs_ok = match map.get("arcs") {
+                    Some(Value::Array(arcs)) => all_maps(arcs),
+                    _ => true,
+                };
+                if !(spec_ok && arcs_ok) {
+                    return Err(no_match());
+                }
+                serde_json::from_value::<NextRouter>(Value::Object(map))
+                    .map(NextSpec::Router)
+                    .map_err(|_| no_match())
+            }
+            _ => Err(no_match()),
+        }
+    }
 }
 
 // ============================================================================

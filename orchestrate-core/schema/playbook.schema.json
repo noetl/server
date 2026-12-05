@@ -550,10 +550,10 @@
         },
         {
           "$ref": "#/$defs/NextRouter",
-          "description": "Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` — a\nmap. Declared last so a sequence never deserializes into it positionally\n(see the type-level note above)."
+          "description": "Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` (a map)."
         }
       ],
-      "description": "Next step specification - supports multiple formats for compatibility.\n\n**Variant order is load-bearing.** `#[serde(untagged)]` tries variants top\nto bottom, and serde deserializes a YAML *sequence* into a struct\npositionally — so if `Router` (a struct) came first it would greedily eat\nthe list form `next: [{step: x}]` into a `NextRouter` with `spec` taken from\nelement 0 and `arcs` defaulting to `[]`, silently dropping every target (and\ndefeating the unknown-step validation in `validate_next_refs`). The\nsequence-shaped variants are therefore declared before the struct `Router`,\nwhich is reached only for the canonical map form `{ spec, arcs }`."
+      "description": "Next step specification - supports multiple formats for compatibility: a\nstep name, a list of step names, a list of `{ step, when?, args? }` targets,\nor a router map `{ spec?, arcs }`. A list is never read as a router."
     },
     "PipelineItem": {
       "anyOf": [

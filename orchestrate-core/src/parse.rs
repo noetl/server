@@ -568,6 +568,14 @@ pub(crate) const PLAYBOOK_KEYS: &[&str] = &[
     "workbook",
     "workflow",
 ];
+/// Top-level keys that are editor annotations, not grammar: known (never an
+/// `unknown_key` warning) whatever their value, and ignored by the parser. Not
+/// in `PLAYBOOK_KEYS` because the `Playbook` struct has no such field (so the
+/// schema-parity test would rightly flag it). `$schema` points an editor at the
+/// JSON Schema; both the legacy `https://noetl.io/schema/playbook.schema.json`
+/// and `https://noetl.ai/schema/v2/playbook.schema.json` are approved values,
+/// and the CLI uses this same policy through the shared parser.
+pub(crate) const PLAYBOOK_ANNOTATION_KEYS: &[&str] = &["$schema"];
 pub(crate) const STEP_KEYS: &[&str] = &[
     "step", "desc", "spec", "when", "args", "vars", "set", "loop", "tool", "next",
 ];
@@ -643,7 +651,7 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
     let Some(root) = value.as_mapping() else {
         return w.0;
     };
-    w.unknown_keys(root, PLAYBOOK_KEYS, "", None);
+    w.unknown_keys_except(root, PLAYBOOK_KEYS, PLAYBOOK_ANNOTATION_KEYS, "", None);
     if value.get("vars").is_some() {
         w.ignored(
             None,
@@ -1249,6 +1257,107 @@ workflow:
 "#);
         let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
         assert!(parsed.warnings.is_empty(), "{:#?}", parsed.warnings);
+    }
+
+    /// Review r3: a sequence must never decode positionally into `NextRouter`.
+    /// Before the shape-dispatching `Deserialize`, `next: [{}, []]` became a
+    /// router with no arcs: no error, no warning, no successor dispatched.
+    #[test]
+    fn malformed_next_sequences_are_errors_not_empty_routers() {
+        for bad in [
+            "[{}, []]",
+            "[{}]",
+            "[{mode: exclusive}, []]",
+            "[{spec: {mode: exclusive}}, [{step: end}]]",
+            "[null, null]",
+            "[1, 2]",
+            "[[end]]",
+            "[{step: end}, end]",
+            "[[end, \"{{ true }}\"]]",
+            "{arcs: [[end]]}",
+            "{arcs: [{step: end}, [end]]}",
+            "{spec: [exclusive], arcs: [{step: end}]}",
+            "7",
+            "true",
+        ] {
+            let yaml = doc(&format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {bad}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ));
+            match parse_playbook(&yaml) {
+                Err(ParseError::Parse(m)) => assert!(
+                    m.contains("did not match any variant of untagged enum NextSpec"),
+                    "{bad}: {m}"
+                ),
+                other => panic!("next: {bad} must be a parse error, got {other:?}"),
+            }
+            assert!(
+                parse_playbook_with(&yaml, &ParseOptions::default()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// Every valid `next` form still decodes to its variant after the
+    /// shape-dispatching `Deserialize` (and an empty list is still `Targets`).
+    #[test]
+    fn every_valid_next_form_decodes_to_its_variant() {
+        type IsVariant = fn(&NextSpec) -> bool;
+        let cases: &[(&str, IsVariant)] = &[
+            ("end", |n| matches!(n, NextSpec::Single(s) if s == "end")),
+            ("[end]", |n| matches!(n, NextSpec::List(l) if l == &["end"])),
+            (
+                "[{step: end, when: \"{{ true }}\"}]",
+                |n| matches!(n, NextSpec::Targets(t) if t.len() == 1 && t[0].step == "end"),
+            ),
+            ("[]", |n| matches!(n, NextSpec::Targets(t) if t.is_empty())),
+            (
+                "{arcs: [{step: end}]}",
+                |n| matches!(n, NextSpec::Router(r) if r.arcs.len() == 1 && r.spec.is_none()),
+            ),
+            (
+                "{spec: {mode: inclusive}, arcs: [{step: end}]}",
+                |n| matches!(n, NextSpec::Router(r) if r.arcs.len() == 1 && r.spec.is_some()),
+            ),
+            (
+                "{}",
+                |n| matches!(n, NextSpec::Router(r) if r.arcs.is_empty()),
+            ),
+        ];
+        for (form, ok) in cases {
+            let yaml = doc(&format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {form}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ));
+            let pb = parse_playbook(&yaml).unwrap_or_else(|e| panic!("{form}: {e:?}"));
+            let next = pb.workflow[0].next.as_ref().expect("next");
+            assert!(ok(next), "next: {form} decoded as {next:?}");
+        }
+        // The JSON path (the server re-reads stored playbooks) agrees.
+        let n: NextSpec = serde_json::from_str(r#"[{"step":"end"}]"#).unwrap();
+        assert!(matches!(n, NextSpec::Targets(_)));
+        assert!(serde_json::from_str::<NextSpec>(r#"[{}, []]"#).is_err());
+    }
+
+    /// Review r3: one `$schema` policy. A top-level `$schema` is known, so
+    /// neither approved URL (nor any other value) warns; elsewhere it is still
+    /// an unknown key.
+    #[test]
+    fn top_level_schema_key_is_known() {
+        for url in [
+            "https://noetl.io/schema/playbook.schema.json",
+            "https://noetl.ai/schema/v2/playbook.schema.json",
+            "./local/playbook.schema.json",
+        ] {
+            let yaml = format!(
+                "$schema: {url}\n{}",
+                doc("workflow:\n  - step: start\n    tool: { kind: noop }\n")
+            );
+            let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
+            assert!(parsed.warnings.is_empty(), "{url}: {:#?}", parsed.warnings);
+        }
+        let nested = doc("workflow:\n  - step: start\n    $schema: x\n    tool: { kind: noop }\n");
+        let parsed = parse_playbook_with(&nested, &ParseOptions::default()).expect("parses");
+        let paths: Vec<&str> = parsed.warnings.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(paths, vec!["workflow[0].$schema"]);
     }
 
     #[test]

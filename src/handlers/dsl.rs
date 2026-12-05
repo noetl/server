@@ -542,6 +542,36 @@ mod tests {
         assert_eq!(rules(&r), vec!["playbook_parse"], "{r}");
     }
 
+    /// Review r3: a malformed `next` list used to decode positionally into an
+    /// empty router and validate clean; it is now a parse error.
+    #[test]
+    fn a_malformed_next_sequence_is_playbook_parse() {
+        for bad in ["[{}, []]", "[{}]", "[{mode: exclusive}, []]", "[1, 2]"] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert!(
+                rules(&r).contains(&"playbook_parse".to_string()),
+                "{bad}: {r}"
+            );
+        }
+    }
+
+    /// Review r3: `$schema` is known at the top level, so validate reports no warning.
+    #[test]
+    fn a_top_level_schema_key_does_not_warn() {
+        for url in [
+            "https://noetl.io/schema/playbook.schema.json",
+            "https://noetl.ai/schema/v2/playbook.schema.json",
+        ] {
+            let doc = format!("$schema: {url}\n{GOOD}");
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{r}");
+            assert_eq!(r["warnings"], json!([]), "{url}: {r}");
+        }
+    }
+
     #[test]
     fn unknown_and_gated_kinds_are_named_per_step_and_reject_registration() {
         let doc = GOOD
