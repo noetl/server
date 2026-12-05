@@ -930,17 +930,20 @@ fn exact_integer(s: &str) -> Option<i64> {
     // whole digits is out of i64 range, so it is refused before any arithmetic.
     let digits = format!("{int_part}{frac_part}");
     let digits = digits.trim_start_matches('0');
-    let scale = exponent.checked_sub(frac_part.len() as i64)?;
+    let scale = exponent.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+    // Checked: an extreme exponent (`1e9223372036854775807`) must be refused,
+    // not overflow.
+    let whole_digits = i64::try_from(digits.len()).ok()?.checked_add(scale)?;
     let magnitude: i128 = if digits.is_empty() {
         0 // zero, whatever the scale
     } else if scale >= 0 {
-        if digits.len() as i64 + scale > 20 {
+        if whole_digits > 20 {
             return None;
         }
         let base: i128 = digits.parse().ok()?;
-        base.checked_mul(10i128.checked_pow(scale as u32)?)?
+        base.checked_mul(10i128.checked_pow(u32::try_from(scale).ok()?)?)?
     } else {
-        let keep = (digits.len() as i64 + scale).max(0) as usize;
+        let keep = usize::try_from(whole_digits.max(0)).ok()?;
         let (kept, dropped) = digits.split_at(keep);
         if dropped.bytes().any(|b| b != b'0') {
             return None; // a fractional part
@@ -2381,7 +2384,30 @@ mod tests {
         ] {
             assert_eq!(int(rendered), want, "{rendered}");
         }
+        // Review r4: extreme exponents are refused with the invalid-number
+        // error, not an arithmetic overflow panic.
+        for bad in [
+            "1e9223372036854775807",
+            "1e-9223372036854775808",
+            "12e9223372036854775807",
+            "1.5e-9223372036854775808",
+            "-1e9223372036854775807",
+            "1e9223372036854775808",
+        ] {
+            let e = t("{{ n }}").resolve("x.max_rows", ok(bad)).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "Validation error: 'x.max_rows' template '{{{{ n }}}}' rendered to \
+                     '{bad}', which is not a valid 64-bit integer"
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(int("0e9223372036854775807"), Some(0));
+        assert_eq!(int("0e-9223372036854775808"), Some(0));
         let i = |v: &str| NumberOrTemplate::<i32>::Template("{{ n }}".into()).resolve("f", ok(v));
+        assert!(i("1e9223372036854775807").is_err() && i("1e-9223372036854775808").is_err());
         assert_eq!(i("-2147483648.0").unwrap(), i32::MIN);
         assert_eq!(i("2147483647.000").unwrap(), i32::MAX);
         assert!(i("2147483648").is_err() && i("2147483648.0").is_err());
