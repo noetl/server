@@ -28,6 +28,18 @@
 //!    `next[].set`, top-level `vars`, `step.spec.timeout`/`on_error`,
 //!    `loop.spec.max_in_flight`, the advisory `loop.spec.frame` fields,
 //!    `workbook[].sink`, `tool.eval`). Warnings never fail a parse.
+//!    Unknown keys only warn, with two exceptions that are hard parse errors
+//!    and get no `unknown_key` warning (the parse error is the only verdict):
+//!    (a) inside `next`, a complex or custom-tagged key directly on a list
+//!    target, router arc or router spec (`next_member_key_is_hard_error`);
+//!    (b) outside `next`, a complex (sequence or map) key on any closed
+//!    struct: playbook, step, `step.spec`, `loop`, `loop.cursor`,
+//!    `loop.spec`, `loop.spec.frame`, workbook task, `tool.eval` entries
+//!    (`outer_key_is_hard_error`, noetl/server#622). A custom-tagged scalar
+//!    key (`!custom k: 1`) outside `next` is a hard error only inside
+//!    `tool.eval` entries (`eval_key_is_hard_error`: a tool decodes through
+//!    serde's untagged buffer, which refuses custom tags); everywhere else
+//!    outside `next` it is read as its plain name and only warns.
 //! 5. Deserialises into [`Playbook`] under the effective tool-kind gates.
 //! 6. Resolves `tool.kind: workbook` references into inline tool specs.
 //! 7. Runs [`validate_playbook`] (apiVersion, kind, `start` step, unique names,
@@ -324,7 +336,9 @@ fn plain_key(k: &serde_yaml::Value) -> Option<&str> {
 /// A key the `next` decoder refuses when it sits directly on a list target, a
 /// router arc or the router spec: a complex key (sequence or map) or a
 /// custom-tagged key (owner decision, `KeyChecked`). Core-tagged keys
-/// (`!!str k`) arrive as plain strings and are not refused.
+/// (`!!str k`) arrive as plain strings and are not refused. The other
+/// exception to warn-only unknown keys, outside `next`, is
+/// [`outer_key_is_hard_error`].
 fn next_member_key_is_hard_error(k: &serde_yaml::Value) -> bool {
     matches!(
         k,
@@ -343,6 +357,36 @@ fn next_member_key_is_hard_error(k: &serde_yaml::Value) -> bool {
 /// is [`plain_key`] (review r11).
 fn outer_key(k: &serde_yaml::Value) -> Option<&str> {
     k.as_str()
+}
+
+/// A key the derived struct decoders OUTSIDE `next` refuse (noetl/server#622,
+/// owner decision): a complex key (sequence or map, custom-tagged or not) on
+/// a closed authoring struct (playbook, step, `step.spec`, `loop`,
+/// `loop.cursor`, `loop.spec`, `loop.spec.frame`, workbook task, `tool.eval`
+/// entries) fails the parse with "invalid type: ..., expected field
+/// identifier". This is the second exception to warn-only unknown keys, beside
+/// [`next_member_key_is_hard_error`]; the parse error is the only verdict, so
+/// the unknown-key walker gives such a key no "is ignored" warning. A
+/// custom-tagged scalar key on these structs is read as its plain name
+/// ([`outer_key`]) and only warns, EXCEPT inside `tool.eval` entries: see
+/// [`eval_key_is_hard_error`]. Non-string scalar keys are unknown fields and
+/// only warn.
+fn outer_key_is_hard_error(k: &serde_yaml::Value) -> bool {
+    matches!(
+        untag(k),
+        serde_yaml::Value::Sequence(_) | serde_yaml::Value::Mapping(_)
+    )
+}
+
+/// A key the parser refuses inside a `tool.eval` entry (or its `else` map):
+/// a complex key ([`outer_key_is_hard_error`]) or ANY custom-tagged key,
+/// scalar included (`!custom ext: 1`). A tool decodes through serde's untagged
+/// buffer, which refuses custom tags ("untagged and internally tagged enums do
+/// not support enum input"); existing behaviour, unchanged by #622. The parse
+/// error is the only verdict, so such a key gets no "is ignored" warning.
+/// Core-tagged keys (`!!str k`) arrive as plain strings and are not refused.
+fn eval_key_is_hard_error(k: &serde_yaml::Value) -> bool {
+    matches!(k, serde_yaml::Value::Tagged(_)) || outer_key_is_hard_error(k)
 }
 
 /// The value of field `name` of a map outside `next`, matching keys with
@@ -996,12 +1040,22 @@ fn pipeline_item_is_flat(item: &serde_yaml::Value) -> bool {
 
 /// Which `EvalEntry` variant serde picks (`Condition` is tried first and needs
 /// a string `do`; otherwise the `- else: {...}` wrapper). Same reasoning as
-/// [`pipeline_item_is_flat`].
+/// [`pipeline_item_is_flat`]. On a decode error, keys the parser hard-rejects
+/// in an eval entry ([`eval_key_is_hard_error`], e.g. `!custom do`) do not
+/// decide the shape, so the real `else` is not reported as ignored.
 fn eval_entry_is_else(entry: &serde_yaml::Value) -> bool {
     match serde_yaml::from_value::<EvalEntry>(entry.clone()) {
         Ok(EvalEntry::Else { .. }) => true,
         Ok(EvalEntry::Condition(_)) => false,
-        Err(_) => has_field(entry, "else") && !has_field(entry, "do"),
+        Err(_) => {
+            let has = |name: &str| {
+                entry.as_mapping().is_some_and(|m| {
+                    m.keys()
+                        .any(|k| !eval_key_is_hard_error(k) && outer_key(k) == Some(name))
+                })
+            };
+            has("else") && !has("do")
+        }
     }
 }
 
@@ -1074,7 +1128,24 @@ impl Warnings {
         // Derived struct decoders (playbook, step, loop, ...) read a
         // custom-tagged key as its plain string, so here `!custom when` IS
         // `when`: the same `outer_key` rule as every `field` lookup (r12).
-        self.unknown_keys_by(m, known, skip, path, step, outer_key);
+        // A complex key here is a hard parse error, not an ignored key, so it
+        // gets no warning (`outer_key_is_hard_error`, noetl/server#622).
+        let warnable = m.keys().filter(|k| !outer_key_is_hard_error(k));
+        self.unknown_keys_by(warnable, known, skip, path, step, outer_key);
+    }
+
+    /// Unknown keys of a `tool.eval` entry or its `else` map. Unlike the other
+    /// closed structs outside `next`, a custom-tagged scalar key is a hard
+    /// parse error here too, so it gets no warning (`eval_key_is_hard_error`).
+    fn unknown_eval_keys(
+        &mut self,
+        m: &serde_yaml::Mapping,
+        known: &[&str],
+        path: &str,
+        step: Option<&str>,
+    ) {
+        let warnable = m.keys().filter(|k| !eval_key_is_hard_error(k));
+        self.unknown_keys_by(warnable, known, &[], path, step, outer_key);
     }
 
     /// Unknown keys of a `next` map (router, router spec, arc, list entry).
@@ -1089,7 +1160,7 @@ impl Warnings {
         path: &str,
         step: Option<&str>,
     ) {
-        self.unknown_keys_by(m, known, skip, path, step, plain_key);
+        self.unknown_keys_by(m.keys(), known, skip, path, step, plain_key);
     }
 
     /// Unknown keys of a list target, a router arc or the router spec. A
@@ -1115,16 +1186,16 @@ impl Warnings {
         self.unknown_next_keys(&warnable, known, skip, path, step);
     }
 
-    fn unknown_keys_by(
+    fn unknown_keys_by<'k>(
         &mut self,
-        m: &serde_yaml::Mapping,
+        keys: impl Iterator<Item = &'k serde_yaml::Value>,
         known: &[&str],
         skip: &[&str],
         path: &str,
         step: Option<&str>,
         name: fn(&serde_yaml::Value) -> Option<&str>,
     ) {
-        for key in m.keys() {
+        for key in keys {
             let k = match name(key) {
                 Some(s) if known.contains(&s) || skip.contains(&s) => continue,
                 Some(s) => s.to_string(),
@@ -1202,12 +1273,12 @@ impl Warnings {
             };
             let epath = format!("{path}[{k}]");
             if eval_entry_is_else(entry) {
-                self.unknown_keys(em, EVAL_ELSE_ENTRY_KEYS, &epath, step);
+                self.unknown_eval_keys(em, EVAL_ELSE_ENTRY_KEYS, &epath, step);
                 if let Some(e) = field(entry, "else").and_then(|v| v.as_mapping()) {
-                    self.unknown_keys(e, EVAL_ELSE_KEYS, &format!("{epath}.else"), step);
+                    self.unknown_eval_keys(e, EVAL_ELSE_KEYS, &format!("{epath}.else"), step);
                 }
             } else {
-                self.unknown_keys(em, EVAL_CONDITION_KEYS, &epath, step);
+                self.unknown_eval_keys(em, EVAL_CONDITION_KEYS, &epath, step);
             }
         }
     }
@@ -2046,8 +2117,11 @@ workflow:
     /// Review r10, owner decision: a complex (`? [a, b]: 1`) or custom-tagged
     /// (`!custom k: 1`) key placed DIRECTLY on a list target, a router arc or
     /// a router spec is a hard error, same as origin/main (whose untagged
-    /// buffer refused both). This is the one exception to warn-only unknown
-    /// keys. Before r10 a custom-tagged key there was accepted, and
+    /// buffer refused both). This is the first of two exceptions to warn-only
+    /// unknown keys; the second, complex keys on closed structs outside
+    /// `next`, is pinned by
+    /// `complex_keys_on_closed_structs_outside_next_are_errors_without_warnings`
+    /// (noetl/server#622). Before r10 a custom-tagged key there was accepted, and
     /// `!custom when: x` silently set `when` (see `KeyChecked`). Such keys
     /// inside an unknown or ignored value only warn (test above), and directly
     /// on the router map itself they are skipped like any unknown key (the
@@ -2120,6 +2194,177 @@ workflow:
                 }
                 other => panic!("{ok}: {other:?}"),
             }
+        }
+    }
+
+    /// noetl/server#622, owner decision: a complex key (`? [a, b]: 1`,
+    /// `? {k: v}: 1`, `? !custom [a, b]: 1`) on a closed struct OUTSIDE `next`
+    /// stays a hard parse error ("invalid type: ..., expected field
+    /// identifier"), the second exception to warn-only unknown keys. The
+    /// warning walker must not also call it an ignored `unknown_key`: the
+    /// parse error is the only verdict. A custom-tagged scalar key there is
+    /// read as its plain name and still only warns, except in `tool.eval`
+    /// entries, where it is a hard parse error with no warning either (review
+    /// r2, `eval_key_is_hard_error`). YAML, not JSON: JSON cannot spell a
+    /// complex key.
+    #[test]
+    fn complex_keys_on_closed_structs_outside_next_are_errors_without_warnings() {
+        const TEMPLATE: &str = "apiVersion: noetl.io/v2
+kind: Playbook
+metadata:
+  name: t
+@PB@workbook:
+  - {name: wb, tool: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@WEV@}, {else: {do: continue@WEI@}@WEE@}]}@WB@}
+workflow:
+  - step: start
+    spec: {next_mode: exclusive@SS@}
+    loop: {in: \"{{ [1] }}\", iterator: i, spec: {mode: sequential, frame: {max_rows: 1@FR@}@LS@}@LP@}
+    tool: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@EV@}, {else: {do: continue@EI@}@EE@}]}
+    next: [{step: flat}]
+@ST@  - step: flat
+    tool: [{name: a, kind: noop, eval: [{expr: \"{{ x }}\", do: continue@FV@}, {else: {do: continue@FI@}@FE@}]}]
+    next: [{step: nested}]
+  - step: nested
+    tool: [{lbl: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@NV@}, {else: {do: continue@NI@}@NE@}]}}]
+    next: [{step: kind_label}]
+  - step: kind_label
+    tool: [{kind: {kind: noop, eval: [{expr: \"{{ x }}\", do: continue@KV@}, {else: {do: continue@KI@}@KE@}]}}]
+    next: [{step: cursor}]
+  - step: cursor
+    loop: {iterator: r, cursor: {claim: select 1@CU@}, spec: {mode: cursor}}
+    tool: {kind: noop}
+";
+        // (marker, indentation for a block map or None for a flow map, path)
+        let sites: &[(&str, Option<&str>, &str)] = &[
+            ("@PB@", Some(""), ""),
+            ("@ST@", Some("    "), "workflow[0]"),
+            ("@SS@", None, "workflow[0].spec"),
+            ("@LP@", None, "workflow[0].loop"),
+            ("@LS@", None, "workflow[0].loop.spec"),
+            ("@FR@", None, "workflow[0].loop.spec.frame"),
+            ("@CU@", None, "workflow[4].loop.cursor"),
+            ("@WB@", None, "workbook[0]"),
+            ("@WEV@", None, "workbook[0].tool.eval[0]"),
+            ("@WEE@", None, "workbook[0].tool.eval[1]"),
+            ("@WEI@", None, "workbook[0].tool.eval[1].else"),
+            ("@EV@", None, "workflow[0].tool.eval[0]"),
+            ("@EE@", None, "workflow[0].tool.eval[1]"),
+            ("@EI@", None, "workflow[0].tool.eval[1].else"),
+            ("@FV@", None, "workflow[1].tool[0].eval[0]"),
+            ("@FE@", None, "workflow[1].tool[0].eval[1]"),
+            ("@FI@", None, "workflow[1].tool[0].eval[1].else"),
+            ("@NV@", None, "workflow[2].tool[0].lbl.eval[0]"),
+            ("@NE@", None, "workflow[2].tool[0].lbl.eval[1]"),
+            ("@NI@", None, "workflow[2].tool[0].lbl.eval[1].else"),
+            ("@KV@", None, "workflow[3].tool[0].kind.eval[0]"),
+            ("@KE@", None, "workflow[3].tool[0].kind.eval[1]"),
+            ("@KI@", None, "workflow[3].tool[0].kind.eval[1].else"),
+        ];
+        let render = |at: &str, block: &str, flow: &str| -> String {
+            let mut yaml = TEMPLATE.to_string();
+            for (marker, indent, _) in sites {
+                let with = match (*marker == at, indent) {
+                    (false, _) => String::new(),
+                    (true, Some(indent)) => {
+                        block.lines().map(|l| format!("{indent}{l}\n")).collect()
+                    }
+                    (true, None) => format!(", {flow}"),
+                };
+                yaml = yaml.replace(marker, &with);
+            }
+            yaml
+        };
+        let warnings_of = |yaml: &str| -> Vec<(&'static str, String)> {
+            let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            playbook_warnings(&value)
+                .into_iter()
+                .map(|w| (w.rule, w.path))
+                .collect()
+        };
+
+        let base = render("", "", "");
+        let base_warnings = parse_playbook_with(&base, &ParseOptions::default())
+            .unwrap_or_else(|e| panic!("base document must parse: {e:?}\n{base}"))
+            .warnings
+            .into_iter()
+            .map(|w| (w.rule, w.path))
+            .collect::<Vec<_>>();
+        assert!(
+            base_warnings.iter().all(|(r, _)| *r != RULE_UNKNOWN_KEY),
+            "{base_warnings:?}"
+        );
+
+        let complex: &[(&str, &str)] = &[
+            ("? [a, b]\n: 1", "? [a, b]: 1"),
+            ("? {k: v}\n: 1", "? {k: v}: 1"),
+            ("? !custom [a, b]\n: 1", "? !custom [a, b]: 1"),
+        ];
+        for (marker, _, path) in sites {
+            for (block, flow) in complex {
+                let yaml = render(marker, block, flow);
+                for r in [
+                    parse_playbook(&yaml),
+                    parse_playbook_with(&yaml, &ParseOptions::default()).map(|p| p.playbook),
+                ] {
+                    match r {
+                        Err(ParseError::Parse(_)) => {}
+                        other => panic!(
+                            "{flow} at '{path}' must be a parse error, got {other:?}\n{yaml}"
+                        ),
+                    }
+                }
+                // Only the warnings the clean document has: nothing that
+                // calls the complex key ignored.
+                assert_eq!(
+                    warnings_of(&yaml),
+                    base_warnings,
+                    "{flow} at '{path}'\n{yaml}"
+                );
+            }
+
+            // Contrast: a custom-tagged scalar key is read as its plain name,
+            // an unknown key that parses and warns. Not inside `tool` (a
+            // single tool or a pipeline item), which decodes through serde's
+            // untagged buffer: that refuses any custom tag ("untagged and
+            // internally tagged enums do not support enum input"), unchanged
+            // here and not part of #622. Being a hard error there, it must
+            // not also be called ignored (review r2): only the base warnings,
+            // for an unknown name and for a known one (`!custom do`).
+            let yaml = render(marker, "!custom zz_unknown: 1", "!custom zz_unknown: 1");
+            if path.contains(".tool") {
+                for tagged in ["!custom zz_unknown: 1", "!custom do: continue"] {
+                    let yaml = render(marker, tagged, tagged);
+                    for r in [
+                        parse_playbook(&yaml),
+                        parse_playbook_with(&yaml, &ParseOptions::default()).map(|p| p.playbook),
+                    ] {
+                        assert!(
+                            matches!(r, Err(ParseError::Parse(_))),
+                            "{tagged} at '{path}': {r:?}"
+                        );
+                    }
+                    assert_eq!(warnings_of(&yaml), base_warnings, "{tagged} at '{path}'");
+                }
+                continue;
+            }
+            let parsed = parse_playbook_with(&yaml, &ParseOptions::default())
+                .unwrap_or_else(|e| panic!("tagged scalar key at '{path}': {e:?}\n{yaml}"));
+            let want = if path.is_empty() {
+                "zz_unknown".to_string()
+            } else {
+                format!("{path}.zz_unknown")
+            };
+            let unknown: Vec<(&str, &str, bool)> = parsed
+                .warnings
+                .iter()
+                .filter(|w| w.rule == RULE_UNKNOWN_KEY)
+                .map(|w| (w.rule, w.path.as_str(), w.message.contains("is ignored")))
+                .collect();
+            assert_eq!(
+                unknown,
+                vec![(RULE_UNKNOWN_KEY, want.as_str(), true)],
+                "tagged scalar key at '{path}'"
+            );
         }
     }
 
