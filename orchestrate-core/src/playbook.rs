@@ -231,7 +231,7 @@ impl Drop for GateScope {
     }
 }
 
-fn effective_gates() -> ToolKindGates {
+pub(crate) fn effective_gates() -> ToolKindGates {
     if let Some(g) = GATE_OVERRIDE.with(|c| c.get()) {
         return g;
     }
