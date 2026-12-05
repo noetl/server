@@ -697,6 +697,39 @@ pub fn purity(v: &Value) -> Result<(), Impure> {
     Ok(())
 }
 
+/// The build-time gate for a compiled playbook (`plugins/playbook-wasm`
+/// `build.rs`). Returns the JSON value the module embeds.
+///
+/// The YAML must first pass the shared parser ([`crate::parse::parse_playbook`],
+/// what the server runs at execute time), so a playbook the server would refuse
+/// cannot be baked into a module. Without it, `playbook_value` turned a YAML
+/// non-finite float in `next` (`when: .nan`) into JSON `null`, an unconditional
+/// transition, and a target-shaped `next` map compiled and failed only when
+/// the module was invoked (review r10). Then the value must be [`purity`]-clean.
+///
+/// The parser's warnings (unknown keys, ignored fields) are returned with the
+/// value, never turned into errors, so the caller can surface them (review r14:
+/// `build.rs` prints them as cargo warnings). Without them a typo such as
+/// `next.arcs[].whne` compiled silently into an unconditional transition.
+pub fn compile_check(yaml: &str) -> Result<CompiledPlaybook, String> {
+    let parsed = crate::parse::parse_playbook_with(yaml, &crate::parse::ParseOptions::default())
+        .map_err(|e| format!("it does not parse: {e}"))?;
+    let value = playbook_value(yaml).map_err(|e| e.to_string())?;
+    purity(&value).map_err(|e| e.to_string())?;
+    Ok(CompiledPlaybook {
+        value,
+        warnings: parsed.warnings,
+    })
+}
+
+/// What [`compile_check`] admits: the JSON value to embed, plus the shared
+/// parser's warnings for the playbook.
+#[derive(Debug, Clone)]
+pub struct CompiledPlaybook {
+    pub value: Value,
+    pub warnings: Vec<crate::parse::ParseWarning>,
+}
+
 // ---------------------------------------------------------------------------
 // In-memory store (tests, the CLI, the WASM runner)
 // ---------------------------------------------------------------------------
@@ -1201,5 +1234,116 @@ mod tests {
         let (l, reason) = plan(&r, None, false).unwrap();
         assert_eq!(reason, Reason::Import);
         assert!(store().lookup(&l).is_none());
+    }
+
+    /// Review r10: the compiled-playbook gate runs the shared parser before
+    /// embedding, so what the server refuses cannot become a module. Uses
+    /// copies of the plugin's example playbooks (the files its CI builds) kept
+    /// inside this crate, so the test also runs from the packaged crate
+    /// (review r12); `compile_check_fixtures_match_the_plugin_examples` keeps
+    /// the copies in sync while the plugin is next to it.
+    #[test]
+    fn compile_check_runs_the_shared_parser_then_purity() {
+        let read = |f: &str| {
+            std::fs::read_to_string(format!("{COMPILE_CHECK_FIXTURES}/{f}"))
+                .unwrap_or_else(|e| panic!("{f}: {e}"))
+        };
+        for ok in ["sum.yaml", "sum_v2.yaml"] {
+            let yaml = read(ok);
+            let c = compile_check(&yaml).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            assert_eq!(
+                c.value,
+                playbook_value(&yaml).unwrap(),
+                "{ok}: embeds the same value"
+            );
+            assert!(c.warnings.is_empty(), "{ok}: {:#?}", c.warnings);
+        }
+        let err = compile_check(&read("nonfinite.yaml")).unwrap_err();
+        assert!(
+            err.contains("does not parse") && err.contains(".nan"),
+            "{err}"
+        );
+        let err = compile_check(&read("target_shaped.yaml")).unwrap_err();
+        assert!(
+            err.contains("does not parse") && err.contains("but no `arcs`"),
+            "{err}"
+        );
+        let err = compile_check(&read("impure.yaml")).unwrap_err();
+        assert!(
+            err.contains("step 'fetch'") && err.contains("not pure"),
+            "{err}"
+        );
+        // Inline: a parse-clean pure playbook passes; an unknown step does not.
+        compile_check(PB).expect("pure and valid");
+        let dangling = format!("{PB}    next: nowhere\n");
+        let err = compile_check(&dangling).unwrap_err();
+        assert!(err.contains("unknown step 'nowhere'"), "{err}");
+    }
+
+    /// Review r14: a playbook the parser accepts with warnings still compiles,
+    /// and the warnings come back with it. A control-flow typo (`whne` for
+    /// `when`) on a router arc is dropped by the decoder, so the arc becomes
+    /// unconditional; the admission path must keep the `unknown_key` warning.
+    #[test]
+    fn compile_check_returns_parser_warnings() {
+        let yaml = format!(
+            "{PB}    next:\n      arcs:\n        - step: end\n          whne: \"{{{{ false }}}}\"\n  \
+             - step: end\n    tool: {{kind: noop}}\n"
+        );
+        let c = compile_check(&yaml).expect("warnings never fail the compile check");
+        assert_eq!(c.value, playbook_value(&yaml).unwrap());
+        let got: Vec<_> = c
+            .warnings
+            .iter()
+            .map(|w| (w.rule, w.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(
+                crate::parse::RULE_UNKNOWN_KEY,
+                "workflow[0].next.arcs[0].whne"
+            )]
+        );
+        // Same verdict and warnings as the server's warnings path.
+        let server =
+            crate::parse::parse_playbook_with(&yaml, &crate::parse::ParseOptions::default())
+                .unwrap()
+                .warnings;
+        assert_eq!(server, c.warnings);
+    }
+
+    /// Fixtures for the compile check, inside the crate (packaged with it).
+    const COMPILE_CHECK_FIXTURES: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/compile_check");
+
+    /// In the repository, the fixtures are byte-for-byte copies of
+    /// `plugins/playbook-wasm/examples` (the playbooks the plugin's CI builds
+    /// and refuses). The plugin is not part of the packaged crate, so outside
+    /// the repository there is nothing to compare and the test passes.
+    #[test]
+    fn compile_check_fixtures_match_the_plugin_examples() {
+        let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../plugins/playbook-wasm/examples");
+        if !plugin.is_dir() {
+            return;
+        }
+        let names = |dir: &std::path::Path| {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".yaml"))
+                .collect();
+            v.sort();
+            v
+        };
+        let ours = std::path::Path::new(COMPILE_CHECK_FIXTURES);
+        assert_eq!(names(ours), names(&plugin));
+        for n in names(ours) {
+            assert_eq!(
+                std::fs::read(ours.join(&n)).unwrap(),
+                std::fs::read(plugin.join(&n)).unwrap(),
+                "tests/fixtures/compile_check/{n} differs from plugins/playbook-wasm/examples/{n}"
+            );
+        }
     }
 }

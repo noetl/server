@@ -1,0 +1,11 @@
+# Not compilable: `when: .nan` has no JSON form (it would embed as null, an
+# unconditional transition). build.rs must refuse it via the shared parser.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: nonfinite, path: compiled/nonfinite }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: [ { step: end, when: .nan } ]
+  - step: end
+    tool: { kind: noop }

@@ -556,6 +556,116 @@ mod tests {
         assert_eq!(rules(&r), vec!["playbook_parse"], "{r}");
     }
 
+    /// Review r3: a malformed `next` list used to decode positionally into an
+    /// empty router and validate clean; it is now a parse error.
+    #[test]
+    fn a_malformed_next_sequence_is_playbook_parse() {
+        for bad in ["[{}, []]", "[{}]", "[{mode: exclusive}, []]", "[1, 2]"] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert!(
+                rules(&r).contains(&"playbook_parse".to_string()),
+                "{bad}: {r}"
+            );
+        }
+    }
+
+    /// Reviews r9/r10: a target-shaped `next` map (`step` and no `arcs`, with
+    /// or without `spec`, including `spec: null`) used to decode as an empty
+    /// router and validate clean, ending the run without dispatching `end`;
+    /// it is now a parse error that says how to migrate.
+    #[test]
+    fn a_target_shaped_next_map_is_playbook_parse_with_guidance() {
+        for bad in [
+            "{step: end}",
+            "{step: end, when: \"{{ true }}\"}",
+            "{step: end, spec: {mode: exclusive}}",
+            "{step: end, spec: null}",
+        ] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            // `register_verdict` is not pinned: registration only parses with
+            // `parse_on_register`, as for the r3 shapes above.
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert_eq!(rules(&r), vec!["playbook_parse"], "{bad}: {r}");
+            let msg = r["findings"][0]["message"].as_str().unwrap();
+            assert!(msg.contains("next: [{step: end}]"), "{bad}: {r}");
+            assert!(msg.contains("next: {arcs: [{step: end}]}"), "{bad}: {r}");
+        }
+        for good in ["[{step: end}]", "{arcs: [{step: end}]}"] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {good}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{good}: {r}");
+        }
+    }
+
+    /// Review r15: a key or shape the decoder hard-rejects is a parse finding
+    /// only. It must not also show up in `warnings` as an "ignored" key: the
+    /// complex or custom-tagged key directly on a list target, arc or router
+    /// spec (owner decision), and a target-shaped `next` map. Router-level
+    /// keys of any shape, and plain unknown keys on a target, still warn.
+    #[test]
+    fn hard_rejected_next_keys_are_not_also_ignored_warnings() {
+        let next_warnings = |r: &Value| -> Vec<String> {
+            r["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|w| w["path"].as_str())
+                .filter(|p| p.contains(".next"))
+                .map(str::to_owned)
+                .collect()
+        };
+        for bad in [
+            "[{step: end, !custom ext: 1}]",
+            "[{step: end, ? [a, b]: 1}]",
+            "{arcs: [{step: end, !custom ext: 1}]}",
+            "{arcs: [{step: end, ? [a, b]: 1}]}",
+            "{spec: {mode: exclusive, !custom ext: 1}, arcs: [{step: end}]}",
+            "{spec: {mode: exclusive, ? [a, b]: 1}, arcs: [{step: end}]}",
+            "{step: end}",
+            "{step: end, when: \"{{ true }}\", ext: 1}",
+        ] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert_eq!(rules(&r), vec!["playbook_parse"], "{bad}: {r}");
+            assert_eq!(next_warnings(&r), Vec::<String>::new(), "{bad}: {r}");
+        }
+        // Contrasts that stay warnings: router-level complex/tagged keys, and
+        // a plain unknown key on a list target.
+        for (warn, path) in [
+            ("{arcs: [{step: end}], !custom ext: 1}", "next.!custom ext"),
+            ("{arcs: [{step: end}], ? [a, b]: 1}", "next.- a\n- b"),
+            ("[{step: end, ext: 1}]", "next[0].ext"),
+        ] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {warn}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{warn}: {r}");
+            let got = next_warnings(&r);
+            assert_eq!(got.len(), 1, "{warn}: {r}");
+            assert!(got[0].ends_with(path), "{warn}: {got:?}");
+        }
+    }
+
+    /// Review r3: `$schema` is known at the top level, so validate reports no warning.
+    #[test]
+    fn a_top_level_schema_key_does_not_warn() {
+        for url in [
+            "https://noetl.io/schema/playbook.schema.json",
+            "https://noetl.ai/schema/v2/playbook.schema.json",
+        ] {
+            let doc = format!("$schema: {url}\n{GOOD}");
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{r}");
+            assert_eq!(r["warnings"], json!([]), "{url}: {r}");
+        }
+    }
+
     #[test]
     fn unknown_and_gated_kinds_are_named_per_step_and_reject_registration() {
         let doc = GOOD
