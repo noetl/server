@@ -573,6 +573,52 @@ mod tests {
         assert_eq!(w[0]["step"], "start");
     }
 
+    /// A `kind: workbook` step runs the named workbook task's tool, so a
+    /// `workbook[].tool` `retry:` is validated like one on the step: malformed
+    /// shapes and child kinds reject, an append transfer warns, each named
+    /// `workbook.<task>`.
+    #[test]
+    fn workbook_tool_retry_is_validated() {
+        let doc = GOOD.replace(
+            "workflow:\n",
+            "workbook:\n\
+             - name: fetch\n\
+             \x20 tool:\n\
+             \x20   kind: http\n\
+             \x20   url: https://example.invalid\n\
+             \x20   retry: true\n\
+             - name: child\n\
+             \x20 tool:\n\
+             \x20   kind: playbook\n\
+             \x20   path: x/y\n\
+             \x20   retry:\n\
+             \x20     max_attempts: 2\n\
+             - name: load\n\
+             \x20 tool:\n\
+             \x20   kind: transfer\n\
+             \x20   retry:\n\
+             \x20     max_attempts: 2\n\
+             workflow:\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["register_verdict"], "reject", "{r}");
+        let f = r["findings"].as_array().unwrap();
+        let shape = f
+            .iter()
+            .find(|x| x["rule"] == "retry_value")
+            .expect("malformed retry");
+        assert_eq!(shape["step"], "workbook.fetch", "{r}");
+        let child = f
+            .iter()
+            .find(|x| x["rule"] == "retry_on_child_kind")
+            .expect("child kind");
+        assert_eq!(child["step"], "workbook.child", "{r}");
+        let w = r["warnings"].as_array().unwrap();
+        assert_eq!(w.len(), 1, "{r}");
+        assert_eq!(w[0]["rule"], "retry_on_append_transfer");
+        assert_eq!(w[0]["step"], "workbook.load");
+    }
+
     #[test]
     fn inline_secret_material_is_flagged_by_path_never_by_value() {
         let token = format!("ghp_{}", "a".repeat(36));

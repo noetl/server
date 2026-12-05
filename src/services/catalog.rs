@@ -771,6 +771,31 @@ fn collect_one_tool_blocks<'a>(
     }
 }
 
+/// Collect the tool block(s) of every top-level `workbook[].tool`.
+///
+/// A workflow step (or pipeline item) with `kind: workbook` is replaced at execute by
+/// the named workbook task's tool, so a malformed `retry:` there must be refused at
+/// admission like one written on the step itself. Every task is checked, referenced
+/// or not, so the check does not depend on resolving the reference.
+fn collect_workbook_tool_blocks<'a>(
+    yaml: &'a serde_yaml::Value,
+    out: &mut Vec<(String, &'a serde_yaml::Value)>,
+) {
+    let Some(serde_yaml::Value::Sequence(tasks)) = yaml.get("workbook") else {
+        return;
+    };
+    for task in tasks {
+        let Some(tool) = task.get(serde_yaml::Value::from("tool")) else {
+            continue;
+        };
+        let name = task
+            .get(serde_yaml::Value::from("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("<unnamed>");
+        collect_one_tool_blocks(tool, Some(format!("workbook.{name}")), out);
+    }
+}
+
 /// Reject a playbook whose workflow names a tool kind that does not exist
 /// (noetl/ai-meta#256).
 ///
@@ -1004,8 +1029,9 @@ fn retry_slot(key: &str, v: &serde_yaml::Value) -> Option<&'static str> {
     }
 }
 
-/// Every problem with a tool-level `retry:` block in the playbook's workflow
-/// (product-fix plan #8). Same walk as the kind check ([`collect_tool_blocks`]).
+/// Every problem with a tool-level `retry:` block in the playbook's workflow and
+/// top-level `workbook[]` (product-fix plan #8). Same walk as the kind check
+/// ([`collect_tool_blocks`], [`collect_workbook_tool_blocks`]).
 ///
 /// The accept/reject set mirrors noetl-tools `RetryConfig::from_value`:
 /// errors for a `retry:` that is not a mapping (`true`, `false`, an integer, a
@@ -1020,6 +1046,7 @@ pub(crate) fn tool_retry_findings(yaml: &serde_yaml::Value) -> Vec<RetryFinding>
     };
     let mut blocks = Vec::new();
     collect_tool_blocks(workflow, None, &mut blocks);
+    collect_workbook_tool_blocks(yaml, &mut blocks);
     let mut out = Vec::new();
     for (step, block) in blocks {
         let Some(retry) = block.get(serde_yaml::Value::from("retry")) else {
@@ -2555,6 +2582,84 @@ mod tool_retry_validation_tests {
              \x20       kind: python\n\
              \x20       retry:\n\
              \x20         retry_on: [timeout]\n",
+        )
+        .unwrap();
+        assert!(tool_retry_findings(&ok).is_empty());
+        assert!(registration_checks(&ok, "playbook").is_ok());
+    }
+
+    /// Top-level `workbook[].tool` blocks are checked too — a `kind: workbook` step
+    /// is replaced by the task's tool before dispatch — in mapping and pipeline
+    /// form, reported as `workbook.<task>` (or the pipeline item's own label), for
+    /// every rule. Referenced or not, every task is checked.
+    #[test]
+    fn workbook_tool_retry_blocks_are_checked() {
+        let y: serde_yaml::Value = serde_yaml::from_str(
+            "workbook:\n\
+             \x20 - name: fetch\n\
+             \x20   tool:\n\
+             \x20     kind: http\n\
+             \x20     retry:\n\
+             \x20       bogus: 1\n\
+             \x20 - name: child\n\
+             \x20   tool:\n\
+             \x20     kind: playbook\n\
+             \x20     path: x/y\n\
+             \x20     retry:\n\
+             \x20       max_attempts: 2\n\
+             \x20 - name: load\n\
+             \x20   tool:\n\
+             \x20     kind: transfer\n\
+             \x20     retry:\n\
+             \x20       max_attempts: 2\n\
+             \x20 - name: piped\n\
+             \x20   tool:\n\
+             \x20     - inner:\n\
+             \x20         kind: http\n\
+             \x20         retry: true\n\
+             workflow:\n\
+             \x20 - step: start\n\
+             \x20   tool:\n\
+             \x20     kind: workbook\n\
+             \x20     name: fetch\n",
+        )
+        .unwrap();
+        let all = tool_retry_findings(&y);
+        let got: Vec<(&str, &str)> = all.iter().map(|f| (f.step.as_str(), f.rule)).collect();
+        assert_eq!(
+            got,
+            [
+                ("workbook.fetch", "retry_unknown_key"),
+                ("workbook.child", "retry_on_child_kind"),
+                ("workbook.load", "retry_on_append_transfer"),
+                ("inner", "retry_value"),
+            ],
+            "{all:?}"
+        );
+        assert_eq!(all[2].severity, RetrySeverity::Warning);
+        let e = registration_checks(&y, "playbook").unwrap_err().to_string();
+        assert!(
+            e.contains("workbook.fetch") && e.contains("workbook.child") && e.contains("inner"),
+            "{e}"
+        );
+        assert!(
+            !e.contains("workbook.load"),
+            "a warning must not reject: {e}"
+        );
+
+        // A clean workbook task registers.
+        let ok: serde_yaml::Value = serde_yaml::from_str(
+            "workbook:\n\
+             \x20 - name: fetch\n\
+             \x20   tool:\n\
+             \x20     kind: http\n\
+             \x20     retry:\n\
+             \x20       max_attempts: 3\n\
+             workflow:\n\
+             \x20 - step: start\n\
+             \x20   tool:\n\
+             \x20     kind: workbook\n\
+             \x20     name: fetch\n",
         )
         .unwrap();
         assert!(tool_retry_findings(&ok).is_empty());
