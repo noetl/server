@@ -204,8 +204,12 @@ jobs:
           # cargo publish waits for the version to appear in the index itself.
           if cargo publish -p noetl-orchestrate-core; then exit 0; fi
           # ANY publish failure: succeed only if the exact version is now on the
-          # sparse index (a concurrent run won the race). Never trust the error
-          # text. Retries cover the index CDN lag (about a minute).
+          # sparse index (a concurrent run won the race) AND its content is this
+          # checkout's. Never trust the error text. Retries cover the index CDN
+          # lag (about a minute). ⚠ Presence is not proof (server PR #616 review
+          # r2): a concurrent or manual publish, or index lag hiding an earlier
+          # one, can put different source under this version, so the live
+          # branch runs ci/verify-published-core.sh before succeeding.
           echo "::warning::cargo publish failed; re-checking the crates.io sparse index for noetl-orchestrate-core ${VER}"
           INDEX="${RUNNER_TEMP}/noetl-orchestrate-core.recheck"
           for attempt in 1 2 3 4 5 6 7 8 9; do
@@ -220,7 +224,8 @@ jobs:
               exit 1
             fi
             if [[ "${STATE}" == "live" ]]; then
-              echo "noetl-orchestrate-core ${VER} is on crates.io (published by another run); continuing."
+              echo "noetl-orchestrate-core ${VER} is on crates.io (published by another run); verifying it is this source."
+              bash ci/verify-published-core.sh "${VER}"
               exit 0
             fi
             echo "attempt ${attempt}: ${VER} not on the index yet (HTTP ${CODE:-none})"
@@ -444,12 +449,15 @@ jobs:
   # advertises. ⚠ "skipped" is accepted ONLY when there is no image artifact
   # (has_dockerfile false), and then the body omits the image line (server PR
   # #616 review r1): any other skip — a future condition, a mistake — must not
-  # produce a release that advertises a tag nobody pushed.
+  # produce a release that advertises a tag nobody pushed. ⚠ The proof is
+  # affirmative, `== 'false'`, not `!= 'true'` (review r2): an empty or missing
+  # has_dockerfile output (a typo, a dropped output mapping) skips both image
+  # jobs and must BLOCK the release, not ship a crate-only one.
   # Guarded by tests/release_pipeline_guards.rs.
   github-release:
     runs-on: ubuntu-latest
     needs: [verify-version, publish-crate, publish-image, publish-manifest]
-    if: ${{ always() && needs.verify-version.result == 'success' && needs.publish-crate.result == 'success' && (needs.publish-image.result == 'success' || (needs.publish-image.result == 'skipped' && needs.verify-version.outputs.has_dockerfile != 'true')) && (needs.publish-manifest.result == 'success' || (needs.publish-manifest.result == 'skipped' && needs.verify-version.outputs.has_dockerfile != 'true')) }}
+    if: ${{ always() && needs.verify-version.result == 'success' && needs.publish-crate.result == 'success' && (needs.publish-image.result == 'success' || (needs.publish-image.result == 'skipped' && needs.verify-version.outputs.has_dockerfile == 'false')) && (needs.publish-manifest.result == 'success' || (needs.publish-manifest.result == 'skipped' && needs.verify-version.outputs.has_dockerfile == 'false')) }}
     steps:
       - uses: softprops/action-gh-release@v2
         with:

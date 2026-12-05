@@ -672,9 +672,12 @@ fn release_gate_violations(needs: &str, cond: &str) -> Vec<String> {
     // ⚠ #616 r1: a bare `|| result == 'skipped'` accepts ANY skip; a future
     // condition that skips the manifest by mistake would pass. Skipped is only
     // legitimate when there is no Dockerfile.
+    // ⚠ #616 r2: and "no Dockerfile" must be proven affirmatively
+    // (`== 'false'`). `!= 'true'` also holds for an empty/missing output, so a
+    // dropped output mapping would skip both image jobs and still release.
     for j in ["publish-image", "publish-manifest"] {
         let want = format!(
-            "(needs.{j}.result == 'success' || (needs.{j}.result == 'skipped' && needs.verify-version.outputs.has_dockerfile != 'true'))"
+            "(needs.{j}.result == 'success' || (needs.{j}.result == 'skipped' && needs.verify-version.outputs.has_dockerfile == 'false'))"
         );
         if !cond.contains(&want) {
             v.push(format!("the `if:` lacks `{want}`"));
@@ -880,7 +883,7 @@ fn release_gate_fixtures() {
     );
     let skip_without_image = |j: &str| {
         format!(
-            "(needs.{j}.result == 'success' || (needs.{j}.result == 'skipped' && needs.verify-version.outputs.has_dockerfile != 'true'))"
+            "(needs.{j}.result == 'success' || (needs.{j}.result == 'skipped' && needs.verify-version.outputs.has_dockerfile == 'false'))"
         )
     };
     let good = format!(
@@ -899,6 +902,15 @@ fn release_gate_fixtures() {
         "(needs.publish-manifest.result == 'success' || needs.publish-manifest.result == 'skipped')",
     );
     assert_eq!(release_gate_violations(needs, &loose).len(), 1);
+    // Mutation (#616 r1 shape, rejected in r2): the negative `!= 'true'` test,
+    // which an empty/missing output also satisfies.
+    let negative = good.replace("has_dockerfile == 'false'", "has_dockerfile != 'true'");
+    assert_eq!(
+        release_gate_violations(needs, &negative).len(),
+        2,
+        "{:?}",
+        release_gate_violations(needs, &negative)
+    );
     assert_eq!(
         release_gate_violations(
             "needs: [verify-version, publish-crate, publish-image]",
@@ -907,6 +919,301 @@ fn release_gate_fixtures() {
         .len(),
         1
     );
+}
+
+/// A minimal evaluator for the GitHub Actions expression subset the release
+/// gate uses: `always()`, `&&`, `||`, parentheses, `==` / `!=` between
+/// context paths and `'string'` literals. A context path not in `ctx`
+/// evaluates to `''`, as a missing job output does on GitHub. Comparison is
+/// case-insensitive, like GitHub's. Panics on anything else, so a gate that
+/// grows new syntax fails loudly here instead of being mis-evaluated.
+fn eval_gate(cond: &str, ctx: &[(&str, &str)]) -> bool {
+    #[derive(Debug, Clone, PartialEq)]
+    enum Tok {
+        LParen,
+        RParen,
+        And,
+        Or,
+        Eq,
+        Ne,
+        Str(String),
+        Path(String),
+    }
+    let expr = cond
+        .trim()
+        .trim_start_matches("if:")
+        .trim()
+        .strip_prefix("${{")
+        .and_then(|e| e.strip_suffix("}}"))
+        .unwrap_or_else(|| panic!("not a ${{{{ }}}} expression: {cond}"));
+    let mut toks = Vec::new();
+    let b = expr.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        let two = expr.get(i..i + 2).unwrap_or("");
+        match c {
+            ' ' => i += 1,
+            '(' => {
+                toks.push(Tok::LParen);
+                i += 1
+            }
+            ')' => {
+                toks.push(Tok::RParen);
+                i += 1
+            }
+            '\'' => {
+                let end = expr[i + 1..].find('\'').expect("unterminated string") + i + 1;
+                toks.push(Tok::Str(expr[i + 1..end].to_string()));
+                i = end + 1;
+            }
+            _ if two == "&&" => {
+                toks.push(Tok::And);
+                i += 2
+            }
+            _ if two == "||" => {
+                toks.push(Tok::Or);
+                i += 2
+            }
+            _ if two == "==" => {
+                toks.push(Tok::Eq);
+                i += 2
+            }
+            _ if two == "!=" => {
+                toks.push(Tok::Ne);
+                i += 2
+            }
+            _ if c.is_ascii_alphabetic() => {
+                let end = expr[i..]
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || "._-".contains(ch)))
+                    .map_or(expr.len(), |n| n + i);
+                let word = &expr[i..end];
+                if word == "always" && expr[end..].starts_with("()") {
+                    toks.push(Tok::Str("true".into()));
+                    i = end + 2;
+                } else {
+                    toks.push(Tok::Path(word.to_string()));
+                    i = end;
+                }
+            }
+            _ => panic!("eval_gate: unsupported syntax at `{}`", &expr[i..]),
+        }
+    }
+    struct P<'a> {
+        t: Vec<Tok>,
+        at: usize,
+        ctx: &'a [(&'a str, &'a str)],
+    }
+    impl P<'_> {
+        fn peek(&self) -> Option<&Tok> {
+            self.t.get(self.at)
+        }
+        fn or(&mut self) -> bool {
+            let mut v = self.and();
+            while self.peek() == Some(&Tok::Or) {
+                self.at += 1;
+                let r = self.and();
+                v = v || r;
+            }
+            v
+        }
+        fn and(&mut self) -> bool {
+            let mut v = self.cmp();
+            while self.peek() == Some(&Tok::And) {
+                self.at += 1;
+                let r = self.cmp();
+                v = v && r;
+            }
+            v
+        }
+        fn cmp(&mut self) -> bool {
+            if self.peek() == Some(&Tok::LParen) {
+                self.at += 1;
+                let v = self.or();
+                assert_eq!(self.peek(), Some(&Tok::RParen), "unbalanced parentheses");
+                self.at += 1;
+                return v;
+            }
+            let l = self.value();
+            match self.peek().cloned() {
+                Some(op @ (Tok::Eq | Tok::Ne)) => {
+                    self.at += 1;
+                    let r = self.value();
+                    (l.eq_ignore_ascii_case(&r)) == (op == Tok::Eq)
+                }
+                _ => !l.is_empty() && l != "false",
+            }
+        }
+        fn value(&mut self) -> String {
+            let t = self.t.get(self.at).cloned().expect("unexpected end");
+            self.at += 1;
+            match t {
+                Tok::Str(s) => s,
+                Tok::Path(p) => self
+                    .ctx
+                    .iter()
+                    .find(|(k, _)| *k == p)
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default(),
+                other => panic!("eval_gate: expected a value, got {other:?}"),
+            }
+        }
+    }
+    let mut p = P {
+        t: toks,
+        at: 0,
+        ctx,
+    };
+    let v = p.or();
+    assert_eq!(p.at, p.t.len(), "trailing tokens in `{expr}`");
+    v
+}
+
+/// ⚠ #616 r2, evaluated on the REAL `github-release` condition: the release
+/// runs when everything succeeded, or when the image jobs were skipped AND
+/// has_dockerfile is affirmatively 'false'. An empty or missing output with the
+/// image jobs skipped must block it.
+#[test]
+fn release_gate_semantics() {
+    let jobs = release_jobs();
+    let rel = &jobs
+        .iter()
+        .find(|(j, _)| j == "github-release")
+        .expect("no github-release job")
+        .1;
+    let cond = rel
+        .lines()
+        .find(|l| l.starts_with("    if:") && !l.starts_with("     "))
+        .expect("github-release has no `if:`");
+    let run = |crate_r: &str, image: &str, manifest: &str, dockerfile: Option<&str>| {
+        let mut ctx = vec![
+            ("needs.verify-version.result", "success"),
+            ("needs.publish-crate.result", crate_r),
+            ("needs.publish-image.result", image),
+            ("needs.publish-manifest.result", manifest),
+        ];
+        if let Some(d) = dockerfile {
+            ctx.push(("needs.verify-version.outputs.has_dockerfile", d));
+        }
+        eval_gate(cond, &ctx)
+    };
+    // Releases.
+    assert!(run("success", "success", "success", Some("true")));
+    assert!(run("success", "skipped", "skipped", Some("false")));
+    // Blocked: no affirmative no-image proof.
+    assert!(
+        !run("success", "skipped", "skipped", Some("")),
+        "an EMPTY has_dockerfile output with skipped image jobs released"
+    );
+    assert!(
+        !run("success", "skipped", "skipped", None),
+        "a MISSING has_dockerfile output with skipped image jobs released"
+    );
+    assert!(!run("success", "skipped", "skipped", Some("true")));
+    assert!(!run("success", "success", "skipped", Some("true")));
+    // Blocked: any failure.
+    assert!(!run("failure", "success", "success", Some("true")));
+    assert!(!run("success", "failure", "skipped", Some("true")));
+    assert!(!run("success", "success", "failure", Some("true")));
+    assert!(!run("success", "failure", "skipped", Some("false")));
+
+    // The evaluator itself distinguishes the r1 shape: `!= 'true'` releases on
+    // an empty output, which is exactly the hole r2 closed.
+    let r1 = cond.replace("has_dockerfile == 'false'", "has_dockerfile != 'true'");
+    let ctx = [
+        ("needs.verify-version.result", "success"),
+        ("needs.publish-crate.result", "success"),
+        ("needs.publish-image.result", "skipped"),
+        ("needs.publish-manifest.result", "skipped"),
+    ];
+    assert!(
+        eval_gate(&r1, &ctx),
+        "evaluator does not model a missing output as ''"
+    );
+    assert!(!eval_gate(cond, &ctx));
+}
+
+/// The publish step's recovery after a failed `cargo publish`: when the
+/// re-check finds the exact version live, the branch must run
+/// ci/verify-published-core.sh on it, unguarded, BEFORE `exit 0` (#616 r2:
+/// presence is not proof of content). Returns what is wrong (empty = OK).
+fn publish_recovery_violations(step: &str) -> Vec<String> {
+    let raw: Vec<&str> = step
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let Some(start) = raw
+        .iter()
+        .position(|l| *l == r#"if [[ "${STATE}" == "live" ]]; then"#)
+    else {
+        return vec!["no multi-line `live` branch after the re-check".to_string()];
+    };
+    let Some(len) = raw[start..].iter().position(|l| *l == "fi") else {
+        return vec!["the `live` branch is not closed".to_string()];
+    };
+    let branch = &raw[start + 1..start + len];
+    let verify = r#"bash ci/verify-published-core.sh "${VER}""#;
+    let mut v = Vec::new();
+    match (
+        branch.iter().position(|l| *l == verify),
+        branch.iter().position(|l| l.contains("exit 0")),
+    ) {
+        (Some(a), Some(b)) if a < b => {}
+        (Some(_), Some(_)) => v.push("the content check runs after `exit 0`".to_string()),
+        (None, _) => v.push(format!(
+            "the `live` recovery succeeds on presence alone (no exact `{verify}` line): {branch:?}"
+        )),
+        (_, None) => v.push("the `live` branch never exits 0".to_string()),
+    }
+    if raw.iter().any(|l| l.starts_with("continue-on-error:")) {
+        v.push("the publish step is continue-on-error".to_string());
+    }
+    v
+}
+
+#[test]
+fn publish_recovery_fixtures() {
+    let good = r#"
+        run: |
+          if cargo publish -p noetl-orchestrate-core; then exit 0; fi
+          for attempt in 1 2 3; do
+            if [[ "${STATE}" == "live" ]]; then
+              echo "on crates.io; verifying"
+              bash ci/verify-published-core.sh "${VER}"
+              exit 0
+            fi
+          done
+          exit 1
+"#;
+    assert!(
+        publish_recovery_violations(good).is_empty(),
+        "{:?}",
+        publish_recovery_violations(good)
+    );
+    // The r1 shape: presence-only recovery.
+    let presence_only = good.replace(
+        "              bash ci/verify-published-core.sh \"${VER}\"\n",
+        "",
+    );
+    assert_eq!(publish_recovery_violations(&presence_only).len(), 1);
+    // Verification swallowed, or after the success exit, or a one-line branch.
+    let swallowed = good.replace(
+        r#"verify-published-core.sh "${VER}""#,
+        r#"verify-published-core.sh "${VER}" || true"#,
+    );
+    assert_eq!(publish_recovery_violations(&swallowed).len(), 1);
+    let late = good.replace(
+        "              bash ci/verify-published-core.sh \"${VER}\"\n              exit 0\n",
+        "              exit 0\n              bash ci/verify-published-core.sh \"${VER}\"\n",
+    );
+    assert_eq!(publish_recovery_violations(&late).len(), 1);
+    let one_line = r#"
+          if [[ "${STATE}" == "live" ]]; then exit 0; fi
+"#;
+    assert_eq!(publish_recovery_violations(one_line).len(), 1);
+    let coe = format!("        continue-on-error: true\n{good}");
+    assert_eq!(publish_recovery_violations(&coe).len(), 1);
 }
 
 #[test]
@@ -1307,6 +1614,10 @@ fn github_release_waits_for_the_core_publish() {
             Some("exit 1"),
             "the publish step must end in `exit 1` (version not found after a failed publish)"
         );
+        // ...and finding it is not enough: its content must be this checkout's
+        // (#616 r2).
+        let bad = publish_recovery_violations(s);
+        assert!(bad.is_empty(), "publish-crate recovery: {bad:?}");
     }
 
     // 3. The crates.io token is step-scoped: never in a job- or workflow-level
