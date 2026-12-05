@@ -572,6 +572,30 @@ mod tests {
         }
     }
 
+    /// Review r9: a target-shaped `next` map (`step`, no `arcs`/`spec`) used to
+    /// decode as an empty router and validate clean, ending the run without
+    /// dispatching `end`; it is now a parse error that says how to migrate.
+    #[test]
+    fn a_target_shaped_next_map_is_playbook_parse_with_guidance() {
+        for bad in ["{step: end}", "{step: end, when: \"{{ true }}\"}"] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            // `register_verdict` is not pinned: registration only parses with
+            // `parse_on_register`, as for the r3 shapes above.
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert_eq!(rules(&r), vec!["playbook_parse"], "{bad}: {r}");
+            let msg = r["findings"][0]["message"].as_str().unwrap();
+            assert!(msg.contains("next: [{step: end}]"), "{bad}: {r}");
+            assert!(msg.contains("next: {arcs: [{step: end}]}"), "{bad}: {r}");
+        }
+        for good in ["[{step: end}]", "{arcs: [{step: end}]}"] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {good}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{good}: {r}");
+        }
+    }
+
     /// Review r3: `$schema` is known at the top level, so validate reports no warning.
     #[test]
     fn a_top_level_schema_key_does_not_warn() {

@@ -1434,6 +1434,71 @@ workflow:
         }
     }
 
+    /// Review r9: a map shaped like a single target (`step`, and neither
+    /// `arcs` nor `spec`) used to decode as a router with no arcs, which
+    /// validates clean and ends the run without dispatching `end` (origin/main
+    /// at 0.2.0 does the same). It is now a parse error with migration
+    /// guidance, on the playbook path and on a direct decode.
+    #[test]
+    fn target_shaped_next_maps_are_errors_not_empty_routers() {
+        for bad in [
+            "{step: end}",
+            "{step: end, when: \"{{ true }}\"}",
+            "{step: end, args: {a: 1}}",
+            "{step: end, ext: 1}",
+            "{step: [end]}",
+            "{step: null}",
+        ] {
+            let yaml = doc(&format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {bad}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ));
+            for res in [
+                parse_playbook(&yaml),
+                parse_playbook_with(&yaml, &ParseOptions::default()).map(|p| p.playbook),
+            ] {
+                match res {
+                    Err(ParseError::Parse(m)) => {
+                        assert!(
+                            m.contains("`next` is a map with `step` but no `arcs`"),
+                            "{bad}: {m}"
+                        );
+                        assert!(m.contains("next: [{step: end}]"), "{bad}: {m}");
+                        assert!(m.contains("next: {arcs: [{step: end}]}"), "{bad}: {m}");
+                    }
+                    other => panic!("next: {bad} must be a parse error, got {other:?}"),
+                }
+            }
+            let err = serde_yaml::from_str::<NextSpec>(bad).expect_err(bad);
+            assert!(err.to_string().contains("no `arcs`"), "{bad}: {err}");
+        }
+        // A router that has `arcs` or `spec` is not target-shaped: a stray
+        // `step` beside it stays an unknown key (a warning), as before.
+        for ok in [
+            "{step: end, arcs: [{step: end}]}",
+            "{step: end, spec: {mode: exclusive}, arcs: [{step: end}]}",
+        ] {
+            let yaml = doc(&format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {ok}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ));
+            let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect(ok);
+            assert!(
+                parsed
+                    .warnings
+                    .iter()
+                    .any(|w| w.path == "workflow[0].next.step"),
+                "{ok}: {:#?}",
+                parsed.warnings
+            );
+        }
+        // The list and router spellings the message recommends both parse.
+        for good in ["[{step: end}]", "{arcs: [{step: end}]}"] {
+            let yaml = doc(&format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {good}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ));
+            parse_playbook(&yaml).expect(good);
+        }
+    }
+
     /// Every valid `next` form still decodes to its variant after the
     /// shape-dispatching `Deserialize` (and an empty list is still `Targets`).
     #[test]

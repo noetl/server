@@ -1022,6 +1022,15 @@ mod next_spec_de {
     /// `next` values keep their established wording.
     pub(super) const NO_MATCH: &str = "data did not match any variant of untagged enum NextSpec";
 
+    /// A `next` map shaped like a single target (`next: {step: end}`): it has
+    /// `step` but neither `arcs` nor `spec`. Decoded as a router it would have
+    /// no arcs and end the run without dispatching anything (review r9), so it
+    /// is refused with migration guidance, like the malformed lists of r3.
+    pub(super) const TARGET_SHAPED_MAP: &str = "`next` is a map with `step` but no `arcs`: \
+        a map is a router, and a router without `arcs` dispatches nothing and ends the run. \
+        Write a single target as a list, `next: [{step: end}]`, \
+        or as a router, `next: {arcs: [{step: end}]}`";
+
     fn no_match<E: de::Error>() -> E {
         E::custom(NO_MATCH)
     }
@@ -1064,12 +1073,19 @@ mod next_spec_de {
 
         // A map is a router. `spec` and `arcs` may each appear once (as the
         // derived struct decoder enforced); every other key, whatever its type
-        // or value, is skipped (it only warns, see `parse`).
+        // or value, is skipped (it only warns, see `parse`), except that a map
+        // with `step` and neither `arcs` nor `spec` is target-shaped and refused
+        // (see `TARGET_SHAPED_MAP`).
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NextSpec, A::Error> {
             let mut spec: Option<Option<NextRouterSpec>> = None;
             let mut arcs: Option<Vec<NextArc>> = None;
+            let mut has_step = false;
             while let Some(key) = map.next_key::<RouterKey>()? {
                 match key {
+                    RouterKey::Step => {
+                        has_step = true;
+                        map.next_value::<IgnoredAny>()?;
+                    }
                     RouterKey::Spec => {
                         if spec.is_some() {
                             return Err(no_match());
@@ -1086,6 +1102,9 @@ mod next_spec_de {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
+            }
+            if has_step && arcs.is_none() && spec.is_none() {
+                return Err(de::Error::custom(TARGET_SHAPED_MAP));
             }
             Ok(NextSpec::Router(NextRouter {
                 spec: spec.flatten(),
@@ -1123,11 +1142,13 @@ mod next_spec_de {
         }
     }
 
-    /// A router-level key: `spec`, `arcs`, or anything else (any type,
-    /// including a complex or tagged key), which is consumed and skipped.
+    /// A router-level key: `spec`, `arcs`, `step` (only noted, to refuse a
+    /// target-shaped map), or anything else (any type, including a complex or
+    /// tagged key), which is consumed and skipped.
     enum RouterKey {
         Spec,
         Arcs,
+        Step,
         Other,
     }
 
@@ -1143,6 +1164,7 @@ mod next_spec_de {
                     Ok(match s {
                         "spec" => RouterKey::Spec,
                         "arcs" => RouterKey::Arcs,
+                        "step" => RouterKey::Step,
                         _ => RouterKey::Other,
                     })
                 }
@@ -1279,10 +1301,17 @@ impl<'de> Deserialize<'de> for NextSpec {
         D: serde::Deserializer<'de>,
     {
         // Every failure (wrong shape, duplicate `spec`/`arcs`, a bad target
-        // or arc) reports the established untagged-enum text.
+        // or arc) reports the established untagged-enum text, except the
+        // target-shaped map, which keeps its migration guidance (review r9).
         deserializer
             .deserialize_any(next_spec_de::NextSpecVisitor)
-            .map_err(|_| serde::de::Error::custom(next_spec_de::NO_MATCH))
+            .map_err(|e| {
+                if e.to_string().contains(next_spec_de::TARGET_SHAPED_MAP) {
+                    serde::de::Error::custom(next_spec_de::TARGET_SHAPED_MAP)
+                } else {
+                    serde::de::Error::custom(next_spec_de::NO_MATCH)
+                }
+            })
     }
 }
 
