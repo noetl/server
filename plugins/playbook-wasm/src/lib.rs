@@ -450,10 +450,17 @@ mod tests {
         for present in ["parse_json", "to_json", "contains", "contains_any", "sha256_hex", "len"] {
             assert!(registered(present), "probe cannot see registered `{present}`");
         }
-        // `timestamp` is rhai's own clock: native test builds have it, the wasm32
-        // build removes it (`no_time`), and the purity gate refuses it either way.
-        for f in noetl_rhai_pure::HOST_ONLY_FUNCTIONS.iter().filter(|f| **f != "timestamp") {
+        // `timestamp` and `sleep` are NOT worker host functions: they are rhai's own
+        // builtins (its time package and its core package), so the engine has them
+        // on native builds (the wasm32 build also drops `timestamp`, `no_time`).
+        // The compiled module has no imports, so neither can reach a clock or block
+        // on wasm32; the build-time gate is what keeps them out of a playbook.
+        const RHAI_BUILTINS: [&str; 2] = ["timestamp", "sleep"];
+        for f in noetl_rhai_pure::HOST_ONLY_FUNCTIONS.iter().filter(|f| !RHAI_BUILTINS.contains(f)) {
             assert!(!registered(f), "host-only `{f}` is registered in the compiled engine");
+        }
+        for f in RHAI_BUILTINS {
+            assert!(noetl_rhai_pure::scan(&format!("let x = 1;\n{f}(1)")).is_err(), "the purity scan must refuse rhai's own `{f}`");
         }
     }
 
