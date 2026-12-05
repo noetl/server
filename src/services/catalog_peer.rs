@@ -853,6 +853,7 @@ pub async fn import(
 ) -> AppResult<(i64, i16)> {
     let (yaml, _, kind) = crate::services::catalog::registration_identity(content, "Playbook")?;
     crate::services::catalog::registration_checks(&yaml, &kind)?;
+    let _ = crate::services::catalog::warn_inert_tool_eval(local_path, &kind, &yaml);
     if kind.eq_ignore_ascii_case("credential") {
         return Err(AppError::Validation(
             "credential resources are never imported".into(),
