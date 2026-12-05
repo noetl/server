@@ -400,13 +400,26 @@ mod wiring {
         // two-link chain, and BOTH links are asserted: the scan is inside
         // `registration_checks`, and `register` calls `registration_checks` before the
         // version/write step begins.
-        let checks_at = SRC
+        // `registration_checks` reads the retired-kind escape hatch and delegates to
+        // `registration_checks_with`, which holds the checks.
+        let wrapper_at = SRC
             .find("pub(crate) fn registration_checks(")
             .expect("registration_checks exists");
+        let wrapper_end = wrapper_at
+            + SRC[wrapper_at..]
+                .find("\n}\n")
+                .expect("registration_checks has a body");
+        assert!(
+            SRC[wrapper_at..wrapper_end].contains("registration_checks_with(yaml, kind,"),
+            "registration_checks must delegate to registration_checks_with"
+        );
+        let checks_at = SRC
+            .find("pub(crate) fn registration_checks_with(")
+            .expect("registration_checks_with exists");
         let checks_end = checks_at
             + SRC[checks_at..]
                 .find("\n}\n")
-                .expect("registration_checks has a body");
+                .expect("registration_checks_with has a body");
         let scan_at = SRC
             .find("secret_material::scan(")
             .expect("the scan call exists");

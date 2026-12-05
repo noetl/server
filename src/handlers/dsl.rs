@@ -228,6 +228,16 @@ fn validate_input(headers: &HeaderMap, body: &[u8]) -> Result<String, String> {
 ///   today (it runs at execute): a document can register and still be
 ///   unexecutable, and the validator says so.
 pub fn validate_document(kb: &DslKb, content: &str) -> Value {
+    validate_document_with(
+        kb,
+        content,
+        crate::services::catalog::retired_tool_kinds_allowed(),
+    )
+}
+
+/// [`validate_document`] with the retired-kind escape hatch passed in, so tests
+/// never touch the process environment.
+fn validate_document_with(kb: &DslKb, content: &str, allow_retired: bool) -> Value {
     use crate::services::catalog as cat;
     let mut findings: Vec<Value> = Vec::new();
 
@@ -242,7 +252,7 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
             ("reject", None, None)
         }
         Ok((yaml, path, kind)) => {
-            let verdict = match cat::registration_checks(&yaml, &kind) {
+            let verdict = match cat::registration_checks_with(&yaml, &kind, allow_retired) {
                 Ok(()) => "accept",
                 Err(_) => "reject",
             };
@@ -251,7 +261,7 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
                     findings.push(finding("subscription_spec", e.to_string(), None, None));
                 }
             }
-            for o in cat::tool_kind_offenders(&yaml) {
+            for o in cat::tool_kind_offenders_with(&yaml, allow_retired) {
                 // Gated and retired messages are the registration error's, verbatim.
                 let (rule, msg) = match o.refusal {
                     cat::ToolKindRefusal::Gated(_) => ("gated_tool_kind", o.message),
@@ -526,12 +536,8 @@ mod tests {
     /// escape hatch named, and registration would refuse it.
     #[test]
     fn retired_kinds_are_named_per_step_and_reject_registration() {
-        if crate::services::catalog::retired_tool_kinds_allowed() {
-            eprintln!("skipping: NOETL_TOOL_KIND_ALLOW_RETIRED is set in this test environment");
-            return;
-        }
         let doc = GOOD.replace("kind: python\n    code: \"result = 1\"", "kind: iterator");
-        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        let r = validate_document_with(kb(ToolKindGates::OFF), &doc, false);
         assert_eq!(r["register_verdict"], "reject", "{r}");
         let f = r["findings"].as_array().unwrap();
         let retired = f
@@ -544,6 +550,76 @@ mod tests {
             msg,
             "step 'start' uses tool kind 'iterator', which no worker executes (retired); \
              use `loop:` on the step. NOETL_TOOL_KIND_ALLOW_RETIRED=true accepts it."
+        );
+    }
+
+    /// product-fix plan #7: retired kinds hidden in a nested (label-as-key) pipeline
+    /// item or in a top-level `workbook[].tool` reached through `kind: workbook` are
+    /// findings too, and the register verdict agrees; the escape hatch admits them.
+    #[test]
+    fn retired_kinds_in_nested_pipelines_and_workbook_tools_are_findings() {
+        let nested = GOOD.replace(
+            "  tool:\n    kind: python\n    code: \"result = 1\"",
+            "  tool:\n  - fetch:\n      kind: gcs\n  - shape:\n      kind: python\n      code: \"result = 1\"",
+        );
+        let workbook = GOOD
+            .replace(
+                "workflow:\n",
+                "workbook:\n- name: load\n  tool:\n    kind: gateway\nworkflow:\n",
+            )
+            .replace(
+                "kind: python\n    code: \"result = 1\"",
+                "kind: workbook\n    name: load",
+            );
+        let workbook_item = GOOD
+            .replace(
+                "workflow:\n",
+                "workbook:\n- name: load\n  tool:\n    kind: snowflake_transfer\nworkflow:\n",
+            )
+            .replace(
+                "  tool:\n    kind: python\n    code: \"result = 1\"",
+                "  tool:\n  - name: load\n    kind: workbook",
+            );
+        for (doc, step, kind) in [
+            (&nested, "fetch", "gcs"),
+            (&workbook, "workbook.load", "gateway"),
+            (&workbook_item, "workbook.load", "snowflake_transfer"),
+        ] {
+            let r = validate_document_with(kb(ToolKindGates::OFF), doc, false);
+            assert_eq!(r["register_verdict"], "reject", "{kind}: {r}");
+            let f = r["findings"].as_array().unwrap();
+            let retired: Vec<&Value> = f
+                .iter()
+                .filter(|x| x["rule"] == "retired_tool_kind")
+                .collect();
+            assert_eq!(retired.len(), 1, "{kind}: {r}");
+            assert_eq!(retired[0]["step"], step, "{kind}");
+            let msg = retired[0]["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&format!("tool kind '{kind}'"))
+                    && msg.contains("NOETL_TOOL_KIND_ALLOW_RETIRED=true"),
+                "{msg}"
+            );
+
+            let r = validate_document_with(kb(ToolKindGates::OFF), doc, true);
+            assert_eq!(r["register_verdict"], "accept", "{kind}: {r}");
+            assert!(!rules(&r).iter().any(|x| x == "retired_tool_kind"), "{r}");
+        }
+        // gcs and gateway name no replacement: there is no admissible one.
+        let r = validate_document_with(kb(ToolKindGates::OFF), &nested, false);
+        let msg = r["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["rule"] == "retired_tool_kind")
+            .unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("no direct replacement"), "{msg}");
+        assert!(
+            !msg.contains("provider") && !msg.contains("output.store"),
+            "{msg}"
         );
     }
 

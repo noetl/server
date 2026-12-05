@@ -372,10 +372,12 @@ impl ToolKind {
             ToolKind::Playbooks => Some("use `kind: playbook`"),
             ToolKind::Secrets => Some("use a `keychain:` entry"),
             ToolKind::SnowflakeTransfer => Some("use `kind: transfer`"),
-            // Not `kind: provider` (a noetl-tools tool, but not a kind this server
-            // admits) nor `output.store` (not in the grammar): name kinds that register.
-            ToolKind::Gcs => Some("use `kind: python` or `kind: duckdb` over `gs://` paths"),
-            ToolKind::Gateway => Some("use `kind: http`"),
+            // No honest one-line replacement exists for these two. `kind: provider`
+            // is a noetl-tools tool but not a kind this server admits, and
+            // `output.store` is dropped by the server, so neither is recommended.
+            ToolKind::Gcs | ToolKind::Gateway => {
+                Some("no worker implements it; no direct replacement")
+            }
             _ => None,
         }
     }

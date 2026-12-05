@@ -224,14 +224,14 @@
       "enabled": false,
       "gated": false,
       "name": "gateway",
-      "replacement": "use `kind: http`",
+      "replacement": "no worker implements it; no direct replacement",
       "retired": true
     },
     {
       "enabled": false,
       "gated": false,
       "name": "gcs",
-      "replacement": "use `kind: python` or `kind: duckdb` over `gs://` paths",
+      "replacement": "no worker implements it; no direct replacement",
       "retired": true
     },
     {

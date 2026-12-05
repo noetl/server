@@ -526,6 +526,16 @@ pub(crate) fn registration_identity(
 /// The registration-time checks, in registration order, first failure wins —
 /// exactly what [`CatalogService::register`] enforces before it inserts.
 pub(crate) fn registration_checks(yaml: &serde_yaml::Value, kind: &str) -> AppResult<()> {
+    registration_checks_with(yaml, kind, retired_tool_kinds_allowed())
+}
+
+/// [`registration_checks`] with the retired-kind escape hatch passed in, so the DSL
+/// validator and tests can run the same checks without touching the environment.
+pub(crate) fn registration_checks_with(
+    yaml: &serde_yaml::Value,
+    kind: &str,
+    allow_retired: bool,
+) -> AppResult<()> {
     // A `kind: Subscription` entry is a first-class catalog type
     // (noetl/ai-meta#90 Phase 2) — it is never dispatched as a step
     // DAG, so it is validated against the source/mode/dispatch schema
@@ -547,7 +557,7 @@ pub(crate) fn registration_checks(yaml: &serde_yaml::Value, kind: &str) -> AppRe
     //
     // The failure now lands on the author at registration instead of on a
     // user at invocation.
-    validate_tool_kinds(yaml)?;
+    validate_tool_kinds_with(yaml, allow_retired)?;
 
     // noetl/ai-meta#455 P5 — a catalog entry names a secret by REFERENCE; the material
     // lives in the keychain. Refuse inline material here because registration is the
@@ -676,39 +686,7 @@ fn collect_tool_kinds(
                 // nothing to validate, so an unknown kind registered cleanly and
                 // failed when the step ran — the precise failure noetl/ai-meta#256
                 // exists to prevent. noetl/ai-meta#432.
-                match tool {
-                    serde_yaml::Value::Sequence(items) => {
-                        for item in items {
-                            if let Some(k) = item
-                                .get(serde_yaml::Value::from("kind"))
-                                .and_then(|v| v.as_str())
-                            {
-                                // Prefer the tool item's own `name`: a step with
-                                // several tools would otherwise report every kind
-                                // against the step name, and the error message would
-                                // not say which tool was wrong.
-                                let label = item
-                                    .get(serde_yaml::Value::from("name"))
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string)
-                                    .or_else(|| here.clone())
-                                    .unwrap_or_else(|| "<unnamed>".into());
-                                out.push((label, k.to_string()));
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(k) = tool
-                            .get(serde_yaml::Value::from("kind"))
-                            .and_then(|v| v.as_str())
-                        {
-                            out.push((
-                                here.clone().unwrap_or_else(|| "<unnamed>".into()),
-                                k.to_string(),
-                            ));
-                        }
-                    }
-                }
+                collect_tool_block_kinds(tool, here.clone(), out);
             }
             for (_k, v) in map {
                 collect_tool_kinds(v, here.clone(), out);
@@ -720,6 +698,77 @@ fn collect_tool_kinds(
             }
         }
         _ => {}
+    }
+}
+
+/// Collect the kind(s) of one `tool:` block, in every shape the DSL accepts
+/// (`ToolDefinition` / `PipelineItem` in orchestrate-core):
+///
+/// - mapping form: `tool: { kind: python, ... }`;
+/// - flat pipeline item: `tool: [ { name: a, kind: python, ... } ]`;
+/// - nested (label-as-key) pipeline item: `tool: [ { a: { kind: python, ... } } ]`.
+///
+/// A pipeline item is labelled by its own name (flat `name`, or the nested key), so a
+/// step with several tools says which one is wrong.
+fn collect_tool_block_kinds(
+    tool: &serde_yaml::Value,
+    here: Option<String>,
+    out: &mut Vec<(String, String)>,
+) {
+    let kind_of = |v: &serde_yaml::Value| {
+        v.get(serde_yaml::Value::from("kind"))
+            .and_then(|k| k.as_str())
+            .map(str::to_string)
+    };
+    let fallback = || here.clone().unwrap_or_else(|| "<unnamed>".into());
+    match tool {
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                if let Some(k) = kind_of(item) {
+                    let label = item
+                        .get(serde_yaml::Value::from("name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(fallback);
+                    out.push((label, k));
+                } else if let serde_yaml::Value::Mapping(m) = item {
+                    // Nested form: no top-level `kind`, every value is a labelled spec.
+                    for (label, spec) in m {
+                        if let Some(k) = kind_of(spec) {
+                            let label = label.as_str().map(str::to_string).unwrap_or_else(fallback);
+                            out.push((label, k));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(k) = kind_of(tool) {
+                out.push((fallback(), k));
+            }
+        }
+    }
+}
+
+/// Collect the kind of every top-level `workbook[].tool`.
+///
+/// A workflow step (or pipeline item) with `kind: workbook` is replaced at execute by
+/// the named workbook task's tool, so a retired or unknown kind there must be refused
+/// at admission like one written on the step itself. Every task is checked, referenced
+/// or not, so the check does not depend on resolving the reference.
+fn collect_workbook_tool_kinds(yaml: &serde_yaml::Value, out: &mut Vec<(String, String)>) {
+    let Some(serde_yaml::Value::Sequence(tasks)) = yaml.get("workbook") else {
+        return;
+    };
+    for task in tasks {
+        let Some(tool) = task.get(serde_yaml::Value::from("tool")) else {
+            continue;
+        };
+        let name = task
+            .get(serde_yaml::Value::from("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("<unnamed>");
+        collect_tool_block_kinds(tool, Some(format!("workbook.{name}")), out);
     }
 }
 
@@ -752,8 +801,9 @@ pub(crate) struct ToolKindOffender {
     pub message: String,
 }
 
-/// Every refused `tool.kind` in `yaml`'s workflow, one per (step, kind), in walk
-/// order. The single source for both [`validate_tool_kinds`] and the DSL
+/// Every refused `tool.kind` in `yaml`'s workflow and top-level `workbook[]`, one
+/// per (step, kind), in walk order. The single source for both
+/// [`validate_tool_kinds_with`] and the DSL
 /// validator, so the two cannot disagree on what is refused or how it is worded.
 /// Gated and retired messages come from `ToolKind::admission_error`.
 fn collect_tool_kind_offenders(
@@ -767,6 +817,7 @@ fn collect_tool_kind_offenders(
     let gates = ToolKindGates::current();
     let mut found = Vec::new();
     collect_tool_kinds(workflow, None, &mut found);
+    collect_workbook_tool_kinds(yaml, &mut found);
     let mut out: Vec<ToolKindOffender> = found
         .into_iter()
         .filter_map(|(step, k)| {
@@ -805,12 +856,9 @@ fn collect_tool_kind_offenders(
 /// the valid set. `ToolKind::parse_ungated` uses serde as the oracle, so this
 /// cannot drift from the enum the executor actually deserialises against — a
 /// second hand-written list would be a second chance to disagree.
-fn validate_tool_kinds(yaml: &serde_yaml::Value) -> AppResult<()> {
-    validate_tool_kinds_with(yaml, retired_tool_kinds_allowed())
-}
-
-/// [`validate_tool_kinds`] with the retired-kind escape hatch passed in, so tests
-/// never touch the process environment.
+///
+/// `allow_retired` is the escape hatch, passed in (registration reads it from the
+/// environment via [`registration_checks`]) so tests never touch the process env.
 fn validate_tool_kinds_with(yaml: &serde_yaml::Value, allow_retired: bool) -> AppResult<()> {
     let offenders = collect_tool_kind_offenders(yaml, allow_retired);
     if offenders.is_empty() {
@@ -819,30 +867,29 @@ fn validate_tool_kinds_with(yaml: &serde_yaml::Value, allow_retired: bool) -> Ap
     let only_retired = offenders
         .iter()
         .all(|o| matches!(o.refusal, ToolKindRefusal::Retired(_)));
-    let bad: Vec<&str> = offenders.iter().map(|o| o.message.as_str()).collect();
+    // Retired messages end in a full stop; drop it so the join does not print "..".
+    let bad: Vec<&str> = offenders
+        .iter()
+        .map(|o| o.message.trim_end_matches('.'))
+        .collect();
+    let bad = bad.join("; ");
     let valid = noetl_orchestrate_core::playbook::ToolKind::valid_set();
     if only_retired {
         return Err(AppError::Validation(format!(
-            "retired tool kind(s): {}. Valid kinds: {valid}.",
-            bad.join("; ")
+            "retired tool kind(s): {bad}. Valid kinds: {valid}."
         )));
     }
     Err(AppError::Validation(format!(
-        "unknown tool kind(s): {}. Valid kinds: {valid}. \
+        "unknown tool kind(s): {bad}. Valid kinds: {valid}. \
          (noetl/ai-meta#256 — registering an unknown kind used to succeed and fail \
          only at execute, leaving the playbook permanently unexecutable.)",
-        bad.join("; "),
     )))
 }
 
-/// Every refused `tool.kind`, one entry per (step, kind), for the DSL validator.
-/// Same walk and same messages as [`validate_tool_kinds`]; this only keeps the
-/// items apart instead of joining them into one message.
-pub(crate) fn tool_kind_offenders(yaml: &serde_yaml::Value) -> Vec<ToolKindOffender> {
-    tool_kind_offenders_with(yaml, retired_tool_kinds_allowed())
-}
-
-/// [`tool_kind_offenders`] with the retired-kind escape hatch passed in.
+/// Every refused `tool.kind`, one entry per (step, kind), for the DSL validator,
+/// with the retired-kind escape hatch passed in. Same walk and same messages as
+/// [`validate_tool_kinds_with`]; this only keeps the items apart instead of joining
+/// them into one message.
 pub(crate) fn tool_kind_offenders_with(
     yaml: &serde_yaml::Value,
     allow_retired: bool,
@@ -1235,6 +1282,11 @@ fn validate_push_ingress(spec: &serde_yaml::Value) -> AppResult<()> {
 mod tool_kind_validation_tests {
     use super::*;
 
+    /// Env-reading form, for the older tests that predate the escape hatch.
+    fn validate_tool_kinds(yaml: &serde_yaml::Value) -> AppResult<()> {
+        validate_tool_kinds_with(yaml, retired_tool_kinds_allowed())
+    }
+
     fn yaml(src: &str) -> serde_yaml::Value {
         serde_yaml::from_str(src).expect("test yaml parses")
     }
@@ -1434,6 +1486,130 @@ mod tool_kind_validation_tests {
             assert!(e.contains(k.retirement().unwrap()), "{e}");
             assert!(validate_tool_kinds_with(&y, true).is_ok(), "{k}");
         }
+    }
+
+    /// Retired kinds are found in every tool shape registration admits: nested
+    /// (label-as-key) pipeline items, top-level `workbook[].tool` (which a
+    /// `kind: workbook` step or pipeline item is replaced by at execute), and
+    /// `workbook[].tool` written as a pipeline. Checked through `registration_checks_with`,
+    /// the function `CatalogService::register` runs, with and without the hatch.
+    #[test]
+    fn retired_kinds_are_refused_in_nested_pipelines_and_workbook_tools() {
+        let cases: [(&str, &str, &str); 4] = [
+            (
+                "nested pipeline item",
+                "workflow:\n\
+                 \x20 - step: s\n\
+                 \x20   tool:\n\
+                 \x20     - fetch:\n\
+                 \x20         kind: gcs\n\
+                 \x20     - shape:\n\
+                 \x20         kind: python\n",
+                "fetch",
+            ),
+            (
+                "workbook task behind a kind: workbook step",
+                "workbook:\n\
+                 \x20 - name: load\n\
+                 \x20   tool:\n\
+                 \x20     kind: snowflake_transfer\n\
+                 workflow:\n\
+                 \x20 - step: s\n\
+                 \x20   tool:\n\
+                 \x20     kind: workbook\n\
+                 \x20     name: load\n",
+                "workbook.load",
+            ),
+            (
+                "workbook task behind a kind: workbook pipeline item",
+                "workbook:\n\
+                 \x20 - name: load\n\
+                 \x20   tool:\n\
+                 \x20     kind: playbooks\n\
+                 workflow:\n\
+                 \x20 - step: s\n\
+                 \x20   tool:\n\
+                 \x20     - name: first\n\
+                 \x20       kind: workbook\n",
+                "workbook.load",
+            ),
+            (
+                "workbook task written as a nested pipeline",
+                "workbook:\n\
+                 \x20 - name: load\n\
+                 \x20   tool:\n\
+                 \x20     - pull:\n\
+                 \x20         kind: secrets\n\
+                 workflow:\n\
+                 \x20 - step: s\n\
+                 \x20   tool:\n\
+                 \x20     kind: noop\n",
+                "pull",
+            ),
+        ];
+        for (what, src, label) in cases {
+            let y = yaml(src);
+            let e = registration_checks_with(&y, "playbook", false)
+                .expect_err(what)
+                .to_string();
+            assert!(e.contains("retired tool kind(s)"), "{what}: {e}");
+            assert!(!e.contains(".."), "{what}: {e}");
+            assert!(e.contains(&format!("step '{label}'")), "{what}: {e}");
+            let off = tool_kind_offenders_with(&y, false);
+            assert_eq!(off.len(), 1, "{what}: {off:?}");
+            assert_eq!(off[0].step, label, "{what}");
+            assert!(
+                matches!(off[0].refusal, ToolKindRefusal::Retired(_)),
+                "{what}"
+            );
+            // The hatch admits them, at registration and in the offender list.
+            assert!(
+                registration_checks_with(&y, "playbook", true).is_ok(),
+                "{what}"
+            );
+            assert!(tool_kind_offenders_with(&y, true).is_empty(), "{what}");
+        }
+    }
+
+    /// The new shapes are walked for unknown kinds too, and the hatch does not
+    /// admit those.
+    #[test]
+    fn unknown_kinds_in_nested_pipelines_and_workbook_tools_are_refused() {
+        let y = yaml(
+            "workbook:\n\
+             \x20 - name: load\n\
+             \x20   tool:\n\
+             \x20     kind: bogus_wb\n\
+             workflow:\n\
+             \x20 - step: s\n\
+             \x20   tool:\n\
+             \x20     - fetch:\n\
+             \x20         kind: bogus_nested\n",
+        );
+        let e = registration_checks_with(&y, "playbook", true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("unknown tool kind")
+                && e.contains("step 'fetch' has kind 'bogus_nested'")
+                && e.contains("step 'workbook.load' has kind 'bogus_wb'"),
+            "{e}"
+        );
+        // Clean nested and workbook shapes stay accepted.
+        let ok = yaml(
+            "workbook:\n\
+             \x20 - name: load\n\
+             \x20   tool:\n\
+             \x20     kind: python\n\
+             workflow:\n\
+             \x20 - step: s\n\
+             \x20   tool:\n\
+             \x20     - fetch:\n\
+             \x20         kind: http\n\
+             \x20     - name: wb\n\
+             \x20       kind: workbook\n",
+        );
+        assert!(registration_checks_with(&ok, "playbook", false).is_ok());
     }
 
     /// The hatch admits retired kinds only: an unknown kind next to a retired one
