@@ -19,11 +19,25 @@ use noetl_server::handlers::ehdb_embedded::seal_max_age;
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// ⚠ These tests share a process-wide prometheus registry, and
+/// [`noetl_server::metrics::init_age_seal_series`] resets `ehdb_manifest_parts`
+/// to 0. Without this lock, `the_parts_counterweight_is_published` can
+/// `set(162)`, see it on `get()`, then lose the value to a sibling `init`
+/// before `gather_text()` — the failure on #600 run 47578251672.
+static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// ⚠ `cargo test` does NOT serialise tests, so two tests mutating the same env var race and
 /// the failure is intermittent rather than loud. Poisoning is tolerated because a panic in
 /// one test must not cascade into unrelated failures.
 fn serialised() -> std::sync::MutexGuard<'static, ()> {
     match ENV_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+fn registry_serialised() -> std::sync::MutexGuard<'static, ()> {
+    match REGISTRY_LOCK.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     }
@@ -136,6 +150,7 @@ fn the_trigger_has_both_halves() {
 /// in exactly the configuration that has it — prod today.
 #[test]
 fn the_exposure_gauges_are_pinned_independently_of_the_trigger() {
+    let _g = registry_serialised();
     noetl_server::metrics::init_age_seal_series();
     let text = noetl_server::metrics::gather_text().expect("render /metrics");
     for g in [
@@ -163,6 +178,7 @@ fn the_exposure_gauges_are_pinned_independently_of_the_trigger() {
 /// an invisible capacity one — which is not an improvement.
 #[test]
 fn the_parts_counterweight_is_published() {
+    let _g = registry_serialised();
     noetl_server::metrics::init_age_seal_series();
     noetl_server::metrics::ehdb_manifest_parts().set(162);
     assert_eq!(noetl_server::metrics::ehdb_manifest_parts().get(), 162);
