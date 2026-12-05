@@ -637,17 +637,10 @@ pub fn verify_fetched(content: &str, expect: Option<&str>) -> Result<String, Cat
 // Purity: what may be compiled to WASM (RFC §7)
 // ---------------------------------------------------------------------------
 
-/// Tool kinds a compiled playbook may contain.
-///
-/// - `noop`: templates in `result`/`message`.
-/// - `rhai`: only when the script is literal (no template markers in `code`
-///   or `args`, no `auth`) and calls none of noetl-rhai-pure's
-///   `HOST_ONLY_FUNCTIONS` (http_*, timestamp*, sleep*, random_*,
-///   get_gcp_token, the credential helpers) nor reaches one indirectly
-///   (`eval`, `Fn`, `call`, `curry`, `import`). A compiled playbook runs it
-///   with noetl-rhai-pure's pure functions only, the same implementations a
-///   worker's rhai tool registers.
-pub const PURE_TOOL_KINDS: &[&str] = &["noop", "rhai"];
+/// Tool kinds a compiled playbook may contain. Only `noop`: `rhai` registers
+/// `http_*`, `timestamp`, `sleep` and `random_*` (tools `rhai.rs`), so it is
+/// NOT pure as shipped, whatever `kind_is_side_effecting` says.
+pub const PURE_TOOL_KINDS: &[&str] = &["noop"];
 
 /// Why a playbook cannot be compiled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,9 +690,6 @@ pub fn purity(v: &Value) -> Result<(), Impure> {
                 "tool kind '{kind}' is not pure (allowed: {PURE_TOOL_KINDS:?})"
             )));
         }
-        if kind == "rhai" {
-            rhai_purity(s, tool).map_err(bad)?;
-        }
         if s.pointer("/loop/cursor").is_some_and(|c| !c.is_null()) {
             return Err(bad("cursor loops claim rows from a store".into()));
         }
@@ -707,37 +697,37 @@ pub fn purity(v: &Value) -> Result<(), Impure> {
     Ok(())
 }
 
-/// The template markers a literal rhai script may not contain: a worker
-/// renders the tool config before running it, so a marker would make the
-/// script depend on the context in a way the scanner can't see.
-const TEMPLATE_MARKERS: [&str; 3] = ["{{", "{%", "{#"];
+/// The build-time gate for a compiled playbook (`plugins/playbook-wasm`
+/// `build.rs`). Returns the JSON value the module embeds.
+///
+/// The YAML must first pass the shared parser ([`crate::parse::parse_playbook`],
+/// what the server runs at execute time), so a playbook the server would refuse
+/// cannot be baked into a module. Without it, `playbook_value` turned a YAML
+/// non-finite float in `next` (`when: .nan`) into JSON `null`, an unconditional
+/// transition, and a target-shaped `next` map compiled and failed only when
+/// the module was invoked (review r10). Then the value must be [`purity`]-clean.
+///
+/// The parser's warnings (unknown keys, ignored fields) are returned with the
+/// value, never turned into errors, so the caller can surface them (review r14:
+/// `build.rs` prints them as cargo warnings). Without them a typo such as
+/// `next.arcs[].whne` compiled silently into an unconditional transition.
+pub fn compile_check(yaml: &str) -> Result<CompiledPlaybook, String> {
+    let parsed = crate::parse::parse_playbook_with(yaml, &crate::parse::ParseOptions::default())
+        .map_err(|e| format!("it does not parse: {e}"))?;
+    let value = playbook_value(yaml).map_err(|e| e.to_string())?;
+    purity(&value).map_err(|e| e.to_string())?;
+    Ok(CompiledPlaybook {
+        value,
+        warnings: parsed.warnings,
+    })
+}
 
-fn rhai_purity(step: &Value, tool: &Value) -> Result<(), String> {
-    if step.get("auth").is_some_and(|a| !a.is_null()) || tool.get("auth").is_some_and(|a| !a.is_null()) {
-        return Err("rhai with `auth` means credentials, which means I/O".into());
-    }
-    let code = tool
-        .get("code")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "rhai needs a literal `code` string".to_string())?;
-    if let Some(m) = TEMPLATE_MARKERS.iter().find(|m| code.contains(**m)) {
-        return Err(format!(
-            "rhai `code` contains the template marker '{m}'; a compiled script must be literal (read inputs from the scope: workload, earlier steps)"
-        ));
-    }
-    match tool.get("args") {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(args)) => {
-            for (k, v) in args {
-                let lit = v.as_str().ok_or_else(|| format!("rhai arg '{k}' is not a string"))?;
-                if TEMPLATE_MARKERS.iter().any(|m| lit.contains(m)) {
-                    return Err(format!("rhai arg '{k}' is a template; a compiled script's args must be literal"));
-                }
-            }
-        }
-        Some(_) => return Err("rhai `args` is not a map".into()),
-    }
-    noetl_rhai_pure::scan(code).map_err(|e| format!("rhai {e}"))
+/// What [`compile_check`] admits: the JSON value to embed, plus the shared
+/// parser's warnings for the playbook.
+#[derive(Debug, Clone)]
+pub struct CompiledPlaybook {
+    pub value: Value,
+    pub warnings: Vec<crate::parse::ParseWarning>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1214,19 +1204,9 @@ mod tests {
         assert_eq!(purity(&ok), Ok(()));
         let looped = playbook_value("workflow:\n  - step: s\n    loop: {in: '{{ workload.xs }}', iterator: x}\n    tool: {kind: noop}\n").unwrap();
         assert_eq!(purity(&looped), Ok(()));
-        let rhai = playbook_value("workflow:\n  - step: r\n    tool:\n      kind: rhai\n      code: |\n        // http_get() in a comment is fine\n        let m = parse_json(\"{}\");\n        log(to_json(m)); sha256_hex(\"x\") + if contains_any(\"a\", [\"a\"]) { \"y\" } else { \"n\" }\n").unwrap();
-        assert_eq!(purity(&rhai), Ok(()));
         for (yaml, step, needle) in [
             ("workflow:\n  - step: a\n    tool: {kind: noop}\n  - step: b\n    tool: {kind: http, url: x}\n", Some("b"), "http"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: 'http_get(\"u\")'}\n", Some("r"), "http_get"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: 'let t = timestamp_ms(); t'}\n", Some("r"), "timestamp_ms"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: 'sleep(1)'}\n", Some("r"), "sleep"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: 'random_token(8)'}\n", Some("r"), "random_token"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: 'eval(\"1\")'}\n", Some("r"), "eval"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: '{{ workload.x }}'}\n", Some("r"), "template marker"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: 'x', args: {x: '{{ workload.x }}'}}\n", Some("r"), "literal"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: '1', auth: k}\n", Some("r"), "auth"),
-            ("workflow:\n  - step: r\n    tool: {kind: rhai}\n", Some("r"), "code"),
+            ("workflow:\n  - step: r\n    tool: {kind: rhai, code: '1'}\n", Some("r"), "rhai"),
             ("workflow:\n  - step: p\n    tool: {kind: playbook, path: x}\n", Some("p"), "playbook"),
             ("workflow:\n  - step: c\n    loop: {cursor: {kind: postgres}, iterator: r}\n    tool: {kind: noop}\n", Some("c"), "cursor"),
             ("workflow:\n  - step: t\n    tool: [{a: {kind: noop}}]\n", Some("t"), "pipeline"),
@@ -1254,5 +1234,116 @@ mod tests {
         let (l, reason) = plan(&r, None, false).unwrap();
         assert_eq!(reason, Reason::Import);
         assert!(store().lookup(&l).is_none());
+    }
+
+    /// Review r10: the compiled-playbook gate runs the shared parser before
+    /// embedding, so what the server refuses cannot become a module. Uses
+    /// copies of the plugin's example playbooks (the files its CI builds) kept
+    /// inside this crate, so the test also runs from the packaged crate
+    /// (review r12); `compile_check_fixtures_match_the_plugin_examples` keeps
+    /// the copies in sync while the plugin is next to it.
+    #[test]
+    fn compile_check_runs_the_shared_parser_then_purity() {
+        let read = |f: &str| {
+            std::fs::read_to_string(format!("{COMPILE_CHECK_FIXTURES}/{f}"))
+                .unwrap_or_else(|e| panic!("{f}: {e}"))
+        };
+        for ok in ["sum.yaml", "sum_v2.yaml"] {
+            let yaml = read(ok);
+            let c = compile_check(&yaml).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            assert_eq!(
+                c.value,
+                playbook_value(&yaml).unwrap(),
+                "{ok}: embeds the same value"
+            );
+            assert!(c.warnings.is_empty(), "{ok}: {:#?}", c.warnings);
+        }
+        let err = compile_check(&read("nonfinite.yaml")).unwrap_err();
+        assert!(
+            err.contains("does not parse") && err.contains(".nan"),
+            "{err}"
+        );
+        let err = compile_check(&read("target_shaped.yaml")).unwrap_err();
+        assert!(
+            err.contains("does not parse") && err.contains("but no `arcs`"),
+            "{err}"
+        );
+        let err = compile_check(&read("impure.yaml")).unwrap_err();
+        assert!(
+            err.contains("step 'fetch'") && err.contains("not pure"),
+            "{err}"
+        );
+        // Inline: a parse-clean pure playbook passes; an unknown step does not.
+        compile_check(PB).expect("pure and valid");
+        let dangling = format!("{PB}    next: nowhere\n");
+        let err = compile_check(&dangling).unwrap_err();
+        assert!(err.contains("unknown step 'nowhere'"), "{err}");
+    }
+
+    /// Review r14: a playbook the parser accepts with warnings still compiles,
+    /// and the warnings come back with it. A control-flow typo (`whne` for
+    /// `when`) on a router arc is dropped by the decoder, so the arc becomes
+    /// unconditional; the admission path must keep the `unknown_key` warning.
+    #[test]
+    fn compile_check_returns_parser_warnings() {
+        let yaml = format!(
+            "{PB}    next:\n      arcs:\n        - step: end\n          whne: \"{{{{ false }}}}\"\n  \
+             - step: end\n    tool: {{kind: noop}}\n"
+        );
+        let c = compile_check(&yaml).expect("warnings never fail the compile check");
+        assert_eq!(c.value, playbook_value(&yaml).unwrap());
+        let got: Vec<_> = c
+            .warnings
+            .iter()
+            .map(|w| (w.rule, w.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(
+                crate::parse::RULE_UNKNOWN_KEY,
+                "workflow[0].next.arcs[0].whne"
+            )]
+        );
+        // Same verdict and warnings as the server's warnings path.
+        let server =
+            crate::parse::parse_playbook_with(&yaml, &crate::parse::ParseOptions::default())
+                .unwrap()
+                .warnings;
+        assert_eq!(server, c.warnings);
+    }
+
+    /// Fixtures for the compile check, inside the crate (packaged with it).
+    const COMPILE_CHECK_FIXTURES: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/compile_check");
+
+    /// In the repository, the fixtures are byte-for-byte copies of
+    /// `plugins/playbook-wasm/examples` (the playbooks the plugin's CI builds
+    /// and refuses). The plugin is not part of the packaged crate, so outside
+    /// the repository there is nothing to compare and the test passes.
+    #[test]
+    fn compile_check_fixtures_match_the_plugin_examples() {
+        let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../plugins/playbook-wasm/examples");
+        if !plugin.is_dir() {
+            return;
+        }
+        let names = |dir: &std::path::Path| {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".yaml"))
+                .collect();
+            v.sort();
+            v
+        };
+        let ours = std::path::Path::new(COMPILE_CHECK_FIXTURES);
+        assert_eq!(names(ours), names(&plugin));
+        for n in names(ours) {
+            assert_eq!(
+                std::fs::read(ours.join(&n)).unwrap(),
+                std::fs::read(plugin.join(&n)).unwrap(),
+                "tests/fixtures/compile_check/{n} differs from plugins/playbook-wasm/examples/{n}"
+            );
+        }
     }
 }
