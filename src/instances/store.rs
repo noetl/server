@@ -13,8 +13,11 @@
 //!   lands, and a lapsed lease redelivers as before), finished tasks stay readable until
 //!   pruned.
 //!
-//! A submit is acknowledged only after its row is written; if the write fails the task is
-//! dropped and the submitter gets 503 (retryable). Any other change whose write fails is
+//! A submit is acknowledged only after its row is written, and its task is held back from
+//! claims until then; if the write fails the task is dropped (never having been claimable),
+//! its row is deleted in case the write landed anyway, and the submitter gets 503
+//! (retryable). Writes are serialised, so "written" means stored, not merely taken by a
+//! write still in flight. Any other change whose write fails is
 //! retried with the next write, and counted (`noetl_instance_total{outcome="store_failed"}`).
 //!
 //! Callback tokens are never written: a callback still due across a restart is not sent, and
@@ -31,6 +34,27 @@ pub const STORE_ENV: &str = "NOETL_INSTANCE_STORE";
 
 pub fn postgres_store_enabled() -> bool {
     std::env::var(STORE_ENV).ok().as_deref() == Some("postgres")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreMode {
+    Memory,
+    Postgres,
+}
+
+/// Read [`STORE_ENV`]. Unset, empty or `memory` keeps the in-memory board (the default);
+/// `postgres` asks for the durable inbox. Anything else is an error rather than a silent
+/// fall-back to memory: a typo must not quietly turn durability off. If `postgres` is asked
+/// for and the store then cannot be opened or read, the server refuses to start
+/// (`instances::routes`), for the same reason.
+pub fn store_mode(v: Option<&str>) -> Result<StoreMode, String> {
+    match v.map(str::trim) {
+        None | Some("") | Some("memory") => Ok(StoreMode::Memory),
+        Some("postgres") => Ok(StoreMode::Postgres),
+        Some(other) => Err(format!(
+            "{STORE_ENV}=`{other}` is not `memory` or `postgres`"
+        )),
+    }
 }
 
 #[async_trait]
@@ -96,6 +120,11 @@ impl TaskStore for PgTaskStore {
                  WHERE noetl.instance_tasks.rev < EXCLUDED.rev
                 "#,
             )
+            // A delete can lose to an older upsert: a slow flush carrying a task's last
+            // upsert may commit after another flush deleted the pruned row, and this INSERT
+            // puts it back. Harmless: the task has ended, restore keeps it readable, and the
+            // next prune deletes it again. Flushes are serialised in-process, so this needs
+            // two control planes writing the same table.
             .bind(&s.task_id)
             .bind(&s.to)
             .bind(state_name(s))
@@ -170,5 +199,21 @@ impl TaskStore for MemStore {
             .values()
             .cloned()
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_mode_is_strict_and_defaults_to_memory_only_when_unset() {
+        assert_eq!(store_mode(None), Ok(StoreMode::Memory));
+        assert_eq!(store_mode(Some("")), Ok(StoreMode::Memory));
+        assert_eq!(store_mode(Some("memory")), Ok(StoreMode::Memory));
+        assert_eq!(store_mode(Some("postgres")), Ok(StoreMode::Postgres));
+        assert!(store_mode(Some("Postgres")).is_err());
+        assert!(store_mode(Some("postgress")).is_err());
+        assert!(store_mode(Some("pg")).is_err());
     }
 }
