@@ -1796,6 +1796,12 @@ mod next_spec_de {
     /// unchanged. A non-string scalar key (`1`, `true`, `~`) can never name a
     /// field, so it is passed on as an empty name (an unknown field, skipped
     /// and warned about by `parse`), never as a field index.
+    ///
+    /// This is one of two exceptions to warn-only unknown keys. The other
+    /// needs no wrapper: outside `next`, the derived struct decoders refuse a
+    /// complex key themselves ("invalid type: ..., expected field
+    /// identifier"), owner decision noetl/server#622, kept as a hard error
+    /// (see `parse::outer_key_is_hard_error`).
     struct KeyChecked<A>(A);
 
     impl<'de, A: MapAccess<'de>> MapAccess<'de> for KeyChecked<A> {

@@ -690,6 +690,85 @@ mod tests {
         }
     }
 
+    /// noetl/server#622: a complex key on a closed struct outside `next`
+    /// (playbook, step, `step.spec`) is a parse finding only, never also an
+    /// `unknown_key` warning that calls it ignored. A custom-tagged scalar key
+    /// there is an unknown key: valid, with the warning.
+    #[test]
+    fn complex_keys_outside_next_are_playbook_parse_without_warnings() {
+        let start = "- step: start\n";
+        for bad in [
+            format!("? [a, b]\n: 1\n{GOOD}"),
+            GOOD.replace(start, &format!("{start}  ? [a, b]\n  : 1\n")),
+            GOOD.replace(start, &format!("{start}  ? {{k: v}}\n  : 1\n")),
+            GOOD.replace(
+                start,
+                &format!("{start}  spec: {{next_mode: exclusive, ? [a, b]: 1}}\n"),
+            ),
+        ] {
+            let r = validate_document(kb(ToolKindGates::OFF), &bad);
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert_eq!(rules(&r), vec!["playbook_parse"], "{bad}: {r}");
+            assert_eq!(r["warnings"], json!([]), "{bad}: {r}");
+        }
+        let ok = GOOD.replace(start, &format!("{start}  !custom zz: 1\n"));
+        let r = validate_document(kb(ToolKindGates::OFF), &ok);
+        assert_eq!(r["valid"], true, "{r}");
+        let w = r["warnings"].as_array().unwrap();
+        assert_eq!(w.len(), 1, "{r}");
+        assert_eq!(w[0]["rule"], "unknown_key", "{r}");
+        assert_eq!(w[0]["path"], "workflow[0].zz", "{r}");
+    }
+
+    /// noetl/server#622 review r2: a custom-tagged scalar key in a `tool.eval`
+    /// entry (or its `else` map) is a hard parse error (a tool decodes through
+    /// serde's untagged buffer, which refuses custom tags), so validate reports
+    /// `playbook_parse` and no `unknown_key` warning calling it ignored. The
+    /// same tagged key on the step itself parses and warns.
+    #[test]
+    fn tagged_scalar_keys_in_tool_eval_are_playbook_parse_without_unknown_key() {
+        let end = "  tool:\n    kind: noop\n";
+        let with_eval = |entries: &str| {
+            GOOD.replace(
+                end,
+                &format!("  tool:\n    kind: noop\n    eval: {entries}\n"),
+            )
+        };
+        let unknown_keys = |r: &Value| -> Vec<Value> {
+            r["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["rule"] == "unknown_key")
+                .cloned()
+                .collect()
+        };
+        for bad in [
+            with_eval("[{expr: \"{{ x }}\", do: continue, !custom ext: 1}]"),
+            with_eval("[{else: {do: continue}, !custom ext: 1}]"),
+            with_eval("[{else: {do: continue, !custom ext: 1}}]"),
+        ] {
+            let r = validate_document(kb(ToolKindGates::OFF), &bad);
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert_eq!(rules(&r), vec!["playbook_parse"], "{bad}: {r}");
+            assert_eq!(unknown_keys(&r), Vec::<Value>::new(), "{bad}: {r}");
+        }
+
+        let ok = with_eval("[{expr: \"{{ x }}\", do: continue}]")
+            .replace("- step: end\n", "- step: end\n  !custom zz: 1\n");
+        let r = validate_document(kb(ToolKindGates::OFF), &ok);
+        assert_eq!(r["valid"], true, "{r}");
+        let w = unknown_keys(&r);
+        assert_eq!(w.len(), 1, "{r}");
+        assert_eq!(w[0]["path"], "workflow[1].zz", "{r}");
+        assert!(
+            w[0]["message"].as_str().unwrap().contains("is ignored"),
+            "{r}"
+        );
+    }
+
     /// Review r3: `$schema` is known at the top level, so validate reports no warning.
     #[test]
     fn a_top_level_schema_key_does_not_warn() {
