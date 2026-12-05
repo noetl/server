@@ -57,7 +57,7 @@
       "type": "object"
     },
     "EvalCondition": {
-      "description": "Eval condition for per-task flow control.\nEvaluated after each tool execution.",
+      "description": "Eval condition (deprecated and inert: part of `tool.eval`, which no runtime\nevaluates; use a task's `spec.policy.rules` instead).",
       "properties": {
         "attempts": {
           "default": null,

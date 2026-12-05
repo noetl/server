@@ -423,8 +423,8 @@ impl std::fmt::Display for ToolKind {
 // Eval Condition - Tool-level flow control
 // ============================================================================
 
-/// Eval condition for per-task flow control.
-/// Evaluated after each tool execution.
+/// Eval condition (deprecated and inert: part of `tool.eval`, which no runtime
+/// evaluates; use a task's `spec.policy.rules` instead).
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCondition {
