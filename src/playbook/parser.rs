@@ -6,7 +6,7 @@
 //! - step.when for transition enable guards
 //! - next[].when for conditional routing
 //! - loop.spec.mode for iteration configuration
-//! - tool.eval for per-task flow control
+//! - tool.eval (deprecated: validated but never evaluated; use spec.policy.rules)
 //! - No case/when/then blocks (deprecated)
 
 use crate::error::{AppError, AppResult};

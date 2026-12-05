@@ -5,7 +5,7 @@
 //! - step.when for transition enable guard
 //! - next[].when for conditional routing
 //! - loop.spec.mode for iteration mode
-//! - tool.eval for per-task flow control
+//! - tool.eval (deprecated: validated but never evaluated; use spec.policy.rules)
 //! - No case/when/then blocks (removed in canonical format)
 
 use serde::{Deserialize, Serialize};
@@ -484,8 +484,8 @@ impl std::fmt::Display for ToolKind {
 // Eval Condition - Tool-level flow control
 // ============================================================================
 
-/// Eval condition for per-task flow control.
-/// Evaluated after each tool execution.
+/// Eval condition (deprecated and inert: part of `tool.eval`, which no runtime
+/// evaluates; use a task's `spec.policy.rules` instead).
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCondition {
@@ -547,8 +547,9 @@ pub struct ToolSpec {
     #[cfg_attr(feature = "json-schema", schemars(with = "ToolKind"))]
     pub kind: ToolKind,
 
-    /// Tool-level flow control (canonical format).
-    /// Evaluated after tool execution.
+    /// Deprecated and inert: validated, but no runtime evaluates it, so its
+    /// conditions, retries, jumps and `set_vars` have no effect. Use a task's
+    /// `spec.policy.rules` inside a tool pipeline instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<Vec<EvalEntry>>,
 

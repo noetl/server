@@ -57,7 +57,7 @@
       "type": "object"
     },
     "EvalCondition": {
-      "description": "Eval condition for per-task flow control.\nEvaluated after each tool execution.",
+      "description": "Eval condition (deprecated and inert: part of `tool.eval`, which no runtime\nevaluates; use a task's `spec.policy.rules` instead).",
       "properties": {
         "attempts": {
           "default": null,
@@ -799,7 +799,7 @@
           ]
         },
         "eval": {
-          "description": "Tool-level flow control (canonical format).\nEvaluated after tool execution.",
+          "description": "Deprecated and inert: validated, but no runtime evaluates it, so its\nconditions, retries, jumps and `set_vars` have no effect. Use a task's\n`spec.policy.rules` inside a tool pipeline instead.",
           "items": {
             "$ref": "#/$defs/EvalEntry"
           },
