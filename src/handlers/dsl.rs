@@ -251,18 +251,21 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
                     findings.push(finding("subscription_spec", e.to_string(), None, None));
                 }
             }
-            for (step, k, gate) in cat::tool_kind_offenders(&yaml) {
-                let (rule, msg) = match gate {
-                    Some(env) => (
-                        "gated_tool_kind",
-                        format!("tool kind '{k}' is recognised but disabled on this server; {env}=true enables it"),
-                    ),
-                    None => (
+            for o in cat::tool_kind_offenders(&yaml) {
+                // Gated and retired messages are the registration error's, verbatim.
+                let (rule, msg) = match o.refusal {
+                    cat::ToolKindRefusal::Gated(_) => ("gated_tool_kind", o.message),
+                    cat::ToolKindRefusal::Retired(_) => ("retired_tool_kind", o.message),
+                    cat::ToolKindRefusal::Unknown => (
                         "unknown_tool_kind",
-                        format!("unknown tool kind '{k}'. Valid kinds: {}", ToolKind::valid_set()),
+                        format!(
+                            "unknown tool kind '{}'. Valid kinds: {}",
+                            o.kind,
+                            ToolKind::valid_set()
+                        ),
                     ),
                 };
-                findings.push(finding(rule, msg, Some(step), None));
+                findings.push(finding(rule, msg, Some(o.step), None));
             }
             for f in crate::services::secret_material::scan(&yaml).findings {
                 findings.push(finding(
@@ -517,6 +520,66 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("NOETL_TOOL_KIND_MCP=true"));
+    }
+
+    /// product-fix plan #7: a retired kind is an offender with the replacement and the
+    /// escape hatch named, and registration would refuse it.
+    #[test]
+    fn retired_kinds_are_named_per_step_and_reject_registration() {
+        if crate::services::catalog::retired_tool_kinds_allowed() {
+            eprintln!("skipping: NOETL_TOOL_KIND_ALLOW_RETIRED is set in this test environment");
+            return;
+        }
+        let doc = GOOD.replace("kind: python\n    code: \"result = 1\"", "kind: iterator");
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["register_verdict"], "reject", "{r}");
+        let f = r["findings"].as_array().unwrap();
+        let retired = f
+            .iter()
+            .find(|x| x["rule"] == "retired_tool_kind")
+            .expect("retired finding");
+        assert_eq!(retired["step"], "start");
+        let msg = retired["message"].as_str().unwrap();
+        assert_eq!(
+            msg,
+            "step 'start' uses tool kind 'iterator', which no worker executes (retired); \
+             use `loop:` on the step. NOETL_TOOL_KIND_ALLOW_RETIRED=true accepts it."
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_mark_retired_kinds_with_their_replacement() {
+        let (_, _, m) = get_json(routes_for(kb(ToolKindGates::ALL_ON)), "/api/dsl/tools").await;
+        let kinds = m["tool_kinds"].as_array().unwrap();
+        let mut retired: Vec<&str> = kinds
+            .iter()
+            .filter(|k| k["retired"] == true)
+            .map(|k| k["name"].as_str().unwrap())
+            .collect();
+        retired.sort();
+        assert_eq!(
+            retired,
+            [
+                "gateway",
+                "gcs",
+                "iterator",
+                "playbooks",
+                "secrets",
+                "snowflake_transfer"
+            ]
+        );
+        for k in kinds {
+            if k["retired"] == true {
+                assert_eq!(k["enabled"], false, "{k}");
+                assert!(k["replacement"].as_str().is_some(), "{k}");
+            } else {
+                assert!(k.get("replacement").is_none(), "{k}");
+            }
+        }
+        let it = kinds.iter().find(|k| k["name"] == "iterator").unwrap();
+        assert_eq!(it["replacement"], "use `loop:` on the step");
+        let enabled = m["enabled_tool_kinds"].as_array().unwrap();
+        assert!(!enabled.iter().any(|e| e == "iterator"));
     }
 
     #[test]

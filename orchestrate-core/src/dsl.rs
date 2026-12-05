@@ -56,8 +56,14 @@ pub struct ToolKindEntry {
     /// The flag that enables it, when gated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_env: Option<&'static str>,
-    /// Does the parser accept it under the given gates?
+    /// Should an author use it: the gate is open and the kind is not retired?
+    /// Matches what registration admits with no escape hatch set.
     pub enabled: bool,
+    /// No worker executes this kind; registration refuses it (product-fix plan #7).
+    pub retired: bool,
+    /// What to write instead, when retired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<String>,
     /// The flag a worker must also set to execute it, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_gate_env: Option<&'static str>,
@@ -70,7 +76,8 @@ pub struct ToolKindEntry {
 ///
 /// Gated-off kinds are **listed** (with `enabled: false` and the flag that
 /// enables them) so a generator learns they exist but must not be used, which
-/// is the same distinction the registration error draws.
+/// is the same distinction the registration error draws. Retired kinds are listed
+/// the same way, with `retired: true` and a `replacement`.
 pub fn tool_kinds(gates: ToolKindGates) -> Vec<ToolKindEntry> {
     let mut v: Vec<ToolKindEntry> = ToolKind::ALL
         .iter()
@@ -78,7 +85,9 @@ pub fn tool_kinds(gates: ToolKindGates) -> Vec<ToolKindEntry> {
             name: k.to_string(),
             gated: k.gate_env().is_some(),
             gate_env: k.gate_env(),
-            enabled: gates.allows(k),
+            enabled: k.advertised(gates),
+            retired: k.is_retired(),
+            replacement: k.retirement().map(str::to_string),
             worker_gate_env: k.worker_gate_env(),
             availability: k.availability_note(),
         })
@@ -387,7 +396,8 @@ pub fn playbook_schema(gates: ToolKindGates) -> Value {
     schema
 }
 
-/// Narrow a schemars-emitted `ToolKind` definition to the kinds `gates` allows.
+/// Narrow a schemars-emitted `ToolKind` definition to the kinds `gates` allows,
+/// minus retired kinds ([`ToolKind::retirement`]).
 ///
 /// schemars renders a unit-variant enum either as `{"enum": [...]}` or, when
 /// variants carry doc comments, as `{"oneOf": [{"const": .., "description": ..},
@@ -398,7 +408,7 @@ fn narrow_tool_kind(def: &mut Value, gates: ToolKindGates) {
     let allowed = |v: &Value| -> bool {
         v.as_str()
             .and_then(|s| ToolKind::parse_with(s, gates))
-            .is_some()
+            .is_some_and(|k| !k.is_retired())
     };
     let Some(obj) = def.as_object_mut() else {
         return;
@@ -625,10 +635,13 @@ mod tests {
                 assert!(k.gated && !k.enabled, "{} must be off by default", k.name);
                 assert!(env.starts_with("NOETL_TOOL_KIND_"));
             } else {
-                assert!(!k.gated && k.enabled, "{} is ungated", k.name);
+                assert!(!k.gated, "{} is ungated", k.name);
+                assert_eq!(k.enabled, !k.retired, "{}", k.name);
             }
         }
-        assert!(tool_kinds(ToolKindGates::ALL_ON).iter().all(|k| k.enabled));
+        assert!(tool_kinds(ToolKindGates::ALL_ON)
+            .iter()
+            .all(|k| k.enabled == !k.retired));
     }
 
     #[test]
@@ -647,12 +660,36 @@ mod tests {
             for k in tool_kinds(gates) {
                 assert_eq!(
                     k.enabled,
-                    ToolKind::parse_with(&k.name, gates).is_some(),
+                    ToolKind::parse_with(&k.name, gates)
+                        .is_some_and(|t| t.admission_error("s", gates, false).is_none()),
                     "{} under {gates:?}",
                     k.name
                 );
             }
         }
+    }
+
+    #[test]
+    fn retired_kinds_are_listed_disabled_with_a_replacement() {
+        for gates in [ToolKindGates::OFF, ToolKindGates::ALL_ON] {
+            let kinds = tool_kinds(gates);
+            let retired: Vec<&ToolKindEntry> = kinds.iter().filter(|k| k.retired).collect();
+            assert_eq!(retired.len(), 6);
+            for k in &retired {
+                assert!(!k.enabled, "{}", k.name);
+                assert!(k.replacement.is_some(), "{}", k.name);
+            }
+            let m = manifest(gates);
+            let enabled = m["enabled_tool_kinds"].as_array().unwrap();
+            for k in retired {
+                assert!(!enabled.iter().any(|e| e == k.name.as_str()), "{}", k.name);
+            }
+        }
+        let kinds = tool_kinds(ToolKindGates::OFF);
+        let it = kinds.iter().find(|k| k.name == "iterator").unwrap();
+        assert_eq!(it.replacement.as_deref(), Some("use `loop:` on the step"));
+        let http = kinds.iter().find(|k| k.name == "http").unwrap();
+        assert!(!http.retired && http.replacement.is_none() && http.enabled);
     }
 
     #[test]
@@ -726,11 +763,14 @@ mod schema_tests {
             let got = tool_kind_values(&playbook_schema(gates));
             let mut want: Vec<String> = ToolKind::ALL
                 .iter()
-                .filter(|k| gates.allows(k))
+                .filter(|k| gates.allows(k) && !k.is_retired())
                 .map(|k| k.to_string())
                 .collect();
             want.sort();
             assert_eq!(got, want, "under {gates:?}");
+            for k in ToolKind::ALL.iter().filter(|k| k.is_retired()) {
+                assert!(!got.contains(&k.to_string()), "{k} under {gates:?}");
+            }
         }
     }
 

@@ -902,7 +902,7 @@
         "measured": []
       }
     ],
-    "kinds_note": "Profiled: the kinds whose execution was read in the worker and tools code. Also accepted by the parser and not profiled here: artifact, gateway, gcs, iterator, nats, playbooks, secrets, snowflake_transfer, workbook (see the tool-kind manifest); nothing is measured for them.",
+    "kinds_note": "Profiled: the kinds whose execution was read in the worker and tools code. Also accepted by the parser and not profiled here: artifact, nats, workbook (see the tool-kind manifest); nothing is measured for them. Retired kinds (no worker executes them) are not profiled; the manifest lists them with their replacements.",
     "no_global_timeout": {
       "label": "DEFAULT",
       "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/registry.rs:241-259",
