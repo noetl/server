@@ -92,6 +92,7 @@ pub fn orchestrate(input: &[u8]) -> Vec<u8> {
 fn orchestrate_inner(input: &[u8]) -> Result<Vec<u8>, String> {
     let parsed: OrchestrateInput =
         serde_json::from_slice(input).map_err(|e| format!("decode OrchestrateInput: {e}"))?;
+    reject_duplicate_keys(input, "OrchestrateInput")?;
     let orchestrator = WorkflowOrchestrator::with_atomic_item_context(parsed.atomic_item_context);
     let result: OrchestrationResult = orchestrator
         .evaluate(
@@ -118,6 +119,7 @@ pub fn orchestrate_state(input: &[u8]) -> Vec<u8> {
 fn orchestrate_state_inner(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut parsed: OrchestrateStateInput =
         serde_json::from_slice(input).map_err(|e| format!("decode OrchestrateStateInput: {e}"))?;
+    reject_duplicate_keys(input, "OrchestrateStateInput")?;
     let orchestrator = WorkflowOrchestrator::with_atomic_item_context(parsed.atomic_item_context);
     let result: OrchestrationResult = orchestrator
         .evaluate_state(
@@ -128,6 +130,16 @@ fn orchestrate_state_inner(input: &[u8]) -> Result<Vec<u8>, String> {
         )
         .map_err(|e| format!("evaluate_state: {e}"))?;
     serde_json::to_vec(&result).map_err(|e| format!("encode OrchestrationResult: {e}"))
+}
+
+/// Refuse input whose JSON repeats a key in any object (noetl/server#619).
+/// `serde_json` keeps the last copy, so a playbook with two `x` keys in an arc
+/// `set` (or any other map) would drive differently from what the canonical
+/// parser, which refuses duplicates, accepts. Runs after a successful decode so
+/// malformed input keeps its established `decode ...` error.
+fn reject_duplicate_keys(input: &[u8], what: &str) -> Result<(), String> {
+    noetl_orchestrate_core::parse::check_json_duplicate_keys(input)
+        .map_err(|e| format!("decode {what}: {}", e.message()))
 }
 
 // ---- wasm32 data-plane ABI -------------------------------------------------
@@ -359,5 +371,67 @@ workflow:
         let out2 = orchestrate_state(b"not json");
         let err2: OrchestrateError = serde_json::from_slice(&out2).expect("error envelope");
         assert!(err2.error.contains("decode OrchestrateStateInput"), "{}", err2.error);
+    }
+
+    /// An `OrchestrateInput` (no events) around a playbook whose start step
+    /// routes with `next`.
+    fn input_with_next(next: &str) -> Vec<u8> {
+        format!(
+            r#"{{"events":[],"trigger_event_type":null,"playbook":{{"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{{"name":"t"}},"workflow":[{{"step":"start","tool":{{"kind":"noop"}},"next":{next}}},{{"step":"end","tool":{{"kind":"noop"}}}}]}}}}"#
+        )
+        .into_bytes()
+    }
+
+    fn error_of(out: &[u8]) -> Option<String> {
+        serde_json::from_slice::<OrchestrateError>(out)
+            .ok()
+            .map(|e| e.error)
+    }
+
+    /// noetl/server#619: the JSON ABI refuses a duplicate key, as the
+    /// canonical parser does, instead of driving with the last copy.
+    #[test]
+    fn duplicate_keys_in_input_return_error_envelope() {
+        let ok = input_with_next(r#"{"arcs":[{"step":"end","set":{"x":1}}]}"#);
+        // Valid input gets past decoding (an empty event slice may still be a
+        // drive error, which is not what this test is about).
+        if let Some(err) = error_of(&orchestrate(&ok)) {
+            assert!(!err.starts_with("decode"), "valid input must decode: {err}");
+        }
+
+        for bad in [
+            r#"{"arcs":[{"step":"end","set":{"x":1,"x":2}}]}"#,
+            r#"{"arcs":[{"step":"end","when":"a","when":"b"}]}"#,
+            r#"{"arcs":[],"arcs":[{"step":"end"}]}"#,
+            r#"{"spec":{"mode":"exclusive"},"spec":{"mode":"inclusive"},"arcs":[{"step":"end"}]}"#,
+            r#"[{"step":"end","args":{"x":1,"x":2}}]"#,
+        ] {
+            let err = error_of(&orchestrate(&input_with_next(bad)))
+                .unwrap_or_else(|| panic!("{bad}: expected an error envelope"));
+            assert!(err.starts_with("decode OrchestrateInput"), "{bad}: {err}");
+        }
+        let err = error_of(&orchestrate(&input_with_next(
+            r#"{"arcs":[{"step":"end","set":{"x":1,"x":2}}]}"#,
+        )))
+        .unwrap();
+        assert!(err.contains("duplicate key `x`"), "{err}");
+
+        // The state entry point runs the same check.
+        let err = error_of(&orchestrate_state(br#"{"a":1,"a":2}"#)).unwrap();
+        assert!(err.starts_with("decode OrchestrateStateInput"), "{err}");
+    }
+
+    /// Non-finite floats cannot reach a `next` field over the JSON ABI.
+    #[test]
+    fn non_finite_next_floats_return_error_envelope() {
+        for bad in [
+            r#"{"arcs":[{"step":"end","set":{"x":NaN}}]}"#,
+            r#"{"arcs":[{"step":"end","set":{"x":1e999}}]}"#,
+            r#"[{"step":"end","args":{"x":-1e999}}]"#,
+        ] {
+            let err = error_of(&orchestrate(&input_with_next(bad)))
+                .unwrap_or_else(|| panic!("{bad}: expected an error envelope"));
+            assert!(err.starts_with("decode OrchestrateInput"), "{bad}: {err}");
+        }
     }
 }
