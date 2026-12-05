@@ -1803,3 +1803,378 @@ fn semantic_release_does_not_push_to_main() {
          stays `expected` forever."
     );
 }
+
+// ---------------------------------------------------------------------------
+// Every server artifact publication waits for the core publish (#616 r4).
+//
+// An image carries the parser. If publish-crate fails (core changed without a
+// bump, published content differs, yanked, crates.io down) the image must not
+// go public anyway: gating only github-release withholds the marker, not the
+// artifact. These guards parse release.yml with a real YAML parser
+// (serde_yaml, already a dependency) and walk the `needs` graph.
+// ---------------------------------------------------------------------------
+
+type Graph = std::collections::BTreeMap<String, GraphJob>;
+
+/// One release.yml job as the graph guards see it.
+struct GraphJob {
+    needs: Vec<String>,
+    cond: Option<String>,
+    /// The job re-serialized without comments, for publication detection.
+    text: String,
+}
+
+/// Parse a workflow into its jobs (name -> needs / if / text).
+fn workflow_graph(wf: &str) -> Graph {
+    let doc: serde_yaml::Value = serde_yaml::from_str(wf).expect("workflow is not valid YAML");
+    let jobs = doc
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("workflow has no `jobs:` mapping");
+    let mut out = Graph::new();
+    for (name, job) in jobs {
+        let name = name.as_str().expect("job name is not a string").to_string();
+        let needs = match job.get("needs") {
+            None => Vec::new(),
+            Some(serde_yaml::Value::String(s)) => vec![s.clone()],
+            Some(serde_yaml::Value::Sequence(seq)) => seq
+                .iter()
+                .map(|n| {
+                    n.as_str()
+                        .expect("`needs` entry is not a string")
+                        .to_string()
+                })
+                .collect(),
+            Some(other) => panic!("job `{name}` has an unsupported `needs`: {other:?}"),
+        };
+        let cond = job.get("if").map(|c| match c {
+            serde_yaml::Value::String(s) => s.clone(),
+            serde_yaml::Value::Bool(b) => format!("${{{{ '{b}' }}}}"),
+            other => panic!("job `{name}` has an unsupported `if`: {other:?}"),
+        });
+        let text = serde_yaml::to_string(job).expect("re-serialize job");
+        out.insert(name, GraphJob { needs, cond, text });
+    }
+    out
+}
+
+/// Does this job push a server image, a manifest / `latest` tag, or an Artifact
+/// Registry artifact? Detected from what it DOES, not from its name, so a new
+/// or renamed publishing job is covered without editing a list.
+fn publishes_server_artifact(job: &GraphJob) -> bool {
+    let t = &job.text;
+    [
+        "docker/build-push-action",
+        "imagetools create",
+        "docker push",
+        "podman push",
+        "crane copy",
+        "crane cp",
+        "gcloud builds submit",
+        "gcloud artifacts docker",
+        "ghcr.io/noetl/server:latest",
+    ]
+    .iter()
+    .any(|m| t.contains(m))
+}
+
+/// Does `if:` opt out of the implicit success() (so `needs` alone gates nothing)?
+fn has_status_fn(cond: &str) -> bool {
+    ["always()", "failure()", "cancelled()", "success()"]
+        .iter()
+        .any(|f| cond.contains(f))
+}
+
+/// Simulate one run: `forced` fixes some job results; every other job runs (and,
+/// worst case, succeeds) iff its `needs` all succeeded — unless its `if:` uses a
+/// status function — and its `if:` evaluates true under `ctx` (GitHub's
+/// implicit success()). Returns job -> "success" | "skipped" | forced result.
+fn simulate(
+    graph: &Graph,
+    forced: &[(&str, &str)],
+    ctx: &[(&str, &str)],
+) -> std::collections::BTreeMap<String, String> {
+    let mut result: std::collections::BTreeMap<String, String> = forced
+        .iter()
+        .map(|(j, r)| (j.to_string(), r.to_string()))
+        .collect();
+    while result.len() < graph.len() {
+        let before = result.len();
+        for (name, job) in graph {
+            if result.contains_key(name) || !job.needs.iter().all(|n| result.contains_key(n)) {
+                continue;
+            }
+            let mut owned: Vec<(String, String)> = job
+                .needs
+                .iter()
+                .map(|n| (format!("needs.{n}.result"), result[n].clone()))
+                .collect();
+            owned.extend(ctx.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            let refs: Vec<(&str, &str)> = owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let needs_ok = job.cond.as_deref().is_some_and(has_status_fn)
+                || job.needs.iter().all(|n| result[n] == "success");
+            let runs = needs_ok && job.cond.as_deref().is_none_or(|c| eval_gate(c, &refs));
+            let r = if runs { "success" } else { "skipped" };
+            result.insert(name.clone(), r.to_string());
+        }
+        assert!(result.len() > before, "cycle or unknown job in `needs`");
+    }
+    result
+}
+
+/// Every publishing path can be enabled: an image exists, the AR variables are
+/// set, and either AR source is selected.
+const AR_SOURCES: [&str; 2] = ["", "cloudbuild"];
+
+fn publish_ctx(ar_source: &str) -> Vec<(&'static str, &str)> {
+    vec![
+        ("needs.verify-version.outputs.has_dockerfile", "true"),
+        ("vars.GCP_WIF_PROVIDER", "projects/1/providers/p"),
+        (
+            "vars.GCP_CLOUDBUILD_SA",
+            "sa@example.iam.gserviceaccount.com",
+        ),
+        ("vars.SERVER_AR_SOURCE", ar_source),
+    ]
+}
+
+fn publishers(graph: &Graph) -> Vec<String> {
+    graph
+        .iter()
+        .filter(|(_, j)| publishes_server_artifact(j))
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// What is wrong with how the workflow's publishing jobs wait for publish-crate.
+/// Empty = every one transitively needs it, lists it in its own `needs`, names
+/// `needs.publish-crate.result == 'success'` in its `if:`, and none runs in a
+/// simulated run where publish-crate failed, was skipped or was cancelled.
+fn publication_gate_violations(wf: &str) -> Vec<String> {
+    let graph = workflow_graph(wf);
+    if !graph.contains_key("publish-crate") {
+        return vec!["no publish-crate job".to_string()];
+    }
+    let pubs = publishers(&graph);
+    let mut v = Vec::new();
+    for p in &pubs {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![p.clone()];
+        while let Some(j) = stack.pop() {
+            for n in graph.get(&j).map(|g| g.needs.clone()).unwrap_or_default() {
+                if seen.insert(n.clone()) {
+                    stack.push(n);
+                }
+            }
+        }
+        if !seen.contains("publish-crate") {
+            v.push(format!(
+                "`{p}` publishes a server artifact but does not (transitively) need publish-crate"
+            ));
+        }
+        let job = &graph[p];
+        if !job.needs.iter().any(|n| n == "publish-crate") {
+            v.push(format!(
+                "`{p}` does not list publish-crate in its own `needs`"
+            ));
+        }
+        if !job
+            .cond
+            .as_deref()
+            .unwrap_or("")
+            .contains("needs.publish-crate.result == 'success'")
+        {
+            v.push(format!(
+                "`{p}`'s `if:` lacks `needs.publish-crate.result == 'success'`"
+            ));
+        }
+    }
+    for crate_r in ["failure", "skipped", "cancelled"] {
+        for src in AR_SOURCES {
+            let ran = simulate(
+                &graph,
+                &[("verify-version", "success"), ("publish-crate", crate_r)],
+                &publish_ctx(src),
+            );
+            for p in &pubs {
+                if ran[p] == "success" {
+                    v.push(format!(
+                        "`{p}` publishes although publish-crate is {crate_r} (SERVER_AR_SOURCE='{src}')"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// ⚠ #616 r4, on the REAL workflow: no image, manifest, `latest` or Artifact
+/// Registry publication can run unless publish-crate succeeded.
+#[test]
+fn every_server_artifact_publication_waits_for_the_core_publish() {
+    let wf = include_str!("../.github/workflows/release.yml");
+    let graph = workflow_graph(wf);
+    let pubs = publishers(&graph);
+    // Detection must see every known publication path, or the guard is vacuous.
+    for want in [
+        "publish-image",
+        "publish-manifest",
+        "publish-ar",
+        "publish-ar-cloudbuild",
+    ] {
+        assert!(
+            pubs.iter().any(|p| p == want),
+            "publication detection no longer sees `{want}`; found {pubs:?}"
+        );
+    }
+    assert!(
+        !pubs
+            .iter()
+            .any(|p| p == "publish-crate" || p == "github-release"),
+        "publication detection is too broad: {pubs:?}"
+    );
+
+    let bad = publication_gate_violations(wf);
+    assert!(
+        bad.is_empty(),
+        "server artifacts can go public without the core on crates.io: {bad:?}"
+    );
+
+    // Positive control: with publish-crate green, every publication path runs
+    // for the AR source that selects it (the gate is not "never").
+    let mut ran_somewhere = std::collections::BTreeSet::new();
+    for src in AR_SOURCES {
+        let ran = simulate(
+            &graph,
+            &[("verify-version", "success"), ("publish-crate", "success")],
+            &publish_ctx(src),
+        );
+        for p in &pubs {
+            if ran[p] == "success" {
+                ran_somewhere.insert(p.clone());
+            }
+        }
+        assert_eq!(
+            ran["github-release"], "success",
+            "release blocked with everything green (SERVER_AR_SOURCE='{src}')"
+        );
+    }
+    assert_eq!(
+        ran_somewhere.len(),
+        pubs.len(),
+        "with publish-crate green some publication never runs: ran {ran_somewhere:?} of {pubs:?}"
+    );
+}
+
+/// Mutation fixtures: each weakening of the real release.yml must be caught.
+#[test]
+fn publication_gate_mutation_fixtures() {
+    let wf = include_str!("../.github/workflows/release.yml");
+    assert!(publication_gate_violations(wf).is_empty());
+    let mutate = |src: &str, from: &str, to: &str| -> String {
+        assert_eq!(
+            src.matches(from).count(),
+            1,
+            "fixture anchor drifted: `{from}`"
+        );
+        src.replace(from, to)
+    };
+    let expect = |label: &str, mutated: &str, needle: &str| {
+        let v = publication_gate_violations(mutated);
+        assert!(
+            v.iter().any(|m| m.contains(needle)),
+            "mutation `{label}` not caught (want `{needle}`); got {v:?}"
+        );
+    };
+
+    // 1. The pre-r4 shape: publish-image needs only verify-version.
+    let m = mutate(
+        wf,
+        "    needs: [verify-version, publish-crate]\n    if: ${{ needs.publish-crate.result == 'success' && needs.verify-version.outputs.has_dockerfile == 'true' }}\n    steps:",
+        "    needs: verify-version\n    if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' }}\n    steps:",
+    );
+    expect(
+        "publish-image ungated",
+        &m,
+        "`publish-image` publishes although publish-crate is failure",
+    );
+    expect(
+        "publish-image ungated",
+        &m,
+        "`publish-image` publishes a server artifact but does not (transitively) need publish-crate",
+    );
+
+    // 2. The pre-r4 Cloud Build fallback: only verify-version.
+    let m = mutate(
+        wf,
+        "    needs: [verify-version, publish-crate]\n    # Fallback only",
+        "    needs: [verify-version]\n    # Fallback only",
+    );
+    let m = mutate(
+        &m,
+        "if: ${{ needs.publish-crate.result == 'success' && needs.verify-version.outputs.has_dockerfile == 'true' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_CLOUDBUILD_SA != '' && vars.SERVER_AR_SOURCE == 'cloudbuild' }}",
+        "if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_CLOUDBUILD_SA != '' && vars.SERVER_AR_SOURCE == 'cloudbuild' }}",
+    );
+    expect(
+        "cloudbuild ungated",
+        &m,
+        "`publish-ar-cloudbuild` publishes although publish-crate is failure (SERVER_AR_SOURCE='cloudbuild')",
+    );
+
+    // 3. always() on the manifest without the explicit result check: `needs`
+    //    stops gating, so a skipped crate (and image) no longer skips it.
+    let m = mutate(
+        wf,
+        "    needs: [verify-version, publish-crate, publish-image]\n    if: ${{ needs.publish-crate.result == 'success' && needs.verify-version.outputs.has_dockerfile == 'true' }}",
+        "    needs: [verify-version, publish-crate, publish-image]\n    if: ${{ always() && needs.verify-version.outputs.has_dockerfile == 'true' }}",
+    );
+    expect(
+        "manifest under always()",
+        &m,
+        "`publish-manifest` publishes although publish-crate is skipped",
+    );
+
+    // 4. A NEW publishing job, named innocently, wired only to verify-version:
+    //    caught by what it does, not by its name.
+    let m = format!(
+        "{wf}\n  retag-stable:\n    runs-on: ubuntu-latest\n    needs: verify-version\n    steps:\n      - run: docker buildx imagetools create -t ghcr.io/noetl/server:stable ghcr.io/noetl/server:1.0.0\n"
+    );
+    expect(
+        "new retag job",
+        &m,
+        "`retag-stable` publishes a server artifact but does not (transitively) need publish-crate",
+    );
+    expect(
+        "new retag job",
+        &m,
+        "`retag-stable` publishes although publish-crate is cancelled",
+    );
+
+    // 5. publish-ar keeps only the transitive edge: still flagged, because one
+    //    always() upstream would open it.
+    let m = mutate(
+        wf,
+        "    needs: [verify-version, publish-crate, publish-manifest]",
+        "    needs: [verify-version, publish-manifest]",
+    );
+    expect(
+        "publish-ar direct edge",
+        &m,
+        "`publish-ar` does not list publish-crate in its own `needs`",
+    );
+
+    // The simulator honours GitHub's implicit success(): without a status
+    // function a skipped need skips the job even when its `if:` is true.
+    let g = workflow_graph(
+        "jobs:\n  a:\n    runs-on: x\n  b:\n    needs: a\n    if: ${{ vars.X == '' }}\n    runs-on: x\n  c:\n    needs: a\n    if: ${{ always() }}\n    runs-on: x\n  d:\n    needs: a\n    runs-on: x\n",
+    );
+    let r = simulate(&g, &[("a", "skipped")], &[]);
+    assert_eq!(r["b"], "skipped");
+    assert_eq!(r["c"], "success");
+    assert_eq!(r["d"], "skipped");
+    let r = simulate(&g, &[("a", "success")], &[]);
+    assert_eq!((r["b"].as_str(), r["d"].as_str()), ("success", "success"));
+}
