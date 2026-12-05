@@ -1163,12 +1163,16 @@ pub struct FrameSpec {
     /// Max rows claimed per frame (the claim SQL's `LIMIT {{ __frame_max_rows }}`).
     #[serde(default)]
     pub max_rows: Option<NumberOrTemplate<i64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
     pub max_seconds: Option<NumberOrTemplate<f64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
     pub max_bytes: Option<NumberOrTemplate<i64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
     pub lease_seconds: Option<NumberOrTemplate<f64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
     pub heartbeat_seconds: Option<NumberOrTemplate<f64>>,
     /// Rows of one frame to dispatch concurrently (1 = sequential within frame).
@@ -1208,6 +1212,7 @@ pub struct LoopSpec {
     pub mode: LoopMode,
 
     /// Maximum concurrent iterations in parallel mode / frames in cursor mode.
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
     pub max_in_flight: Option<NumberOrTemplate<i32>>,
 

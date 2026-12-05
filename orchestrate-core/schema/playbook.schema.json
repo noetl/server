@@ -190,7 +190,8 @@
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "lease_seconds": {
           "anyOf": [
@@ -216,7 +217,8 @@
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "max_bytes": {
           "anyOf": [
@@ -237,7 +239,8 @@
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "max_rows": {
           "anyOf": [
@@ -285,7 +288,8 @@
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "process": {
           "default": null,
@@ -513,7 +517,7 @@
             }
           ],
           "default": null,
-          "description": "Maximum concurrent iterations in parallel mode / frames in cursor mode."
+          "description": "Maximum concurrent iterations in parallel mode / frames in cursor mode.\nParsed but not yet enforced by the orchestrator; a templated value is accepted but not validated."
         },
         "mode": {
           "$ref": "#/$defs/LoopMode",
