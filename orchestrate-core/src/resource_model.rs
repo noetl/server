@@ -53,6 +53,10 @@ pub const LABELS: [&str; 6] = [
 const W: &str = "noetl/worker@d1c9584";
 const T: &str = "noetl/tools@v4.6.0 (the version noetl/worker pins)";
 const SL: &str = "noetl/ai-meta wiki Sessions-Log";
+/// Where tool retry is parsed and applied: noetl/tools#127, not yet in the tools
+/// version noetl/worker pins (`T`), whose registry.rs only parsed `retry:`.
+const TOOL_RETRY_SRC: &str =
+    "noetl/tools#127 src/retry.rs (RetryConfig::from_value; newer than the v4.6.0 noetl/worker pins)";
 
 fn src(repo: &str, path: &str) -> String {
     format!("{repo} {path}")
@@ -101,8 +105,16 @@ fn step_kinds() -> Value {
         },
         "tool_retry": {
             "label": "DEFAULT",
-            "text": "A tool's retry: block is applied by the tools registry (noetl-tools >= next release; older workers parse it but run the tool once). The server validates its shape at registration and in /api/dsl/validate: retry: must be a mapping (not true or an integer) with keys max_retries | max_attempts (max_attempts = total runs), initial_delay_ms | initial_delay | backoff_seconds | numeric backoff (seconds), backoff strategy (exponential, linear, fixed), max_delay_ms | max_delay (seconds), backoff_multiplier (>= 1), retry_on_status (HTTP codes), retry_on (timeout, http, database, io, process, execution, connection, connection_error); at most one key per | group, the same rules noetl-tools applies. The worker caps max_retries at 10 and max_delay at 60 s. retry: is refused on kind playbook and agent (it would dispatch a second child execution) and warned on append-mode transfer (a retry after a partial write duplicates rows). Budget each retried step as up to max_attempts full tool runs plus backoff, all holding the slot.",
-            "source": src(T, "src/registry.rs:36-68")
+            "text": "A tool's retry: block is applied by the tools registry (noetl-tools >= the release carrying noetl/tools#127; older workers parse it but run the tool once). The server validates its shape at registration and in /api/dsl/validate: retry: must be a mapping (not true or an integer) with keys max_retries | max_attempts (max_attempts = total runs), initial_delay_ms | initial_delay | backoff_seconds | numeric backoff (seconds), backoff strategy (exponential, linear, fixed), max_delay_ms | max_delay (seconds), backoff_multiplier (>= 1), retry_on_status (HTTP codes), retry_on (timeout, http, database, io, process, execution, connection, connection_error); at most one key per | group, the same rules noetl-tools applies. The worker caps max_retries at 10 and max_delay at 60 s. retry: is refused on kind playbook and agent (it would dispatch a second child execution) and warned on append-mode transfer (a retry after a partial write duplicates rows). Budget each retried step as up to max_attempts full tool runs plus backoff, all holding the slot.",
+            "source": TOOL_RETRY_SRC
+        },
+        // Deprecated alias of `tool_retry`, kept so a reader of the old key still
+        // finds it (the shape is unchanged, so RESOURCE_MODEL_VERSION is not bumped).
+        // The old text said retry was inert; it no longer is.
+        "retry_config_inert": {
+            "label": "DEFAULT",
+            "text": "DEPRECATED key: read tool_retry. Despite this key's name, a tool's retry: block is no longer inert: the tools registry applies it (noetl-tools >= the release carrying noetl/tools#127; older workers parse it but run the tool once), and the server validates its shape at registration. Budget retried steps as described under tool_retry.",
+            "source": TOOL_RETRY_SRC
         },
         "kinds": [
             {

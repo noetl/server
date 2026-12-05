@@ -668,8 +668,8 @@ fn collect_tool_kinds(
 }
 
 /// Collect every tool block (the mapping that carries `kind`, `retry`, …) in a
-/// workflow tree, labelled with the step — or, for the list form, the tool item's
-/// own `name` — it belongs to. Shared by the kind check and the retry check so the
+/// workflow tree, labelled with the step — or, for a pipeline item, the item's own
+/// `name` or label key ([`collect_one_tool_blocks`]) — it belongs to. Shared by the kind check and the retry check so the
 /// two can never disagree about which blocks exist.
 fn collect_tool_blocks<'a>(
     node: &'a serde_yaml::Value,
@@ -702,27 +702,7 @@ fn collect_tool_blocks<'a>(
                 // nothing to validate, so an unknown kind registered cleanly and
                 // failed when the step ran — the precise failure noetl/ai-meta#256
                 // exists to prevent. noetl/ai-meta#432.
-                match tool {
-                    serde_yaml::Value::Sequence(items) => {
-                        for item in items.iter().filter(|i| i.is_mapping()) {
-                            // Prefer the tool item's own `name`: a step with
-                            // several tools would otherwise report every kind
-                            // against the step name, and the error message would
-                            // not say which tool was wrong.
-                            let label = item
-                                .get(serde_yaml::Value::from("name"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .or_else(|| here.clone())
-                                .unwrap_or_else(|| "<unnamed>".into());
-                            out.push((label, item));
-                        }
-                    }
-                    serde_yaml::Value::Mapping(_) => {
-                        out.push((here.clone().unwrap_or_else(|| "<unnamed>".into()), tool));
-                    }
-                    _ => {}
-                }
+                collect_one_tool_blocks(tool, here.clone(), out);
             }
             for (_k, v) in map {
                 collect_tool_blocks(v, here.clone(), out);
@@ -733,6 +713,60 @@ fn collect_tool_blocks<'a>(
                 collect_tool_blocks(v, step.clone(), out);
             }
         }
+        _ => {}
+    }
+}
+
+/// Collect the tool block(s) of one `tool:` value, in every shape the DSL accepts
+/// (`ToolDefinition` / `PipelineItem` in orchestrate-core):
+///
+/// - mapping form: `tool: { kind: python, ... }`;
+/// - flat pipeline item: `tool: [ { name: a, kind: python, ... } ]`;
+/// - nested (label-as-key) pipeline item: `tool: [ { a: { kind: python, ... } } ]`.
+///
+/// A pipeline item is labelled by its own name (flat `name`, or the nested key), so a
+/// step with several tools says which one is wrong. Same flat-vs-nested rule as
+/// `PipelineItem`'s untagged decode: an item with a top-level `kind` is flat; one
+/// without is nested, and each of its values carrying a `kind` is a labelled spec.
+fn collect_one_tool_blocks<'a>(
+    tool: &'a serde_yaml::Value,
+    here: Option<String>,
+    out: &mut Vec<(String, &'a serde_yaml::Value)>,
+) {
+    let has_kind = |v: &serde_yaml::Value| v.get(serde_yaml::Value::from("kind")).is_some();
+    let fallback = || here.clone().unwrap_or_else(|| "<unnamed>".into());
+    match tool {
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                let serde_yaml::Value::Mapping(m) = item else {
+                    continue;
+                };
+                let nested: Vec<(String, &'a serde_yaml::Value)> = if has_kind(item) {
+                    Vec::new()
+                } else {
+                    m.iter()
+                        .filter(|(_, spec)| spec.is_mapping() && has_kind(spec))
+                        .map(|(label, spec)| {
+                            let label = label.as_str().map(str::to_string).unwrap_or_else(fallback);
+                            (label, spec)
+                        })
+                        .collect()
+                };
+                if nested.is_empty() {
+                    // Flat item. Prefer its own `name`: a step with several tools
+                    // would otherwise report every finding against the step name.
+                    let label = item
+                        .get(serde_yaml::Value::from("name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(fallback);
+                    out.push((label, item));
+                } else {
+                    out.extend(nested);
+                }
+            }
+        }
+        serde_yaml::Value::Mapping(_) => out.push((fallback(), tool)),
         _ => {}
     }
 }
@@ -2440,6 +2474,107 @@ mod tool_retry_validation_tests {
         let errs = errors(&y);
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert_eq!(errs[0].step, "fetch");
+    }
+
+    /// Both pipeline item shapes `PipelineItem` decodes — flat (`- name: a` +
+    /// `kind:`) and nested label-as-key (`- a: {kind: ...}`) — are walked, each
+    /// reported under its own label, for every rule: unknown keys, child-kind
+    /// retries, and the append-transfer warning. Checked through
+    /// `registration_checks`, the function `CatalogService::register` runs.
+    #[test]
+    fn both_pipeline_item_forms_are_checked() {
+        for (form, src) in [
+            (
+                "flat",
+                "workflow:\n\
+                 \x20 - step: s\n\
+                 \x20   tool:\n\
+                 \x20     - name: fetch\n\
+                 \x20       kind: http\n\
+                 \x20       retry:\n\
+                 \x20         bogus: 1\n\
+                 \x20     - name: child\n\
+                 \x20       kind: playbook\n\
+                 \x20       path: x/y\n\
+                 \x20       retry:\n\
+                 \x20         max_attempts: 2\n\
+                 \x20     - name: load\n\
+                 \x20       kind: transfer\n\
+                 \x20       retry:\n\
+                 \x20         max_attempts: 2\n",
+            ),
+            (
+                "nested",
+                "workflow:\n\
+                 \x20 - step: s\n\
+                 \x20   tool:\n\
+                 \x20     - fetch:\n\
+                 \x20         kind: http\n\
+                 \x20         retry:\n\
+                 \x20           bogus: 1\n\
+                 \x20     - child:\n\
+                 \x20         kind: playbook\n\
+                 \x20         path: x/y\n\
+                 \x20         retry:\n\
+                 \x20           max_attempts: 2\n\
+                 \x20     - load:\n\
+                 \x20         kind: transfer\n\
+                 \x20         retry:\n\
+                 \x20           max_attempts: 2\n",
+            ),
+        ] {
+            let y: serde_yaml::Value = serde_yaml::from_str(src).unwrap();
+            let all = tool_retry_findings(&y);
+            let got: Vec<(&str, &str)> = all.iter().map(|f| (f.step.as_str(), f.rule)).collect();
+            assert_eq!(
+                got,
+                [
+                    ("fetch", "retry_unknown_key"),
+                    ("child", "retry_on_child_kind"),
+                    ("load", "retry_on_append_transfer"),
+                ],
+                "{form}: {all:?}"
+            );
+            assert_eq!(all[2].severity, RetrySeverity::Warning, "{form}");
+            let e = registration_checks(&y, "playbook")
+                .expect_err(form)
+                .to_string();
+            assert!(e.contains("fetch") && e.contains("child"), "{form}: {e}");
+        }
+
+        // Clean nested and flat items, mixed in one pipeline, register.
+        let ok: serde_yaml::Value = serde_yaml::from_str(
+            "workflow:\n\
+             \x20 - step: s\n\
+             \x20   tool:\n\
+             \x20     - fetch:\n\
+             \x20         kind: http\n\
+             \x20         retry:\n\
+             \x20           max_attempts: 3\n\
+             \x20     - name: shape\n\
+             \x20       kind: python\n\
+             \x20       retry:\n\
+             \x20         retry_on: [timeout]\n",
+        )
+        .unwrap();
+        assert!(tool_retry_findings(&ok).is_empty());
+        assert!(registration_checks(&ok, "playbook").is_ok());
+    }
+
+    /// The kind check shares the walk, so a bad kind in a nested pipeline item is
+    /// refused too, named by its label.
+    #[test]
+    fn a_bad_kind_in_a_nested_pipeline_item_is_refused() {
+        let y: serde_yaml::Value = serde_yaml::from_str(
+            "workflow:\n\
+             \x20 - step: s\n\
+             \x20   tool:\n\
+             \x20     - fetch:\n\
+             \x20         kind: bogus_nested\n",
+        )
+        .unwrap();
+        let e = registration_checks(&y, "playbook").unwrap_err().to_string();
+        assert!(e.contains("step 'fetch' has kind 'bogus_nested'"), "{e}");
     }
 
     #[test]
