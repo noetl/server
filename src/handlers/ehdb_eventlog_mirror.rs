@@ -983,8 +983,14 @@ mod tests {
             ),
             AttemptOutcome::Retryable(_)
         ));
-        assert!(matches!(classify_reply(502, "{}"), AttemptOutcome::Retryable(_)));
-        assert!(matches!(classify_reply(502, "not json"), AttemptOutcome::Retryable(_)));
+        assert!(matches!(
+            classify_reply(502, "{}"),
+            AttemptOutcome::Retryable(_)
+        ));
+        assert!(matches!(
+            classify_reply(502, "not json"),
+            AttemptOutcome::Retryable(_)
+        ));
         assert_eq!(classify_reply(503, ""), classify_status(503));
     }
 
@@ -1004,10 +1010,17 @@ mod tests {
         let r = deliver(&batch_for(&base, exec, &[444_111])).await;
 
         assert_eq!(r, DeliveryResult::Refused("oversize"));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "no retries for a payload that can never fit");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no retries for a payload that can never fit"
+        );
         assert_eq!(outcome_count("oversize") - before_over, 1);
         assert_eq!(outcome_count("dropped") - before_drop, 0, "not a drop");
-        assert!(is_unmirrorable(444_111), "the repair must be able to skip it");
+        assert!(
+            is_unmirrorable(444_111),
+            "the repair must be able to skip it"
+        );
         assert!(
             !crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec),
             "hinting it would re-send it every sweep — the #444 loop"
@@ -1032,7 +1045,11 @@ mod tests {
         let before_drop = outcome_count("dropped");
         let r = deliver_from(&batch_for(&base, 444_002, &[1]), 1).await;
         assert_eq!(r, DeliveryResult::Dropped);
-        assert_eq!(hits.load(Ordering::SeqCst), 8, "1 first + 7 resumed = the old budget of 8");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            8,
+            "1 first + 7 resumed = the old budget of 8"
+        );
         assert_eq!(outcome_count("dropped") - before_drop, 1);
 
         // And a resumed success is `recovered`, not `mirrored`.
@@ -1060,10 +1077,16 @@ mod tests {
         assert_eq!(inflight_floor(exec), Some(40));
         // A coalesced batch (the drain merges per execution) settles its ids.
         let mut merged = batch_for("http://x", exec, &[40]);
-        merged.records.extend(batch_for("http://x", exec, &[41]).records);
+        merged
+            .records
+            .extend(batch_for("http://x", exec, &[41]).records);
         register_inflight(&batch_for("http://x", exec, &[41]));
         settle_inflight(&merged);
-        assert_eq!(inflight_floor(exec), None, "fully settled executions hold nothing back");
+        assert_eq!(
+            inflight_floor(exec),
+            None,
+            "fully settled executions hold nothing back"
+        );
     }
 
     /// The floor can never blind the comparator: a stuck registration ages out.

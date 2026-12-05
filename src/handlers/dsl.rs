@@ -295,8 +295,21 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
             execute_verdict = "reject";
         }
     }
+    // Non-fatal: keys the grammar does not define and fields the engine ignores
+    // (step `vars`, router-arc `args`, list-form `next[].set`). Reported from the
+    // shared core parser so the CLI shows the same list; they never change
+    // `valid` or either verdict. This is the only warning walk for the request:
+    // `parse_verdict` goes through `parse_playbook`, which does no warning work.
+    let warnings: Vec<Value> = match (kind.as_deref(), serde_yaml::from_str(content)) {
+        (Some("playbook"), Ok(doc)) => noetl_orchestrate_core::parse::playbook_warnings(&doc)
+            .into_iter()
+            .map(|w| finding(w.rule, w.message, w.step, Some(w.path)))
+            .collect(),
+        _ => Vec::new(),
+    };
     json!({
         "valid": findings.is_empty(),
+        "warnings": warnings,
         "register_verdict": register_verdict,
         "execute_verdict": execute_verdict,
         "kind": kind,
@@ -496,6 +509,40 @@ mod tests {
         assert_eq!(r["register_verdict"], "accept", "{r}");
         assert_eq!(r["execute_verdict"], "reject");
         assert_eq!(rules(&r), vec!["playbook_rule"]);
+    }
+
+    #[test]
+    fn warnings_are_reported_without_changing_validity() {
+        let doc = GOOD.replace(
+            "  next: end\n",
+            "  vars: { total: 1 }\n  retries: 3\n  next: end\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["valid"], true, "{r}");
+        assert_eq!(r["execute_verdict"], "accept");
+        let w: Vec<(String, String)> = r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                (
+                    w["rule"].as_str().unwrap().to_string(),
+                    w["path"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert!(
+            w.contains(&("unknown_key".into(), "workflow[0].retries".into())),
+            "{r}"
+        );
+        assert!(
+            w.contains(&("ignored_field".into(), "workflow[0].vars".into())),
+            "{r}"
+        );
+        assert_eq!(
+            validate_document(kb(ToolKindGates::OFF), GOOD)["warnings"],
+            json!([])
+        );
     }
 
     #[test]
