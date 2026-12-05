@@ -697,6 +697,22 @@ pub fn purity(v: &Value) -> Result<(), Impure> {
     Ok(())
 }
 
+/// The build-time gate for a compiled playbook (`plugins/playbook-wasm`
+/// `build.rs`). Returns the JSON value the module embeds.
+///
+/// The YAML must first pass the shared parser ([`crate::parse::parse_playbook`],
+/// what the server runs at execute time), so a playbook the server would refuse
+/// cannot be baked into a module. Without it, `playbook_value` turned a YAML
+/// non-finite float in `next` (`when: .nan`) into JSON `null`, an unconditional
+/// transition, and a target-shaped `next` map compiled and failed only when
+/// the module was invoked (review r10). Then the value must be [`purity`]-clean.
+pub fn compile_check(yaml: &str) -> Result<Value, String> {
+    crate::parse::parse_playbook(yaml).map_err(|e| format!("it does not parse: {e}"))?;
+    let value = playbook_value(yaml).map_err(|e| e.to_string())?;
+    purity(&value).map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
 // ---------------------------------------------------------------------------
 // In-memory store (tests, the CLI, the WASM runner)
 // ---------------------------------------------------------------------------
@@ -1201,5 +1217,48 @@ mod tests {
         let (l, reason) = plan(&r, None, false).unwrap();
         assert_eq!(reason, Reason::Import);
         assert!(store().lookup(&l).is_none());
+    }
+
+    /// Review r10: the compiled-playbook gate runs the shared parser before
+    /// embedding, so what the server refuses cannot become a module. Uses the
+    /// plugin's own example playbooks (the files its CI builds).
+    #[test]
+    fn compile_check_runs_the_shared_parser_then_purity() {
+        const EX: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../plugins/playbook-wasm/examples"
+        );
+        let read = |f: &str| {
+            std::fs::read_to_string(format!("{EX}/{f}")).unwrap_or_else(|e| panic!("{f}: {e}"))
+        };
+        for ok in ["sum.yaml", "sum_v2.yaml"] {
+            let yaml = read(ok);
+            let v = compile_check(&yaml).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            assert_eq!(
+                v,
+                playbook_value(&yaml).unwrap(),
+                "{ok}: embeds the same value"
+            );
+        }
+        let err = compile_check(&read("nonfinite.yaml")).unwrap_err();
+        assert!(
+            err.contains("does not parse") && err.contains(".nan"),
+            "{err}"
+        );
+        let err = compile_check(&read("target_shaped.yaml")).unwrap_err();
+        assert!(
+            err.contains("does not parse") && err.contains("but no `arcs`"),
+            "{err}"
+        );
+        let err = compile_check(&read("impure.yaml")).unwrap_err();
+        assert!(
+            err.contains("step 'fetch'") && err.contains("not pure"),
+            "{err}"
+        );
+        // Inline: a parse-clean pure playbook passes; an unknown step does not.
+        compile_check(PB).expect("pure and valid");
+        let dangling = format!("{PB}    next: nowhere\n");
+        let err = compile_check(&dangling).unwrap_err();
+        assert!(err.contains("unknown step 'nowhere'"), "{err}");
     }
 }

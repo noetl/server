@@ -1434,11 +1434,11 @@ workflow:
         }
     }
 
-    /// Review r9: a map shaped like a single target (`step`, and neither
-    /// `arcs` nor `spec`) used to decode as a router with no arcs, which
-    /// validates clean and ends the run without dispatching `end` (origin/main
-    /// at 0.2.0 does the same). It is now a parse error with migration
-    /// guidance, on the playbook path and on a direct decode.
+    /// Reviews r9/r10: a map shaped like a single target (`step` and no
+    /// `arcs`, with or without `spec`) used to decode as a router with no
+    /// arcs, which validates clean and ends the run without dispatching `end`
+    /// (origin/main at 0.2.0 does the same). It is now a parse error with
+    /// migration guidance, on the playbook path and on a direct decode.
     #[test]
     fn target_shaped_next_maps_are_errors_not_empty_routers() {
         for bad in [
@@ -1448,6 +1448,11 @@ workflow:
             "{step: end, ext: 1}",
             "{step: [end]}",
             "{step: null}",
+            // r10: `spec` does not make it a router; only `arcs` does.
+            "{step: end, spec: {mode: exclusive}}",
+            "{step: end, spec: {mode: inclusive}, when: \"{{ true }}\"}",
+            "{step: end, spec: null}",
+            "{step: end, spec: {}}",
         ] {
             let yaml = doc(&format!(
                 "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {bad}\n  - step: end\n    tool: {{ kind: noop }}\n"
@@ -1471,11 +1476,12 @@ workflow:
             let err = serde_yaml::from_str::<NextSpec>(bad).expect_err(bad);
             assert!(err.to_string().contains("no `arcs`"), "{bad}: {err}");
         }
-        // A router that has `arcs` or `spec` is not target-shaped: a stray
-        // `step` beside it stays an unknown key (a warning), as before.
+        // A router that has `arcs` is not target-shaped: a stray `step`
+        // beside it stays an unknown key (a warning), as before.
         for ok in [
             "{step: end, arcs: [{step: end}]}",
             "{step: end, spec: {mode: exclusive}, arcs: [{step: end}]}",
+            "{step: end, spec: null, arcs: [{step: end}]}",
         ] {
             let yaml = doc(&format!(
                 "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {ok}\n  - step: end\n    tool: {{ kind: noop }}\n"
@@ -1727,6 +1733,86 @@ workflow:
                 other => panic!("next: {next} decoded as {other:?}"),
             };
             assert_eq!(step, "end", "next: {next}");
+        }
+    }
+
+    /// Review r10, owner decision: a complex (`? [a, b]: 1`) or custom-tagged
+    /// (`!custom k: 1`) key placed DIRECTLY on a list target, a router arc or
+    /// a router spec is a hard error, same as origin/main (whose untagged
+    /// buffer refused both). This is the one exception to warn-only unknown
+    /// keys. Before r10 a custom-tagged key there was accepted, and
+    /// `!custom when: x` silently set `when` (see `KeyChecked`). Such keys
+    /// inside an unknown or ignored value only warn (test above), and directly
+    /// on the router map itself they are skipped like any unknown key (the
+    /// router key visitor accepts every key shape), pinned here as the
+    /// contrast, with core-tagged and non-string scalar keys.
+    #[test]
+    fn complex_or_tagged_keys_directly_on_targets_arcs_and_specs_are_errors() {
+        for bad in [
+            // List target.
+            "[{step: end, ? [a, b]: 1}]",
+            "[{step: end, ? {k: v}: 1}]",
+            "[{step: end, !custom k: 1}]",
+            "[{step: end, !custom when: \"{{ true }}\"}]",
+            "[{!custom step: end}]",
+            // Router arc.
+            "{arcs: [{step: end, ? [a, b]: 1}]}",
+            "{arcs: [{step: end, ? {k: v}: 1}]}",
+            "{arcs: [{step: end, !custom k: 1}]}",
+            "{arcs: [{step: end, !custom when: \"{{ true }}\"}]}",
+            // Router spec.
+            "{spec: {mode: exclusive, ? [a]: 1}, arcs: [{step: end}]}",
+            "{spec: {? {k: v}: 1}, arcs: [{step: end}]}",
+            "{spec: {mode: exclusive, !custom k: 1}, arcs: [{step: end}]}",
+            "{spec: {!custom mode: inclusive}, arcs: [{step: end}]}",
+        ] {
+            let yaml = with_next(bad);
+            match parse_playbook(&yaml) {
+                Err(ParseError::Parse(_)) => {}
+                other => panic!("next: {bad} must be a parse error, got {other:?}"),
+            }
+            match parse_playbook_with(&yaml, &ParseOptions::default()) {
+                Err(ParseError::Parse(_)) => {}
+                other => panic!("next: {bad} must be a parse error (with), got {other:?}"),
+            }
+            assert!(serde_yaml::from_str::<NextSpec>(bad).is_err(), "{bad}");
+        }
+        // Contrast: directly on the router map, any key shape is an unknown
+        // key and the playbook parses.
+        for ok in [
+            "{arcs: [{step: end}], ? [a, b]: 1}",
+            "{arcs: [{step: end}], !custom k: 1}",
+        ] {
+            let pb = parse_playbook(&with_next(ok)).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+            assert!(
+                matches!(pb.workflow[0].next.as_ref(), Some(NextSpec::Router(r)) if r.arcs.len() == 1),
+                "{ok}"
+            );
+            parse_playbook_with(&with_next(ok), &ParseOptions::default())
+                .unwrap_or_else(|e| panic!("{ok} (with): {e:?}"));
+        }
+        // Contrast: a core-tagged string key is a plain key, and a non-string
+        // scalar key is an unknown key (a warning). Neither ever fills a
+        // field: origin/main read `1: x` as field #1 (`when`).
+        for (ok, path) in [
+            ("[{step: end, !!str k: 1}]", "next[0].k"),
+            ("[{step: end, 1: x}]", "next[0].1"),
+            ("[{step: end, true: x}]", "next[0].true"),
+            ("{arcs: [{step: end, 1: x}]}", "next.arcs[0].1"),
+            ("{spec: {0: x}, arcs: [{step: end}]}", "next.spec.0"),
+        ] {
+            let parsed = parse_playbook_with(&with_next(ok), &ParseOptions::default())
+                .unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+            let paths: Vec<&str> = parsed.warnings.iter().map(|w| w.path.as_str()).collect();
+            assert_eq!(paths, vec![format!("workflow[0].{path}")], "{ok}");
+            match parsed.playbook.workflow[0].next.as_ref().expect("next") {
+                NextSpec::Targets(t) => assert_eq!(t[0].when, None, "{ok}"),
+                NextSpec::Router(r) => {
+                    assert_eq!(r.arcs[0].when, None, "{ok}");
+                    assert_eq!(r.spec.as_ref().and_then(|s| s.mode.clone()), None, "{ok}");
+                }
+                other => panic!("{ok}: {other:?}"),
+            }
         }
     }
 

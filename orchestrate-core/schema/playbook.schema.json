@@ -489,7 +489,12 @@
       "type": "object"
     },
     "NextRouter": {
-      "description": "Canonical v10 next router format with spec and arcs.",
+      "dependentRequired": {
+        "step": [
+          "arcs"
+        ]
+      },
+      "description": "Canonical v10 next router format with spec and arcs. A map with `step` but\nno `arcs` is refused (with or without `spec`): write a single target as\n`next: [{step: end}]` or `next: {arcs: [{step: end}]}`.",
       "properties": {
         "arcs": {
           "default": [],

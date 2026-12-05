@@ -572,12 +572,18 @@ mod tests {
         }
     }
 
-    /// Review r9: a target-shaped `next` map (`step`, no `arcs`/`spec`) used to
-    /// decode as an empty router and validate clean, ending the run without
-    /// dispatching `end`; it is now a parse error that says how to migrate.
+    /// Reviews r9/r10: a target-shaped `next` map (`step` and no `arcs`, with
+    /// or without `spec`, including `spec: null`) used to decode as an empty
+    /// router and validate clean, ending the run without dispatching `end`;
+    /// it is now a parse error that says how to migrate.
     #[test]
     fn a_target_shaped_next_map_is_playbook_parse_with_guidance() {
-        for bad in ["{step: end}", "{step: end, when: \"{{ true }}\"}"] {
+        for bad in [
+            "{step: end}",
+            "{step: end, when: \"{{ true }}\"}",
+            "{step: end, spec: {mode: exclusive}}",
+            "{step: end, spec: null}",
+        ] {
             let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
             let r = validate_document(kb(ToolKindGates::OFF), &doc);
             // `register_verdict` is not pinned: registration only parses with

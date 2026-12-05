@@ -937,8 +937,18 @@ pub struct NextRouterSpec {
     pub mode: Option<String>,
 }
 
-/// Canonical v10 next router format with spec and arcs.
+/// Canonical v10 next router format with spec and arcs. A map with `step` but
+/// no `arcs` is refused (with or without `spec`): write a single target as
+/// `next: [{step: end}]` or `next: {arcs: [{step: end}]}`.
+//
+// `dependentRequired` mirrors that rule of the custom `NextSpec` decoder
+// (`next_spec_de`, reviews r9/r10), so the published schema refuses what the
+// parser refuses; `tests/schema_parity.rs` pins the two together.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(extend("dependentRequired" = {"step": ["arcs"]}))
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextRouter {
     /// Router specification (mode: exclusive/inclusive).
@@ -1023,9 +1033,10 @@ mod next_spec_de {
     pub(super) const NO_MATCH: &str = "data did not match any variant of untagged enum NextSpec";
 
     /// A `next` map shaped like a single target (`next: {step: end}`): it has
-    /// `step` but neither `arcs` nor `spec`. Decoded as a router it would have
-    /// no arcs and end the run without dispatching anything (review r9), so it
-    /// is refused with migration guidance, like the malformed lists of r3.
+    /// `step` but no `arcs` (with or without `spec`, including `spec: null`).
+    /// Decoded as a router it would have no arcs and end the run without
+    /// dispatching anything (reviews r9, r10), so it is refused with migration
+    /// guidance, like the malformed lists of r3.
     pub(super) const TARGET_SHAPED_MAP: &str = "`next` is a map with `step` but no `arcs`: \
         a map is a router, and a router without `arcs` dispatches nothing and ends the run. \
         Write a single target as a list, `next: [{step: end}]`, \
@@ -1074,8 +1085,8 @@ mod next_spec_de {
         // A map is a router. `spec` and `arcs` may each appear once (as the
         // derived struct decoder enforced); every other key, whatever its type
         // or value, is skipped (it only warns, see `parse`), except that a map
-        // with `step` and neither `arcs` nor `spec` is target-shaped and refused
-        // (see `TARGET_SHAPED_MAP`).
+        // with `step` and no `arcs` is target-shaped and refused, whether or
+        // not `spec` is present (see `TARGET_SHAPED_MAP`, reviews r9/r10).
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NextSpec, A::Error> {
             let mut spec: Option<Option<NextRouterSpec>> = None;
             let mut arcs: Option<Vec<NextArc>> = None;
@@ -1103,7 +1114,7 @@ mod next_spec_de {
                     }
                 }
             }
-            if has_step && arcs.is_none() && spec.is_none() {
+            if has_step && arcs.is_none() {
                 return Err(de::Error::custom(TARGET_SHAPED_MAP));
             }
             Ok(NextSpec::Router(NextRouter {
@@ -1134,7 +1145,7 @@ mod next_spec_de {
                     Ok(SeqItem::Name(s))
                 }
                 fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SeqItem, A::Error> {
-                    CanonicalNextTarget::deserialize(MapAccessDeserializer::new(map))
+                    CanonicalNextTarget::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
                         .map(SeqItem::Target)
                 }
             }
@@ -1243,7 +1254,7 @@ mod next_spec_de {
                     d.deserialize_any(V)
                 }
                 fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SpecSlot, A::Error> {
-                    NextRouterSpec::deserialize(MapAccessDeserializer::new(map))
+                    NextRouterSpec::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
                         .map(|s| SpecSlot(Some(s)))
                 }
             }
@@ -1287,10 +1298,102 @@ mod next_spec_de {
                     f.write_str("an arc map { step, when?, set? }")
                 }
                 fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<NextArc, A::Error> {
-                    NextArc::deserialize(MapAccessDeserializer::new(map))
+                    NextArc::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
                 }
             }
             d.deserialize_any(V)
+        }
+    }
+
+    /// The map of a list target, a router arc or a router spec, with each
+    /// direct key checked before the derived struct decoder sees it.
+    ///
+    /// Owner decision (review r10): a complex (`? [a, b]: 1`) or custom-tagged
+    /// (`!custom k: 1`) key placed directly on one of these maps is a hard
+    /// error, as on origin/main, where the untagged buffer refused both. The
+    /// derived field visitor alone is not enough: serde_yaml hands it a tagged
+    /// scalar key as its plain string, so `!custom when: x` would silently set
+    /// `when`. Here the key is read with `deserialize_any`, which reports a
+    /// custom tag as an enum and a complex key as a sequence or map, and both
+    /// are refused. Plain and core-tagged (`!!str`) string keys pass through
+    /// unchanged. A non-string scalar key (`1`, `true`, `~`) can never name a
+    /// field, so it is passed on as an empty name (an unknown field, skipped
+    /// and warned about by `parse`), never as a field index.
+    struct KeyChecked<A>(A);
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for KeyChecked<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            self.0.next_key_seed(KeySeed(seed))
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, A::Error> {
+            self.0.next_value_seed(seed)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.0.size_hint()
+        }
+    }
+
+    struct KeySeed<K>(K);
+
+    impl<'de, K: DeserializeSeed<'de>> DeserializeSeed<'de> for KeySeed<K> {
+        type Value = K::Value;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<K::Value, D::Error> {
+            d.deserialize_any(KeyVisitor(self.0))
+        }
+    }
+
+    struct KeyVisitor<K>(K);
+
+    impl<'de, K: DeserializeSeed<'de>> KeyVisitor<K> {
+        fn name<E: de::Error>(self, s: &str) -> Result<K::Value, E> {
+            use serde::de::IntoDeserializer;
+            self.0.deserialize(s.into_deserializer())
+        }
+    }
+
+    // Unlisted `visit_*` methods (sequence, map, enum = a custom tag, bytes)
+    // keep serde's default: an invalid-type error.
+    impl<'de, K: DeserializeSeed<'de>> Visitor<'de> for KeyVisitor<K> {
+        type Value = K::Value;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a plain field name (complex and tagged keys are not allowed here)")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<K::Value, E> {
+            self.name(s)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_i128<E: de::Error>(self, _: i128) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_u128<E: de::Error>(self, _: u128) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_none<E: de::Error>(self) -> Result<K::Value, E> {
+            self.name("")
         }
     }
 }
