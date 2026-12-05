@@ -2579,8 +2579,150 @@ workflow:
         // Still in the grammar: the typed model keeps the values.
         let start = parsed.playbook.get_step("start").unwrap();
         let spec = start.r#loop.as_ref().unwrap().spec.as_ref().unwrap();
-        assert_eq!(spec.max_in_flight, Some(5));
+        assert_eq!(spec.max_in_flight, Some(5.into()));
         assert_eq!(start.spec.as_ref().unwrap().timeout.as_deref(), Some("30s"));
+    }
+
+    /// noetl/server#617: every numeric loop/frame field, with `value` in each.
+    fn numeric_loop_fields(value: &str) -> String {
+        doc(&format!(
+            r#"workflow:
+  - step: start
+    loop:
+      iterator: row
+      cursor: {{ claim: "select 1" }}
+      spec:
+        mode: cursor
+        max_in_flight: {value}
+        frame:
+          max_rows: {value}
+          max_seconds: {value}
+          max_bytes: {value}
+          lease_seconds: {value}
+          heartbeat_seconds: {value}
+          row_concurrency: {value}
+    tool: {{ kind: noop }}
+"#
+        ))
+    }
+
+    fn loop_spec_json(yaml: &str) -> serde_json::Value {
+        let parsed = parse_playbook_with(yaml, &ParseOptions::default()).expect("parses");
+        let step = parsed.playbook.get_step("start").unwrap();
+        serde_json::to_value(step.r#loop.as_ref().unwrap().spec.as_ref().unwrap()).unwrap()
+    }
+
+    /// Literals parse and serialise exactly as the plain number fields did:
+    /// integers stay integers, the float fields stay floats.
+    #[test]
+    fn numeric_loop_fields_accept_literals_unchanged() {
+        assert_eq!(
+            loop_spec_json(&numeric_loop_fields("3")),
+            serde_json::json!({
+                "mode": "cursor",
+                "max_in_flight": 3,
+                "frame": {
+                    "max_rows": 3, "max_seconds": 3.0, "max_bytes": 3,
+                    "lease_seconds": 3.0, "heartbeat_seconds": 3.0,
+                    "row_concurrency": 3, "process": null
+                }
+            })
+        );
+        let yaml = numeric_loop_fields("2");
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).unwrap();
+        let spec = parsed
+            .playbook
+            .get_step("start")
+            .unwrap()
+            .r#loop
+            .clone()
+            .unwrap();
+        let frame = spec.spec.unwrap().frame.unwrap();
+        assert_eq!(frame.max_rows.unwrap().literal(), Some(2));
+        assert_eq!(frame.lease_seconds.unwrap().literal(), Some(2.0));
+        // A float for a float field is still a float.
+        let yaml = numeric_loop_fields("1").replace("lease_seconds: 1\n", "lease_seconds: 1.5\n");
+        let v = loop_spec_json(&yaml);
+        assert_eq!(v["frame"]["lease_seconds"], serde_json::json!(1.5));
+    }
+
+    /// Templates parse into every numeric field, round-trip as written, and
+    /// keep the same ignored-field warnings as literals.
+    #[test]
+    fn numeric_loop_fields_accept_templates() {
+        let t = r#""{{ workload.n }}""#;
+        let yaml = numeric_loop_fields(t);
+        let v = loop_spec_json(&yaml);
+        let tmpl = serde_json::json!("{{ workload.n }}");
+        assert_eq!(v["max_in_flight"], tmpl);
+        for f in [
+            "max_rows",
+            "max_seconds",
+            "max_bytes",
+            "lease_seconds",
+            "heartbeat_seconds",
+            "row_concurrency",
+        ] {
+            assert_eq!(v["frame"][f], tmpl, "{f}");
+        }
+        let warn = |y: &str| -> Vec<String> {
+            parse_playbook_with(y, &ParseOptions::default())
+                .unwrap()
+                .warnings
+                .into_iter()
+                .map(|w| w.path)
+                .collect()
+        };
+        assert_eq!(warn(&yaml), warn(&numeric_loop_fields("3")));
+        // A block statement is a template too.
+        let v = loop_spec_json(&numeric_loop_fields(
+            r#""{% if workload.big %}10{% else %}1{% endif %}""#,
+        ));
+        assert_eq!(
+            v["frame"]["max_rows"],
+            serde_json::json!("{% if workload.big %}10{% else %}1{% endif %}")
+        );
+    }
+
+    /// Anything else is still a parse error: a non-template string, a
+    /// non-scalar, an out-of-range or fractional literal for an integer field.
+    #[test]
+    fn numeric_loop_fields_reject_invalid_values() {
+        let base = numeric_loop_fields("1");
+        for (field, bad, expect) in [
+            (
+                "max_in_flight",
+                "\"abc\"",
+                "expected a number or a template string",
+            ),
+            (
+                "max_rows",
+                "\"5\"",
+                "expected a number or a template string",
+            ),
+            (
+                "lease_seconds",
+                "true",
+                "expected a number or a template string",
+            ),
+            (
+                "row_concurrency",
+                "[1]",
+                "expected a number or a template string",
+            ),
+            ("max_in_flight", "5000000000", "expected i32"),
+            ("row_concurrency", "1.5", "invalid type: floating point"),
+            ("max_bytes", "1.5", "invalid type: floating point"),
+        ] {
+            let yaml = base.replace(&format!("{field}: 1\n"), &format!("{field}: {bad}\n"));
+            assert_ne!(yaml, base, "{field} substituted");
+            let err = parse_playbook_with(&yaml, &ParseOptions::default())
+                .expect_err(&format!("{field}: {bad} must be rejected"));
+            assert!(
+                matches!(err, ParseError::Parse(_)) && err.message().contains(expect),
+                "{field}: {bad} -> {err}"
+            );
+        }
     }
 
     /// Review r2: the server's execute path (`parse_playbook`, run on every

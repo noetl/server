@@ -424,7 +424,7 @@ fn parse_engine_bool(s: &str) -> Option<bool> {
     }
 }
 
-fn contains_template_syntax(s: &str) -> bool {
+pub(crate) fn contains_template_syntax(s: &str) -> bool {
     (s.contains("{{") && s.contains("}}")) || (s.contains("{%") && s.contains("%}"))
 }
 

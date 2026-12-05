@@ -80,6 +80,41 @@ fn prefix_loop_step_error(step_name: &str, e: CoreError) -> CoreError {
     }
 }
 
+/// The frame limits a `mode: cursor` loop reads: `(max_rows,
+/// row_concurrency)`, each defaulting to 1 and floored at 1. Either may be a
+/// template (noetl/server#617), rendered against `context` with the
+/// `ctx`/`workload` shims; a rendered value that is not a valid number fails
+/// with an error naming the step and field.
+fn cursor_frame_limits(
+    renderer: &TemplateRenderer,
+    step_name: &str,
+    loop_cfg: &crate::playbook::Loop,
+    context: &HashMap<String, serde_json::Value>,
+) -> CoreResult<(i64, usize)> {
+    let Some(frame) = loop_cfg.spec.as_ref().and_then(|s| s.frame.as_ref()) else {
+        return Ok((1, 1));
+    };
+    let mut shimmed = None;
+    let mut render = |t: &str| {
+        let ctx = shimmed.get_or_insert_with(|| with_ctx_shims(context));
+        renderer.render(t, ctx)
+    };
+    let resolve_err = |e| prefix_loop_step_error(step_name, e);
+    let max_rows = match &frame.max_rows {
+        Some(v) => v
+            .resolve("loop.spec.frame.max_rows", &mut render)
+            .map_err(resolve_err)?,
+        None => 1,
+    };
+    let row_concurrency = match &frame.row_concurrency {
+        Some(v) => v
+            .resolve("loop.spec.frame.row_concurrency", &mut render)
+            .map_err(resolve_err)?,
+        None => 1,
+    };
+    Ok((max_rows.max(1), row_concurrency.max(1) as usize))
+}
+
 /// Add `ctx` and `workload` namespace shims to a flat variable
 /// context.  Mirrors the same pattern in `CommandBuilder::build_command`
 /// (commands.rs:108-115) so that `{{ ctx.foo }}` and `{{ workload.foo }}`
@@ -938,12 +973,8 @@ impl WorkflowOrchestrator {
                 let Some(cursor) = loop_cfg.cursor.as_ref() else {
                     continue;
                 };
-                let frame_spec = loop_cfg.spec.as_ref().and_then(|s| s.frame.as_ref());
-                let max_rows = frame_spec.and_then(|f| f.max_rows).unwrap_or(1).max(1);
-                let row_concurrency = frame_spec
-                    .and_then(|f| f.row_concurrency)
-                    .unwrap_or(1)
-                    .max(1) as usize;
+                let (max_rows, row_concurrency) =
+                    cursor_frame_limits(&self.renderer, &step_name, loop_cfg, context)?;
 
                 // Frame state is maintained incrementally on StepInfo by
                 // apply_event (no per-trigger event rescan).  Read the latest
@@ -1696,13 +1727,14 @@ impl WorkflowOrchestrator {
                         // the body per claimed row, re-claims, and drains.
                         if loop_cfg.mode() == LoopMode::Cursor {
                             if let Some(cursor) = loop_cfg.cursor.as_ref() {
-                                let max_rows = loop_cfg
-                                    .spec
-                                    .as_ref()
-                                    .and_then(|s| s.frame.as_ref())
-                                    .and_then(|f| f.max_rows)
-                                    .unwrap_or(1)
-                                    .max(1);
+                                // Resolves row_concurrency too, so a bad
+                                // template fails on entry, not mid-loop.
+                                let (max_rows, _) = cursor_frame_limits(
+                                    &self.renderer,
+                                    &current_step_name,
+                                    loop_cfg,
+                                    &current_ctx,
+                                )?;
                                 let mut enter_obj = match current_with_params.clone() {
                                     Some(serde_json::Value::Object(m)) => m,
                                     _ => serde_json::Map::new(),
@@ -2128,6 +2160,146 @@ workflow:
             "err_cb arc must fire (start.error defined + request_id truthy), not skip. \
              skipped={skipped:?} commands={cmds:?}"
         );
+    }
+
+    /// noetl/server#617: a cursor loop whose frame limits are templates.
+    fn templated_cursor_playbook() -> crate::playbook::Playbook {
+        serde_yaml::from_str(
+            r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    tool: { kind: python, code: "result = {}" }
+    next: cur
+  - step: cur
+    loop:
+      iterator: row
+      cursor: { claim: "select id from q limit {{ __frame_max_rows }}" }
+      spec:
+        mode: cursor
+        frame:
+          max_rows: "{{ workload.batch }}"
+          row_concurrency: "{{ workload.conc }}"
+          lease_seconds: "{{ workload.lease }}"
+    tool: { kind: python, code: "result = {}" }
+"#,
+        )
+        .unwrap()
+    }
+
+    /// Events up to `start` completing, with `workload` as the seed.
+    fn started_then_start_done(workload: serde_json::Value) -> Vec<Event> {
+        let mut e_started = make_event("playbook_started", None);
+        e_started.context = Some(serde_json::json!({ "workload": workload, "path": "t" }));
+        let mut e_issued = make_event("command.issued", Some("start"));
+        e_issued.event_id = 2;
+        let mut e_done = make_event("call.done", Some("start"));
+        e_done.event_id = 3;
+        e_done.result = Some(serde_json::json!({
+            "status": "COMPLETED",
+            "context": { "result": { "status": "success", "context": {
+                "data": {}, "status": "success" } } }
+        }));
+        let mut e_completed = make_event("command.completed", Some("start"));
+        e_completed.event_id = 4;
+        e_completed.result = Some(serde_json::json!({
+            "status": "success", "context": { "status": "success", "command_id": "x" }
+        }));
+        vec![e_started, e_issued, e_done, e_completed]
+    }
+
+    fn claim_sql(cmd: &Command) -> &str {
+        cmd.tool
+            .config
+            .as_ref()
+            .and_then(|c| c.get("command"))
+            .and_then(|c| c.as_str())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn templated_frame_max_rows_is_rendered_into_the_claim() {
+        let playbook = templated_cursor_playbook();
+        let events = started_then_start_done(serde_json::json!({
+            "batch": 7, "conc": 2, "lease": 30
+        }));
+        let result = WorkflowOrchestrator::new()
+            .evaluate(&events, &playbook, Some("command.completed"))
+            .expect("evaluate ok");
+        let claims: Vec<&Command> = result
+            .commands
+            .iter()
+            .filter(|c| c.step_name == "cur")
+            .collect();
+        assert_eq!(claims.len(), 1, "one frame-0 claim: {:?}", result.commands);
+        assert_eq!(claim_sql(claims[0]), "select id from q limit 7");
+    }
+
+    #[test]
+    fn templated_frame_row_concurrency_bounds_the_body_dispatch() {
+        let playbook = templated_cursor_playbook();
+        let mut events = started_then_start_done(serde_json::json!({
+            "batch": 5, "conc": "2", "lease": 30
+        }));
+        let mut enter = make_event("step.enter", Some("cur"));
+        enter.event_id = 5;
+        enter.result = Some(serde_json::json!({"context": {"__cursor_loop": true}}));
+        let mut claim = make_event("command.issued", Some("cur"));
+        claim.event_id = 6;
+        claim.meta =
+            Some(serde_json::json!({"command_id": "c0", "cursor": {"phase": "claim", "frame": 0}}));
+        let mut claim_data = make_event("call.done", Some("cur"));
+        claim_data.event_id = 7;
+        claim_data.result = Some(serde_json::json!({
+            "context": {"command_id": "c0", "data": {"rows": [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}]}}
+        }));
+        let mut claim_done = make_event("command.completed", Some("cur"));
+        claim_done.event_id = 8;
+        claim_done.meta = Some(serde_json::json!({"command_id": "c0"}));
+        events.extend([enter, claim, claim_data, claim_done]);
+
+        let result = WorkflowOrchestrator::new()
+            .evaluate(&events, &playbook, Some("command.completed"))
+            .expect("evaluate ok");
+        let bodies = result
+            .commands
+            .iter()
+            .filter(|c| {
+                c.metadata
+                    .as_ref()
+                    .and_then(|m| m.pointer("/cursor/phase"))
+                    .and_then(|p| p.as_str())
+                    == Some("body")
+            })
+            .count();
+        assert_eq!(bodies, 2, "4 claimed rows, row_concurrency renders to 2");
+    }
+
+    #[test]
+    fn templated_frame_limit_that_is_not_a_number_fails_the_step() {
+        let playbook = templated_cursor_playbook();
+        for (batch, shown) in [
+            (serde_json::json!("lots"), "'lots'"),
+            (serde_json::json!(2.5), "'2.5'"),
+            (serde_json::Value::Null, "''"),
+        ] {
+            let events = started_then_start_done(serde_json::json!({
+                "batch": batch, "conc": 1, "lease": 30
+            }));
+            let err = WorkflowOrchestrator::new()
+                .evaluate(&events, &playbook, Some("command.completed"))
+                .expect_err("a non-numeric max_rows must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("loop step 'cur'")
+                    && msg.contains("'loop.spec.frame.max_rows' template '{{ workload.batch }}'")
+                    && msg.contains(&format!("rendered to {shown}"))
+                    && msg.contains("not a valid 64-bit integer"),
+                "{msg}"
+            );
+        }
     }
 
     #[test]

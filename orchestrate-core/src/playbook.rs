@@ -801,6 +801,180 @@ pub enum LoopMode {
     Cursor,
 }
 
+/// A numeric `loop.spec` / `loop.spec.frame` field: a literal number, or a
+/// Jinja template string resolved at render time (noetl/server#617), e.g.
+/// `max_rows: "{{ workload.batch }}"`.
+///
+/// Serialises back to what was written: a literal as the same number it
+/// always serialised to, a template as its string. Deserialising a literal
+/// goes through `T`'s own `Deserialize`, so literals accept and reject exactly
+/// what the plain `T` field did (range, integer vs float). A string must
+/// contain template syntax (`{{ ... }}` or `{% ... %}`); any other string, and
+/// any other type, is a parse error. A template that renders to something
+/// that is not a valid `T` is a runtime error ([`Self::resolve`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum NumberOrTemplate<T> {
+    /// A literal number.
+    Number(T),
+    /// A Jinja template string, rendered when the field is read.
+    Template(String),
+}
+
+impl<T> From<T> for NumberOrTemplate<T> {
+    fn from(n: T) -> Self {
+        NumberOrTemplate::Number(n)
+    }
+}
+
+/// The numeric types a [`NumberOrTemplate`] can hold, with how a rendered
+/// template string is read back as one.
+pub trait TemplatedNumber: Copy + Sized {
+    /// The type as named in runtime error messages.
+    const KIND: &'static str;
+    /// Parse a rendered template (already trimmed). `None` = not a valid value.
+    fn from_rendered(s: &str) -> Option<Self>;
+}
+
+/// An integral float (`"4.0"`, which a Jinja division renders) within
+/// `[min, max_exclusive)`, as an `i64`.
+fn integral_float(s: &str, min: f64, max_exclusive: f64) -> Option<i64> {
+    let f: f64 = s.parse().ok()?;
+    (f.is_finite() && f.fract() == 0.0 && f >= min && f < max_exclusive).then_some(f as i64)
+}
+
+impl TemplatedNumber for i32 {
+    const KIND: &'static str = "32-bit integer";
+    fn from_rendered(s: &str) -> Option<Self> {
+        s.parse()
+            .ok()
+            .or_else(|| integral_float(s, i32::MIN as f64, i32::MAX as f64 + 1.0).map(|v| v as i32))
+    }
+}
+
+impl TemplatedNumber for i64 {
+    const KIND: &'static str = "64-bit integer";
+    fn from_rendered(s: &str) -> Option<Self> {
+        // 2^63 is exactly representable; i64::MAX as f64 rounds up to it.
+        s.parse()
+            .ok()
+            .or_else(|| integral_float(s, i64::MIN as f64, i64::MAX as f64))
+    }
+}
+
+impl TemplatedNumber for f64 {
+    const KIND: &'static str = "finite number";
+    fn from_rendered(s: &str) -> Option<Self> {
+        s.parse::<f64>().ok().filter(|f| f.is_finite())
+    }
+}
+
+impl<T: TemplatedNumber> NumberOrTemplate<T> {
+    /// The literal value, if this is not a template.
+    pub fn literal(&self) -> Option<T> {
+        match self {
+            NumberOrTemplate::Number(n) => Some(*n),
+            NumberOrTemplate::Template(_) => None,
+        }
+    }
+
+    /// The value: a literal as is, a template rendered with `render` and
+    /// parsed as `T`. `field` names the field in the error, e.g.
+    /// `loop.spec.frame.max_rows`.
+    pub fn resolve<F>(&self, field: &str, render: F) -> crate::error::CoreResult<T>
+    where
+        F: FnOnce(&str) -> crate::error::CoreResult<String>,
+    {
+        match self {
+            NumberOrTemplate::Number(n) => Ok(*n),
+            NumberOrTemplate::Template(t) => {
+                let rendered = render(t)?;
+                T::from_rendered(rendered.trim()).ok_or_else(|| {
+                    crate::error::CoreError::Validation(format!(
+                        "'{field}' template '{t}' rendered to '{rendered}', which is not a valid {}",
+                        T::KIND
+                    ))
+                })
+            }
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NumberOrTemplate<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_any(number_or_template::NotVisitor(std::marker::PhantomData))
+    }
+}
+
+mod number_or_template {
+    use super::NumberOrTemplate;
+    use serde::de::{self, Deserialize, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    pub(super) struct NotVisitor<T>(pub(super) PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> NotVisitor<T> {
+        fn number<E: de::Error, V: IntoDeserializer<'de, E>>(
+            v: V,
+        ) -> Result<NumberOrTemplate<T>, E> {
+            T::deserialize(v.into_deserializer()).map(NumberOrTemplate::Number)
+        }
+    }
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for NotVisitor<T> {
+        type Value = NumberOrTemplate<T>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a number or a template string such as \"{{ workload.value }}\"")
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Self::number(v)
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Self::number(v)
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Self::number(v)
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            if crate::template::contains_template_syntax(s) {
+                Ok(NumberOrTemplate::Template(s.to_owned()))
+            } else {
+                Err(E::invalid_value(de::Unexpected::Str(s), &self))
+            }
+        }
+        /// A custom-tagged value (`!custom 5`): the tag is dropped, as for
+        /// the strict string fields.
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant::<NumberOrTemplate<T>>()
+        }
+    }
+}
+
+#[cfg(feature = "json-schema")]
+impl<T: schemars::JsonSchema> schemars::JsonSchema for NumberOrTemplate<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("NumberOrTemplate_{}", T::schema_name()).into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let number = generator.subschema_for::<T>();
+        schemars::json_schema!({
+            "anyOf": [
+                number,
+                {
+                    "type": "string",
+                    "description": "A Jinja template rendered at run time to a number.",
+                    "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}"
+                }
+            ]
+        })
+    }
+}
+
 /// Frame sizing / leasing policy for a `mode: cursor` loop.
 ///
 /// Only `max_rows` is load-bearing in the orchestrator-driven port (it caps
@@ -813,18 +987,18 @@ pub enum LoopMode {
 pub struct FrameSpec {
     /// Max rows claimed per frame (the claim SQL's `LIMIT {{ __frame_max_rows }}`).
     #[serde(default)]
-    pub max_rows: Option<i64>,
+    pub max_rows: Option<NumberOrTemplate<i64>>,
     #[serde(default)]
-    pub max_seconds: Option<f64>,
+    pub max_seconds: Option<NumberOrTemplate<f64>>,
     #[serde(default)]
-    pub max_bytes: Option<i64>,
+    pub max_bytes: Option<NumberOrTemplate<i64>>,
     #[serde(default)]
-    pub lease_seconds: Option<f64>,
+    pub lease_seconds: Option<NumberOrTemplate<f64>>,
     #[serde(default)]
-    pub heartbeat_seconds: Option<f64>,
+    pub heartbeat_seconds: Option<NumberOrTemplate<f64>>,
     /// Rows of one frame to dispatch concurrently (1 = sequential within frame).
     #[serde(default)]
-    pub row_concurrency: Option<i32>,
+    pub row_concurrency: Option<NumberOrTemplate<i32>>,
     /// `row` (default) binds `iter.<name>` to one row; `frame` is reserved.
     #[serde(default)]
     pub process: Option<String>,
@@ -860,7 +1034,7 @@ pub struct LoopSpec {
 
     /// Maximum concurrent iterations in parallel mode / frames in cursor mode.
     #[serde(default)]
-    pub max_in_flight: Option<i32>,
+    pub max_in_flight: Option<NumberOrTemplate<i32>>,
 
     /// Frame sizing/leasing policy (cursor mode only).
     #[serde(default)]
@@ -1977,6 +2151,47 @@ fn default_attempt() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// noetl/server#617: a rendered template is read back as the field's type,
+    /// or fails naming the field, the template and what it rendered to.
+    #[test]
+    fn number_or_template_resolve() {
+        fn ok(v: &str) -> impl FnOnce(&str) -> crate::error::CoreResult<String> + '_ {
+            move |_| Ok(v.to_string())
+        }
+        let t = |s: &str| NumberOrTemplate::<i64>::Template(s.to_string());
+        assert_eq!(
+            NumberOrTemplate::Number(9i64)
+                .resolve("f", ok("x"))
+                .unwrap(),
+            9
+        );
+        assert_eq!(t("{{ n }}").resolve("f", ok(" 12\n")).unwrap(), 12);
+        assert_eq!(t("{{ n / 2 }}").resolve("f", ok("4.0")).unwrap(), 4);
+        for bad in ["", "abc", "2.5", "inf", "9223372036854775808"] {
+            let e = t("{{ n }}").resolve("x.max_rows", ok(bad)).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "Validation error: 'x.max_rows' template '{{{{ n }}}}' rendered to \
+                     '{bad}', which is not a valid 64-bit integer"
+                )
+            );
+        }
+        let i = |v: &str| NumberOrTemplate::<i32>::Template("{{ n }}".into()).resolve("f", ok(v));
+        assert_eq!(i("-2147483648.0").unwrap(), i32::MIN);
+        assert!(i("2147483648").is_err() && i("2147483648.0").is_err());
+        let f = |v: &str| NumberOrTemplate::<f64>::Template("{{ n }}".into()).resolve("f", ok(v));
+        assert_eq!(f("2.5").unwrap(), 2.5);
+        assert!(f("NaN").is_err() && f("inf").is_err() && f("x").is_err());
+        // A render failure is passed through unchanged.
+        let e = t("{{ n }}")
+            .resolve("f", |_| {
+                Err(crate::error::CoreError::Template("boom".into()))
+            })
+            .unwrap_err();
+        assert_eq!(e.to_string(), "Template error: boom");
+    }
 
     #[test]
     fn test_tool_kind_subscription_parses() {
