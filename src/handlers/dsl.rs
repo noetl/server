@@ -602,6 +602,56 @@ mod tests {
         }
     }
 
+    /// Review r15: a key or shape the decoder hard-rejects is a parse finding
+    /// only. It must not also show up in `warnings` as an "ignored" key: the
+    /// complex or custom-tagged key directly on a list target, arc or router
+    /// spec (owner decision), and a target-shaped `next` map. Router-level
+    /// keys of any shape, and plain unknown keys on a target, still warn.
+    #[test]
+    fn hard_rejected_next_keys_are_not_also_ignored_warnings() {
+        let next_warnings = |r: &Value| -> Vec<String> {
+            r["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|w| w["path"].as_str())
+                .filter(|p| p.contains(".next"))
+                .map(str::to_owned)
+                .collect()
+        };
+        for bad in [
+            "[{step: end, !custom ext: 1}]",
+            "[{step: end, ? [a, b]: 1}]",
+            "{arcs: [{step: end, !custom ext: 1}]}",
+            "{arcs: [{step: end, ? [a, b]: 1}]}",
+            "{spec: {mode: exclusive, !custom ext: 1}, arcs: [{step: end}]}",
+            "{spec: {mode: exclusive, ? [a, b]: 1}, arcs: [{step: end}]}",
+            "{step: end}",
+            "{step: end, when: \"{{ true }}\", ext: 1}",
+        ] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert_eq!(rules(&r), vec!["playbook_parse"], "{bad}: {r}");
+            assert_eq!(next_warnings(&r), Vec::<String>::new(), "{bad}: {r}");
+        }
+        // Contrasts that stay warnings: router-level complex/tagged keys, and
+        // a plain unknown key on a list target.
+        for (warn, path) in [
+            ("{arcs: [{step: end}], !custom ext: 1}", "next.!custom ext"),
+            ("{arcs: [{step: end}], ? [a, b]: 1}", "next.- a\n- b"),
+            ("[{step: end, ext: 1}]", "next[0].ext"),
+        ] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {warn}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{warn}: {r}");
+            let got = next_warnings(&r);
+            assert_eq!(got.len(), 1, "{warn}: {r}");
+            assert!(got[0].ends_with(path), "{warn}: {got:?}");
+        }
+    }
+
     /// Review r3: `$schema` is known at the top level, so validate reports no warning.
     #[test]
     fn a_top_level_schema_key_does_not_warn() {

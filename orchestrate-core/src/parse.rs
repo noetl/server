@@ -321,6 +321,19 @@ fn plain_key(k: &serde_yaml::Value) -> Option<&str> {
     }
 }
 
+/// A key the `next` decoder refuses when it sits directly on a list target, a
+/// router arc or the router spec: a complex key (sequence or map) or a
+/// custom-tagged key (owner decision, `KeyChecked`). Core-tagged keys
+/// (`!!str k`) arrive as plain strings and are not refused.
+fn next_member_key_is_hard_error(k: &serde_yaml::Value) -> bool {
+    matches!(
+        k,
+        serde_yaml::Value::Sequence(_)
+            | serde_yaml::Value::Mapping(_)
+            | serde_yaml::Value::Tagged(_)
+    )
+}
+
 /// The name of a mapping key OUTSIDE `next` (review r12). The derived struct
 /// decoders (playbook, step, loop, specs, workbook task, ...) are handed a
 /// custom-tagged scalar key (`!custom when`) as its plain string, so there it
@@ -1079,6 +1092,29 @@ impl Warnings {
         self.unknown_keys_by(m, known, skip, path, step, plain_key);
     }
 
+    /// Unknown keys of a list target, a router arc or the router spec. A
+    /// complex or custom-tagged key placed directly on one of these maps is a
+    /// hard parse error (owner decision, `KeyChecked` in the decoder), not an
+    /// ignored key, so it gets no "is ignored" warning (review r15); the parse
+    /// error is the finding. Non-string scalar keys (`1`, `true`, `~`) are
+    /// unknown fields to the decoder and still warn. Router-level keys of any
+    /// shape go through [`Self::unknown_next_keys`] and always warn.
+    fn unknown_member_keys(
+        &mut self,
+        m: &serde_yaml::Mapping,
+        known: &[&str],
+        skip: &[&str],
+        path: &str,
+        step: Option<&str>,
+    ) {
+        let warnable: serde_yaml::Mapping = m
+            .iter()
+            .filter(|(k, _)| !next_member_key_is_hard_error(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.unknown_next_keys(&warnable, known, skip, path, step);
+    }
+
     fn unknown_keys_by(
         &mut self,
         m: &serde_yaml::Mapping,
@@ -1186,15 +1222,27 @@ impl Warnings {
         match next {
             // Router form: { spec: { mode }, arcs: [ { step, when, set } ] }
             serde_yaml::Value::Mapping(m) => {
+                // A target-shaped map (`step` and no `arcs`) is refused as a
+                // whole (reviews r9/r10): none of its keys is "ignored", so it
+                // gets no warnings; the parse error is the finding (r15).
+                if next_field(next, "step").is_some() && next_field(next, "arcs").is_none() {
+                    return;
+                }
                 self.unknown_next_keys(m, ROUTER_KEYS, &[], path, step);
                 if let Some(s) = next_field(next, "spec").and_then(|v| v.as_mapping()) {
-                    self.unknown_next_keys(s, ROUTER_SPEC_KEYS, &[], &format!("{path}.spec"), step);
+                    self.unknown_member_keys(
+                        s,
+                        ROUTER_SPEC_KEYS,
+                        &[],
+                        &format!("{path}.spec"),
+                        step,
+                    );
                 }
                 if let Some(arcs) = next_field(next, "arcs").and_then(|v| v.as_sequence()) {
                     for (j, arc) in arcs.iter().enumerate() {
                         let Some(am) = arc.as_mapping() else { continue };
                         let apath = format!("{path}.arcs[{j}]");
-                        self.unknown_next_keys(am, ARC_KEYS, &["args"], &apath, step);
+                        self.unknown_member_keys(am, ARC_KEYS, &["args"], &apath, step);
                         if next_field(arc, "args").is_some() {
                             self.push(
                                 RULE_IGNORED_FIELD,
@@ -1216,7 +1264,7 @@ impl Warnings {
                         continue;
                     };
                     let ipath = format!("{path}[{j}]");
-                    self.unknown_next_keys(im, TARGET_KEYS, &["set"], &ipath, step);
+                    self.unknown_member_keys(im, TARGET_KEYS, &["set"], &ipath, step);
                     if next_field(item, "set").is_some() {
                         self.push(
                             RULE_IGNORED_FIELD,
@@ -1852,6 +1900,59 @@ workflow:
                 other => panic!("next: {next} decoded as {other:?}"),
             };
             assert_eq!(step, "end", "next: {next}");
+        }
+    }
+
+    /// Review r15: the warning walker (what `/api/dsl/validate` reports beside
+    /// the parse finding) must not call a hard-rejected key "ignored": a
+    /// complex or custom-tagged key directly on a list target, an arc or the
+    /// router spec, and every key of a target-shaped map, give no warning.
+    /// Non-string scalar keys there, and router-level keys of any shape, still
+    /// warn.
+    #[test]
+    fn hard_rejected_next_keys_get_no_ignored_warning() {
+        let next_warnings = |next: &str| -> Vec<String> {
+            let yaml = doc(&format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {next}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ));
+            let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            playbook_warnings(&value)
+                .into_iter()
+                .map(|w| w.path)
+                .collect()
+        };
+        for bad in [
+            "[{step: end, !custom ext: 1}]",
+            "[{step: end, ? [a, b]: 1}]",
+            "[{step: end, ? {a: 1}: 1}]",
+            "{arcs: [{step: end, !custom ext: 1}]}",
+            "{arcs: [{step: end, ? [a, b]: 1}]}",
+            "{spec: {mode: exclusive, !custom ext: 1}, arcs: [{step: end}]}",
+            "{spec: {mode: exclusive, ? [a, b]: 1}, arcs: [{step: end}]}",
+            "{step: end}",
+            "{step: end, when: \"{{ true }}\", ext: 1}",
+            "{step: end, spec: {mode: exclusive, ext: 1}}",
+        ] {
+            assert!(parse_playbook(&doc(&format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {bad}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            )))
+            .is_err());
+            assert_eq!(next_warnings(bad), Vec::<String>::new(), "{bad}");
+        }
+        for (warn, path) in [
+            ("[{step: end, 1: x}]", "workflow[0].next[0].1"),
+            ("[{step: end, ext: 1}]", "workflow[0].next[0].ext"),
+            (
+                "{arcs: [{step: end, ext: 1}]}",
+                "workflow[0].next.arcs[0].ext",
+            ),
+            (
+                "{arcs: [{step: end}], !custom ext: 1}",
+                "workflow[0].next.!custom ext",
+            ),
+            ("{step: end, arcs: [{step: end}]}", "workflow[0].next.step"),
+        ] {
+            assert_eq!(next_warnings(warn), vec![path.to_string()], "{warn}");
         }
     }
 
