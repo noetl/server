@@ -98,6 +98,104 @@ fn schema_and_parser_agree_on_next_values() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// A playbook whose steps include names spelled like scalars (`"123"`,
+/// `"true"`, `"1.5"`, `"null"`), so a target naming one of them is never
+/// refused as an unknown step: a refusal here is a type refusal.
+fn playbook_with_scalar_named_steps(next: &str) -> String {
+    let mut y = playbook_with_next(next);
+    for name in ["123", "true", "1.5", "null"] {
+        y.push_str(&format!(
+            "  - step: \"{name}\"\n    tool: {{ kind: noop }}\n"
+        ));
+    }
+    y
+}
+
+/// Review r16: `step`, `when` and `mode` in list targets, router arcs and the
+/// router spec must be real strings. serde_yaml's string deserializer reads any
+/// scalar as text, so the streaming decoder accepted `when: false` as
+/// `"false"`, `step: true` as `"true"`, `mode: 1` as `"1"`, while `main`, JSON
+/// and the schema refuse them. A quoted or `!!str` scalar is a string; a null
+/// `when`/`mode` is absent (as on `main` and in the schema). Each value goes
+/// through the schema, `parse_playbook` (YAML), a direct YAML `NextSpec`
+/// decode, and a direct JSON `NextSpec` decode of the same value; all four
+/// verdicts must match.
+const MEMBER_SCALAR_CASES: &[(&str, bool)] = &[
+    // Strings, including scalar-looking ones that are quoted or `!!str`.
+    ("[{step: \"123\"}]", true),
+    ("[{step: !!str 123}]", true),
+    ("[{step: \"true\"}]", true),
+    ("[{step: \"null\"}]", true),
+    ("[{step: end, when: \"false\"}]", true),
+    ("[{step: end, when: !!str false}]", true),
+    ("{arcs: [{step: \"1.5\"}]}", true),
+    ("{arcs: [{step: end, when: \"1\"}]}", true),
+    ("{spec: {mode: \"inclusive\"}, arcs: [{step: end}]}", true),
+    ("{spec: {mode: !!str exclusive}, arcs: [{step: end}]}", true),
+    // A null optional member is absent.
+    ("[{step: end, when: null}]", true),
+    ("{arcs: [{step: end, when: ~}]}", true),
+    ("{spec: {mode: null}, arcs: [{step: end}]}", true),
+    // List targets: boolean, numeric, null `step`; boolean, numeric `when`.
+    ("[{step: true}]", false),
+    ("[{step: 123}]", false),
+    ("[{step: 1.5}]", false),
+    ("[{step: null}]", false),
+    ("[{step: end, when: false}]", false),
+    ("[{step: end, when: 1}]", false),
+    ("[{step: end, when: 1.5}]", false),
+    // Router arcs.
+    ("{arcs: [{step: true}]}", false),
+    ("{arcs: [{step: 123}]}", false),
+    ("{arcs: [{step: 1.5}]}", false),
+    ("{arcs: [{step: null}]}", false),
+    ("{arcs: [{step: end, when: true}]}", false),
+    ("{arcs: [{step: end, when: 0}]}", false),
+    ("{arcs: [{step: end, when: 1.5}]}", false),
+    // Router spec.
+    ("{spec: {mode: true}, arcs: [{step: end}]}", false),
+    ("{spec: {mode: 1}, arcs: [{step: end}]}", false),
+    ("{spec: {mode: 1.5}, arcs: [{step: end}]}", false),
+];
+
+#[test]
+fn schema_and_parser_agree_on_next_member_scalar_types() {
+    use noetl_orchestrate_core::playbook::NextSpec;
+    let v = validator();
+    let mut mismatches = Vec::new();
+    for (next, expected) in MEMBER_SCALAR_CASES {
+        let yaml = playbook_with_scalar_named_steps(next);
+        let instance: serde_json::Value =
+            serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{next}: not JSON-able: {e}"));
+        let next_json: serde_json::Value = serde_yaml::from_str(next).unwrap();
+        let verdicts = [
+            ("schema", v.is_valid(&instance)),
+            ("parse_playbook", parse_playbook(&yaml).is_ok()),
+            (
+                "yaml NextSpec",
+                serde_yaml::from_str::<NextSpec>(next).is_ok(),
+            ),
+            (
+                "json NextSpec",
+                serde_json::from_str::<NextSpec>(&next_json.to_string()).is_ok(),
+            ),
+        ];
+        for (who, ok) in verdicts {
+            if ok != *expected {
+                mismatches.push(format!("next: {next}: expected {expected}, {who} {ok}"));
+            }
+        }
+        // A refusal by the parser is a parse (type) error, never a semantic one.
+        if !expected {
+            match parse_playbook(&yaml) {
+                Err(noetl_orchestrate_core::parse::ParseError::Parse(_)) => {}
+                other => mismatches.push(format!("next: {next}: not a parse error: {other:?}")),
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// The router definition carries the keyword that encodes the r9/r10 rule, so
 /// a schemars upgrade or a refactor that drops it fails here by name.
 #[test]

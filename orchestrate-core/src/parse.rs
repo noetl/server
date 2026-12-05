@@ -1482,6 +1482,39 @@ workflow:
         assert!(parsed.warnings.is_empty(), "{:#?}", parsed.warnings);
     }
 
+    /// Review r16: a custom-tagged *string* in `step`/`when`/`mode` keeps the
+    /// r10 behaviour (tag dropped), but a custom tag cannot turn a non-string
+    /// scalar into a string. The untagged type cases (YAML and JSON) are in
+    /// `tests/schema_parity.rs`.
+    #[test]
+    fn tagged_next_member_values_must_still_be_strings() {
+        let pb = |next: &str| {
+            doc(&format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: {next}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ))
+        };
+        for ok in [
+            "[{step: !custom end}]",
+            "[{step: end, when: !custom x}]",
+            "{arcs: [{step: !custom end, when: !custom x}]}",
+            "{spec: {mode: !custom inclusive}, arcs: [{step: end}]}",
+        ] {
+            parse_playbook(&pb(ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in [
+            "[{step: end, when: !custom false}]",
+            "{arcs: [{step: end, when: !custom 1}]}",
+            "{spec: {mode: !custom 1}, arcs: [{step: end}]}",
+        ] {
+            match parse_playbook(&pb(bad)) {
+                Err(ParseError::Parse(m)) => {
+                    assert!(m.contains("untagged enum NextSpec"), "{bad}: {m}")
+                }
+                other => panic!("{bad}: expected a parse error, got {other:?}"),
+            }
+        }
+    }
+
     /// Review r3: a sequence must never decode positionally into `NextRouter`.
     /// Before the shape-dispatching `Deserialize`, `next: [{}, []]` became a
     /// router with no arcs: no error, no warning, no successor dispatched.

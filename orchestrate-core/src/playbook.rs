@@ -902,17 +902,102 @@ impl Loop {
 // Next Transitions (Canonical v10 Format)
 // ============================================================================
 
+/// Strict string fields for `next` targets, arcs and the router spec (review
+/// r16).
+///
+/// A derived `String` field asks the deserializer for a string, and
+/// serde_yaml then reads any scalar as its text: `when: false` became
+/// `"false"`, `step: true` became `"true"`, `mode: 1` became `"1"`. `main`'s
+/// untagged buffer kept the scalar's type and refused these, and JSON and the
+/// schema refuse them too. These helpers ask for the value's own type
+/// (`deserialize_any`) and accept only a string: a quoted or `!!str` scalar
+/// is a string, a plain `false`/`1`/`1.5` is not. For the optional fields
+/// (`when`, `mode`) a null is absent, as on `main` and in the schema. A
+/// custom-tagged string (`when: !custom x`) keeps the r10 behaviour, tag
+/// dropped; a custom-tagged non-string is refused.
+mod strict_str {
+    use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, VariantAccess, Visitor};
+    use std::fmt;
+
+    struct Str;
+
+    impl<'de> Visitor<'de> for Str {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<String, E> {
+            Ok(s.to_owned())
+        }
+        fn visit_string<E: de::Error>(self, s: String) -> Result<String, E> {
+            Ok(s)
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<String, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant_seed(StrSeed)
+        }
+    }
+
+    struct StrSeed;
+
+    impl<'de> DeserializeSeed<'de> for StrSeed {
+        type Value = String;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+            d.deserialize_any(Str)
+        }
+    }
+
+    struct OptStr;
+
+    impl<'de> Visitor<'de> for OptStr {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string or null")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            Ok(Some(s.to_owned()))
+        }
+        fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+            Ok(Some(s))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(OptStr)
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant_seed(StrSeed).map(Some)
+        }
+    }
+
+    pub(super) fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        d.deserialize_any(Str)
+    }
+
+    pub(super) fn opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        d.deserialize_any(OptStr)
+    }
+}
+
 /// Arc specification for v10 next router format.
 /// Canonical format: next.arcs[].when for conditional routing (Petri-net arcs).
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextArc {
     /// Target step name.
+    #[serde(deserialize_with = "strict_str::string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
     pub step: String,
 
     /// Transition guard expression (Jinja2).
     /// Evaluated by server after step completion.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub when: Option<String>,
 
     /// Arc-level variable mutations to apply to execution context before
@@ -933,7 +1018,8 @@ pub struct NextArc {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextRouterSpec {
     /// Routing mode: exclusive (first match) or inclusive (all matches).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub mode: Option<String>,
 }
 
@@ -966,10 +1052,13 @@ pub struct NextRouter {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanonicalNextTarget {
     /// Target step name.
+    #[serde(deserialize_with = "strict_str::string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
     pub step: String,
 
     /// Transition guard expression (Jinja2).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub when: Option<String>,
 
     /// Arguments to pass to target step.
