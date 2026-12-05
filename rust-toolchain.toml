@@ -14,3 +14,6 @@
 channel = "1.99.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
+# plugins/playbook-wasm compiles to wasm32 (the `playbook-wasm` CI job); this file
+# overrides the workflow's `targets:`, so the target has to be named here.
+targets = ["wasm32-unknown-unknown"]
