@@ -15,7 +15,8 @@
 //! 1. YAML syntax check.
 //! 2. Rejects step-level `case:` blocks (the canonical format uses `step.when` and
 //!    `next[].when`/`next.arcs[].when`).
-//! 3. Collects **warnings** for keys the grammar does not know (every closed
+//! 3. Collects **warnings** (only when [`ParseOptions::collect_warnings`] is
+//!    set; [`parse_playbook`], the server's execute path, never walks for them) for keys the grammar does not know (every closed
 //!    authoring struct, including `tool.eval` entries) and for fields it parses
 //!    but no runtime reads (step `vars`, router-arc `args`, list-form
 //!    `next[].set`, top-level `vars`, `step.spec.timeout`/`on_error`,
@@ -62,15 +63,33 @@ pub type ParseResult<T> = Result<T, ParseError>;
 ///
 /// `#[non_exhaustive]`: build it with [`ParseOptions::default`] and the `with_*`
 /// methods so new options do not break callers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParseOptions {
     /// Tool-kind gates for this parse. `None` = the process-wide gates
     /// ([`ToolKindGates::current`]), which is what the server uses.
     pub gates: Option<ToolKindGates>,
+    /// Walk the document for [`ParseWarning`]s. Default `true`. With `false`,
+    /// [`ParsedPlaybook::warnings`] is empty and no warning work is done.
+    pub collect_warnings: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        ParseOptions {
+            gates: None,
+            collect_warnings: true,
+        }
+    }
 }
 
 impl ParseOptions {
+    /// Skip the warning walk (the result's `warnings` is empty).
+    pub fn without_warnings(mut self) -> Self {
+        self.collect_warnings = false;
+        self
+    }
+
     /// Parse under these gates instead of the process-wide ones. Scoped to the
     /// parse call on the current thread; nothing global changes.
     pub fn with_gates(mut self, gates: ToolKindGates) -> Self {
@@ -105,24 +124,38 @@ pub struct ParsedPlaybook {
     pub warnings: Vec<ParseWarning>,
 }
 
-/// Parse and validate a playbook under the process-wide gates, discarding
-/// warnings. This is exactly what the server runs at execute time.
+/// Parse and validate a playbook under the process-wide gates. This is exactly
+/// what the server runs at execute time, so it does no warning work at all (no
+/// walk, no allocation); use [`parse_playbook_with`] to get warnings.
 pub fn parse_playbook(yaml_content: &str) -> ParseResult<Playbook> {
-    parse_playbook_with(yaml_content, &ParseOptions::default()).map(|p| p.playbook)
+    parse_inner(yaml_content, None, false).map(|p| p.playbook)
 }
 
-/// Parse and validate a playbook with explicit options, returning warnings.
+/// Parse and validate a playbook with explicit options. Warnings are collected
+/// unless [`ParseOptions::without_warnings`] was set.
 pub fn parse_playbook_with(yaml_content: &str, opts: &ParseOptions) -> ParseResult<ParsedPlaybook> {
+    parse_inner(yaml_content, opts.gates, opts.collect_warnings)
+}
+
+fn parse_inner(
+    yaml_content: &str,
+    gates: Option<ToolKindGates>,
+    collect_warnings: bool,
+) -> ParseResult<ParsedPlaybook> {
     let value: serde_yaml::Value =
         serde_yaml::from_str(yaml_content).map_err(|e| ParseError::Parse(e.to_string()))?;
 
     validate_no_case_blocks(&value)?;
-    let warnings = playbook_warnings(&value);
+    let warnings = if collect_warnings {
+        playbook_warnings(&value)
+    } else {
+        Vec::new()
+    };
 
     // Deserialise from the text (not the Value) so serde errors keep their
     // line/column, exactly as before the move.
     let mut playbook: Playbook = {
-        let _scope = opts.gates.map(GateScope::enter);
+        let _scope = gates.map(GateScope::enter);
         serde_yaml::from_str(yaml_content).map_err(|e| ParseError::Parse(e.to_string()))?
     };
 
@@ -604,6 +637,8 @@ const UNREAD_EVAL: &str = "the server validates it, but no runtime evaluates it,
 /// fields it parses but the engine ignores. Never fails; works on any YAML
 /// value (a document that will not parse still gets its warnings).
 pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
+    #[cfg(test)]
+    tests::WARNING_WALKS.with(|c| c.set(c.get() + 1));
     let mut w = Warnings::default();
     let Some(root) = value.as_mapping() else {
         return w.0;
@@ -726,6 +761,34 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
     w.0
 }
 
+/// Which `PipelineItem` variant serde picks for this item. Asks serde itself
+/// (the untagged enum tries `Flat(ToolSpec)` first), so the walker cannot
+/// disagree with the parser: `{ kind: { kind: noop } }` is a nested task labeled
+/// `kind`, not a flat one. Decoded with every gate open because only the shape
+/// matters here (with a gate closed neither variant decodes and the parse fails
+/// anyway). Only runs on the warning path.
+fn pipeline_item_is_flat(item: &serde_yaml::Value) -> bool {
+    let _open = GateScope::enter(ToolKindGates::ALL_ON);
+    match serde_yaml::from_value::<PipelineItem>(item.clone()) {
+        Ok(PipelineItem::Flat(_)) => true,
+        Ok(PipelineItem::Nested(_)) => false,
+        // Neither shape decodes, so the parse fails; best effort for the
+        // warnings: flat when `kind` is a scalar string, as only then could it be.
+        Err(_) => item.get("kind").is_some_and(|k| k.is_string()),
+    }
+}
+
+/// Which `EvalEntry` variant serde picks (`Condition` is tried first and needs
+/// a string `do`; otherwise the `- else: {...}` wrapper). Same reasoning as
+/// [`pipeline_item_is_flat`].
+fn eval_entry_is_else(entry: &serde_yaml::Value) -> bool {
+    match serde_yaml::from_value::<EvalEntry>(entry.clone()) {
+        Ok(EvalEntry::Else { .. }) => true,
+        Ok(EvalEntry::Condition(_)) => false,
+        Err(_) => entry.get("else").is_some() && entry.get("do").is_none(),
+    }
+}
+
 #[derive(Default)]
 struct Warnings(Vec<ParseWarning>);
 
@@ -837,9 +900,9 @@ impl Warnings {
             serde_yaml::Value::Sequence(items) => {
                 for (j, item) in items.iter().enumerate() {
                     let Some(m) = item.as_mapping() else { continue };
-                    // Flat item `{ name, kind, ... }` (PipelineItem::Flat is tried
-                    // first and needs `kind`), else nested `{ <label>: { kind, ... } }`.
-                    if item.get("kind").is_some() {
+                    // Flat item `{ name, kind, ... }` or nested `{ <label>: { kind, ... } }`,
+                    // decided the way serde decides (a nested label may be `kind`).
+                    if pipeline_item_is_flat(item) {
                         if let Some(eval) = item.get("eval") {
                             self.eval_warnings(eval, &format!("{path}[{j}].eval"), step);
                         }
@@ -871,9 +934,7 @@ impl Warnings {
                 continue;
             };
             let epath = format!("{path}[{k}]");
-            // EvalEntry is untagged and tries Condition (requires `do`) first, so
-            // an entry is the `else` wrapper only when it has `else` and no `do`.
-            if entry.get("else").is_some() && entry.get("do").is_none() {
+            if eval_entry_is_else(entry) {
                 self.unknown_keys(em, EVAL_ELSE_ENTRY_KEYS, &epath, step);
                 if let Some(e) = entry.get("else").and_then(|v| v.as_mapping()) {
                     self.unknown_keys(e, EVAL_ELSE_KEYS, &format!("{epath}.else"), step);
@@ -946,6 +1007,36 @@ impl Warnings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times `playbook_warnings` ran on this thread.
+        pub(super) static WARNING_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn walks() -> usize {
+        WARNING_WALKS.with(|c| c.get())
+    }
+
+    /// Every closed authoring struct and its key list. Checked against the
+    /// schema by `known_key_lists_match_the_schema` and against the walker by
+    /// `every_closed_struct_location_reports_unknown_keys`.
+    const KEY_TABLE: &[(&str, &[&str])] = &[
+        ("Playbook", PLAYBOOK_KEYS),
+        ("Step", STEP_KEYS),
+        ("StepSpec", STEP_SPEC_KEYS),
+        ("Loop", LOOP_KEYS),
+        ("LoopSpec", LOOP_SPEC_KEYS),
+        ("FrameSpec", FRAME_KEYS),
+        ("CursorClaim", CURSOR_KEYS),
+        ("NextRouter", ROUTER_KEYS),
+        ("NextRouterSpec", ROUTER_SPEC_KEYS),
+        ("NextArc", ARC_KEYS),
+        ("CanonicalNextTarget", TARGET_KEYS),
+        ("WorkbookTask", WORKBOOK_TASK_KEYS),
+        ("EvalCondition", EVAL_CONDITION_KEYS),
+        ("EvalElse", EVAL_ELSE_KEYS),
+        ("EvalEntry::{else}", EVAL_ELSE_ENTRY_KEYS),
+    ];
 
     const HEADER: &str = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: test\n";
 
@@ -1390,6 +1481,246 @@ workflow:
         assert_eq!(start.spec.as_ref().unwrap().timeout.as_deref(), Some("30s"));
     }
 
+    /// Review r2: the server's execute path (`parse_playbook`, run on every
+    /// uncached drive) must not pay for warnings it throws away.
+    #[test]
+    fn parse_playbook_never_walks_for_warnings() {
+        let noisy = doc(r#"bogus: 1
+vars: { a: 1 }
+workflow:
+  - step: start
+    tool: { kind: noop, eval: [ { exrp: x, do: continue } ] }
+    vars: { b: 2 }
+"#);
+        let before = walks();
+        parse_playbook(&noisy).expect("parses");
+        assert!(parse_playbook("a: [unclosed").is_err());
+        assert!(parse_playbook(&doc("workflow:\n  - step: start\n")).is_err());
+        assert_eq!(walks(), before, "parse_playbook walked for warnings");
+
+        let quiet = parse_playbook_with(&noisy, &ParseOptions::default().without_warnings())
+            .expect("parses");
+        assert!(quiet.warnings.is_empty());
+        assert_eq!(walks(), before, "without_warnings() walked for warnings");
+
+        let loud = parse_playbook_with(&noisy, &ParseOptions::default()).expect("parses");
+        assert!(!loud.warnings.is_empty());
+        assert_eq!(walks(), before + 1, "the default walks exactly once");
+    }
+
+    /// Review r2: a nested pipeline task may be labeled `kind`; serde decodes it
+    /// as `Nested`, so its eval must be walked as nested.
+    #[test]
+    fn nested_task_labeled_kind_is_walked_as_nested() {
+        let yaml = doc(r#"workflow:
+  - step: start
+    tool:
+      - kind:
+          kind: noop
+          eval:
+            - exrp: "{{ true }}"
+              do: continue
+"#);
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
+        let start = parsed.playbook.get_step("start").unwrap();
+        match &start.tool {
+            ToolDefinition::Pipeline(items) => {
+                assert!(matches!(&items[0], PipelineItem::Nested(m) if m.contains_key("kind")))
+            }
+            other => panic!("expected a pipeline, got {other:?}"),
+        }
+        let got: Vec<(&str, &str)> = parsed
+            .warnings
+            .iter()
+            .map(|w| (w.rule, w.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (RULE_IGNORED_FIELD, "workflow[0].tool[0].kind.eval"),
+                (RULE_UNKNOWN_KEY, "workflow[0].tool[0].kind.eval[0].exrp"),
+            ]
+        );
+    }
+
+    /// A document that uses every accepted shape for every closed struct: a
+    /// single tool, a workbook task tool, a flat pipeline item, a nested one, a
+    /// nested one labeled `kind`; both `next` forms; step and cursor loops.
+    fn all_shapes() -> serde_json::Value {
+        let eval = || {
+            serde_json::json!([
+                { "expr": "{{ x }}", "do": "continue" },
+                { "else": { "do": "continue" } }
+            ])
+        };
+        serde_json::json!({
+            "apiVersion": "noetl.io/v2",
+            "kind": "Playbook",
+            "metadata": { "name": "t" },
+            "workbook": [ { "name": "wb", "tool": { "kind": "noop", "eval": eval() } } ],
+            "workflow": [
+                {
+                    "step": "start",
+                    "spec": { "next_mode": "exclusive" },
+                    "loop": {
+                        "in": "{{ [1] }}",
+                        "iterator": "i",
+                        "spec": { "mode": "sequential", "frame": { "max_rows": 1 } }
+                    },
+                    "tool": { "kind": "noop", "eval": eval() },
+                    "next": { "spec": { "mode": "exclusive" }, "arcs": [ { "step": "flat" } ] }
+                },
+                {
+                    "step": "flat",
+                    "tool": [ { "name": "a", "kind": "noop", "eval": eval() } ],
+                    "next": [ { "step": "nested" } ]
+                },
+                {
+                    "step": "nested",
+                    "tool": [ { "lbl": { "kind": "noop", "eval": eval() } } ],
+                    "next": [ { "step": "kind_label" } ]
+                },
+                {
+                    "step": "kind_label",
+                    "tool": [ { "kind": { "kind": "noop", "eval": eval() } } ],
+                    "next": "cursor"
+                },
+                {
+                    "step": "cursor",
+                    "loop": {
+                        "iterator": "r",
+                        "cursor": { "claim": "select 1" },
+                        "spec": { "mode": "cursor" }
+                    },
+                    "tool": { "kind": "noop" }
+                }
+            ]
+        })
+    }
+
+    /// Traversal coverage, not just key-list freshness: for every closed struct
+    /// at every place it can appear, inject an unknown key into an otherwise
+    /// clean, valid document and require exactly one `unknown_key` warning at
+    /// that path. Every `KEY_TABLE` entry must have at least one location here,
+    /// so a struct added to the table (which the schema test forces) also needs
+    /// a walk that reaches it.
+    #[test]
+    fn every_closed_struct_location_reports_unknown_keys() {
+        let mut cases: Vec<(&str, String, String)> = vec![
+            ("Playbook", "".into(), "".into()),
+            ("Step", "/workflow/0".into(), "workflow[0]".into()),
+            (
+                "StepSpec",
+                "/workflow/0/spec".into(),
+                "workflow[0].spec".into(),
+            ),
+            ("Loop", "/workflow/0/loop".into(), "workflow[0].loop".into()),
+            (
+                "LoopSpec",
+                "/workflow/0/loop/spec".into(),
+                "workflow[0].loop.spec".into(),
+            ),
+            (
+                "FrameSpec",
+                "/workflow/0/loop/spec/frame".into(),
+                "workflow[0].loop.spec.frame".into(),
+            ),
+            (
+                "CursorClaim",
+                "/workflow/4/loop/cursor".into(),
+                "workflow[4].loop.cursor".into(),
+            ),
+            (
+                "NextRouter",
+                "/workflow/0/next".into(),
+                "workflow[0].next".into(),
+            ),
+            (
+                "NextRouterSpec",
+                "/workflow/0/next/spec".into(),
+                "workflow[0].next.spec".into(),
+            ),
+            (
+                "NextArc",
+                "/workflow/0/next/arcs/0".into(),
+                "workflow[0].next.arcs[0]".into(),
+            ),
+            (
+                "CanonicalNextTarget",
+                "/workflow/1/next/0".into(),
+                "workflow[1].next[0]".into(),
+            ),
+            (
+                "CanonicalNextTarget",
+                "/workflow/2/next/0".into(),
+                "workflow[2].next[0]".into(),
+            ),
+            ("WorkbookTask", "/workbook/0".into(), "workbook[0]".into()),
+        ];
+        let tool_sites = [
+            ("/workbook/0/tool", "workbook[0].tool"),
+            ("/workflow/0/tool", "workflow[0].tool"),
+            ("/workflow/1/tool/0", "workflow[1].tool[0]"),
+            ("/workflow/2/tool/0/lbl", "workflow[2].tool[0].lbl"),
+            ("/workflow/3/tool/0/kind", "workflow[3].tool[0].kind"),
+        ];
+        for (ptr, path) in tool_sites {
+            cases.push((
+                "EvalCondition",
+                format!("{ptr}/eval/0"),
+                format!("{path}.eval[0]"),
+            ));
+            cases.push((
+                "EvalEntry::{else}",
+                format!("{ptr}/eval/1"),
+                format!("{path}.eval[1]"),
+            ));
+            cases.push((
+                "EvalElse",
+                format!("{ptr}/eval/1/else"),
+                format!("{path}.eval[1].else"),
+            ));
+        }
+
+        let unknown_paths = |v: &serde_json::Value| -> Vec<String> {
+            let yaml = serde_json::to_string(v).unwrap();
+            let parsed = parse_playbook_with(&yaml, &ParseOptions::default())
+                .unwrap_or_else(|e| panic!("every shape must be accepted: {e}\n{yaml}"));
+            parsed
+                .warnings
+                .into_iter()
+                .filter(|w| w.rule == RULE_UNKNOWN_KEY)
+                .map(|w| w.path)
+                .collect()
+        };
+        assert!(
+            unknown_paths(&all_shapes()).is_empty(),
+            "base document is clean"
+        );
+
+        for (name, ptr, path) in &cases {
+            let mut v = all_shapes();
+            v.pointer_mut(ptr)
+                .and_then(|o| o.as_object_mut())
+                .unwrap_or_else(|| panic!("{name}: no object at {ptr}"))
+                .insert("zz_unknown".into(), serde_json::json!(1));
+            let want = if path.is_empty() {
+                "zz_unknown".to_string()
+            } else {
+                format!("{path}.zz_unknown")
+            };
+            assert_eq!(unknown_paths(&v), vec![want], "{name} at {ptr}");
+        }
+
+        let covered: HashSet<&str> = cases.iter().map(|(n, _, _)| *n).collect();
+        for (name, _) in KEY_TABLE {
+            assert!(
+                covered.contains(name),
+                "{name} has a key list but no traversal case"
+            );
+        }
+    }
+
     const MCP_DOC: &str =
         "workflow:\n  - step: start\n    tool:\n      kind: mcp\n      endpoint: http://x\n";
 
@@ -1518,26 +1849,10 @@ workflow:
             }
         }
 
-        let table: BTreeMap<String, Vec<String>> = [
-            ("Playbook", PLAYBOOK_KEYS),
-            ("Step", STEP_KEYS),
-            ("StepSpec", STEP_SPEC_KEYS),
-            ("Loop", LOOP_KEYS),
-            ("LoopSpec", LOOP_SPEC_KEYS),
-            ("FrameSpec", FRAME_KEYS),
-            ("CursorClaim", CURSOR_KEYS),
-            ("NextRouter", ROUTER_KEYS),
-            ("NextRouterSpec", ROUTER_SPEC_KEYS),
-            ("NextArc", ARC_KEYS),
-            ("CanonicalNextTarget", TARGET_KEYS),
-            ("WorkbookTask", WORKBOOK_TASK_KEYS),
-            ("EvalCondition", EVAL_CONDITION_KEYS),
-            ("EvalElse", EVAL_ELSE_KEYS),
-            ("EvalEntry::{else}", EVAL_ELSE_ENTRY_KEYS),
-        ]
-        .into_iter()
-        .map(|(n, l)| (n.to_string(), sorted(l)))
-        .collect();
+        let table: BTreeMap<String, Vec<String>> = KEY_TABLE
+            .iter()
+            .map(|(n, l)| (n.to_string(), sorted(l)))
+            .collect();
 
         assert_eq!(
             closed.keys().collect::<Vec<_>>(),

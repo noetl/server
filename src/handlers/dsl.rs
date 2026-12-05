@@ -289,7 +289,8 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
     // Non-fatal: keys the grammar does not define and fields the engine ignores
     // (step `vars`, router-arc `args`, list-form `next[].set`). Reported from the
     // shared core parser so the CLI shows the same list; they never change
-    // `valid` or either verdict.
+    // `valid` or either verdict. This is the only warning walk for the request:
+    // `parse_verdict` goes through `parse_playbook`, which does no warning work.
     let warnings: Vec<Value> = match (kind.as_deref(), serde_yaml::from_str(content)) {
         (Some("playbook"), Ok(doc)) => noetl_orchestrate_core::parse::playbook_warnings(&doc)
             .into_iter()
