@@ -276,7 +276,10 @@ impl CredentialService {
             );
             return Ok(None);
         };
-        let playbook: Playbook = match serde_yaml::from_str(content) {
+        // The canonical parser (noetl/server#619), as the execute path uses on
+        // this same catalog content: a plain `serde_yaml` decode kept the last
+        // of two duplicate keys and turned a `.nan` in `next` into `null`.
+        let playbook: Playbook = match crate::playbook::parser::parse_playbook(content) {
             Ok(pb) => pb,
             Err(e) => {
                 tracing::warn!(execution_id, error = %e, "keychain resolve: playbook parse failed");

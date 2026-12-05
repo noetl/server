@@ -36,7 +36,7 @@ use crate::dsl::{
 };
 
 /// Bumped when the shape (not the figures) changes.
-pub const RESOURCE_MODEL_VERSION: u32 = 1;
+pub const RESOURCE_MODEL_VERSION: u32 = 2;
 /// The date the non-code figures (measurements, cluster reads) were collected.
 pub const RESOURCE_MODEL_AS_OF: &str = "2026-11-11";
 
@@ -53,6 +53,10 @@ pub const LABELS: [&str; 6] = [
 const W: &str = "noetl/worker@d1c9584";
 const T: &str = "noetl/tools@v4.6.0 (the version noetl/worker pins)";
 const SL: &str = "noetl/ai-meta wiki Sessions-Log";
+/// Where tool retry is parsed and applied: noetl/tools#127, not yet in the tools
+/// version noetl/worker pins (`T`), whose registry.rs only parsed `retry:`.
+const TOOL_RETRY_SRC: &str =
+    "noetl/tools#127 src/retry.rs (RetryConfig::from_value; newer than the v4.6.0 noetl/worker pins)";
 
 fn src(repo: &str, path: &str) -> String {
     format!("{repo} {path}")
@@ -99,10 +103,18 @@ fn step_kinds() -> Value {
             "text": "The worker sets no wall-clock timeout per command. A step is bounded only by its own tool's timeout; kinds listed with timeout none can hold a slot indefinitely unless the step sets one.",
             "source": src(T, "src/registry.rs:241-259")
         },
+        "tool_retry": {
+            "label": "DEFAULT",
+            "text": "A tool's retry: block is applied by the tools registry (noetl-tools >= the release carrying noetl/tools#127; older workers parse it but run the tool once). The server validates its shape at registration and in /api/dsl/validate: retry: must be a mapping (not true or an integer) with keys max_retries | max_attempts (max_attempts = total runs), initial_delay_ms | initial_delay | backoff_seconds | numeric backoff (seconds), backoff strategy (exponential, linear, fixed), max_delay_ms | max_delay (seconds), backoff_multiplier (>= 1), retry_on_status (HTTP codes), retry_on (timeout, http, database, io, process, execution, connection, connection_error); at most one key per | group, the same rules noetl-tools applies. The worker caps max_retries at 10 and max_delay at 60 s. retry: is refused on kind playbook and agent (it would dispatch a second child execution) and warned on append-mode transfer (a retry after a partial write duplicates rows). Budget each retried step as up to max_attempts full tool runs plus backoff, all holding the slot.",
+            "source": TOOL_RETRY_SRC
+        },
+        // Deprecated alias of `tool_retry`, kept so a reader of the old key still
+        // finds it (`tool_retry` is a new property, so RESOURCE_MODEL_VERSION is 2; the deprecated alias keeps version-1 readers working).
+        // The old text said retry was inert; it no longer is.
         "retry_config_inert": {
             "label": "DEFAULT",
-            "text": "ToolConfig.retry (max_retries 3, 500 ms initial, x2, 10 s max) is parsed but no executor applies it; do not budget for automatic tool retries.",
-            "source": src(T, "src/registry.rs:36-68")
+            "text": "DEPRECATED key: read tool_retry. Despite this key's name, a tool's retry: block is no longer inert: the tools registry applies it (noetl-tools >= the release carrying noetl/tools#127; older workers parse it but run the tool once), and the server validates its shape at registration. Budget retried steps as described under tool_retry.",
+            "source": TOOL_RETRY_SRC
         },
         "kinds": [
             {
@@ -257,7 +269,7 @@ fn step_kinds() -> Value {
                 "measured": []
             }
         ],
-        "kinds_note": "Profiled: the kinds whose execution was read in the worker and tools code. Also accepted by the parser and not profiled here: artifact, gateway, gcs, iterator, nats, playbooks, secrets, snowflake_transfer, workbook (see the tool-kind manifest); nothing is measured for them."
+        "kinds_note": "Profiled: the kinds whose execution was read in the worker and tools code. Also accepted by the parser and not profiled here: artifact, nats, workbook (see the tool-kind manifest); nothing is measured for them. Retired kinds (no worker executes them) are not profiled; the manifest lists them with their replacements."
     })
 }
 
@@ -486,6 +498,32 @@ mod tests {
         let mut bad = Vec::new();
         check(&model(), None, "$", &mut bad);
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The kinds note must not list a retired kind as accepted (product-fix plan #7).
+    #[test]
+    fn the_kinds_note_names_no_retired_kind() {
+        fn find(v: &Value) -> Option<&str> {
+            match v {
+                Value::Object(o) => o
+                    .get("kinds_note")
+                    .and_then(Value::as_str)
+                    .or_else(|| o.values().find_map(find)),
+                Value::Array(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        let m = model();
+        let note = find(&m).expect("kinds_note");
+        let words: Vec<&str> = note
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        for k in crate::playbook::ToolKind::ALL
+            .iter()
+            .filter(|k| k.is_retired())
+        {
+            assert!(!words.contains(&k.to_string().as_str()), "{k}: {note}");
+        }
     }
 
     /// Negative control: the walker must be able to fail.

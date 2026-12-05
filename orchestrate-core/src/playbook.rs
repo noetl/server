@@ -5,7 +5,7 @@
 //! - step.when for transition enable guard
 //! - next[].when for conditional routing
 //! - loop.spec.mode for iteration mode
-//! - tool.eval for per-task flow control
+//! - tool.eval (deprecated: validated but never evaluated; use spec.policy.rules)
 //! - No case/when/then blocks (removed in canonical format)
 
 use serde::{Deserialize, Serialize};
@@ -202,16 +202,37 @@ where
     check_gate(kind, effective_gates()).map_err(serde::de::Error::custom)
 }
 
-#[cfg(test)]
 thread_local! {
-    /// Test-only per-thread override of the process gates, so the deserialisation path
-    /// can be exercised with a gate open without touching the process environment.
-    static TEST_GATES: std::cell::Cell<Option<ToolKindGates>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override of the process gates, set only for the duration of a
+    /// [`GateScope`]. This is how [`crate::parse::parse_playbook_with`] applies
+    /// caller-chosen gates (the CLI opens `mcp`/`agent` for local runs) without
+    /// touching the process environment or the server's process-wide gates.
+    static GATE_OVERRIDE: std::cell::Cell<Option<ToolKindGates>> = const { std::cell::Cell::new(None) };
 }
 
-fn effective_gates() -> ToolKindGates {
-    #[cfg(test)]
-    if let Some(g) = TEST_GATES.with(|c| c.get()) {
+/// RAII guard: while alive, `tool.kind` deserialisation on this thread uses the
+/// given gates instead of [`ToolKindGates::current`]. Restores the previous
+/// override on drop (so scopes nest, and a panic inside the scope cannot leak an
+/// open gate into the next parse on the same thread).
+pub(crate) struct GateScope {
+    previous: Option<ToolKindGates>,
+}
+
+impl GateScope {
+    pub(crate) fn enter(gates: ToolKindGates) -> Self {
+        let previous = GATE_OVERRIDE.with(|c| c.replace(Some(gates)));
+        GateScope { previous }
+    }
+}
+
+impl Drop for GateScope {
+    fn drop(&mut self) {
+        GATE_OVERRIDE.with(|c| c.set(self.previous));
+    }
+}
+
+pub(crate) fn effective_gates() -> ToolKindGates {
+    if let Some(g) = GATE_OVERRIDE.with(|c| c.get()) {
         return g;
     }
     ToolKindGates::current()
@@ -346,7 +367,68 @@ impl ToolKind {
         }
     }
 
-    /// The valid set, sorted, for an error message. Gated-off kinds are not advertised.
+    /// Why this kind is retired, as a replacement hint, or `None` if it is live.
+    ///
+    /// A retired kind still decodes (it stays in the enum, so catalog entries and
+    /// commands that name it keep parsing), but no worker registers a tool for it:
+    /// noetl-tools has no `gcs`, `gateway`, `iterator`, `secrets`, `snowflake_transfer`
+    /// or `playbooks` tool, so a step using one fails at execute with "Tool not
+    /// found". The server therefore refuses them where a playbook is admitted
+    /// (registration, `/api/dsl/validate`, `/api/dsl/tools`) with no override, and
+    /// leaves them out of the advertised vocabulary (valid set, schema, enabled
+    /// kinds). product-fix plan #7.
+    pub fn retirement(&self) -> Option<&'static str> {
+        match self {
+            ToolKind::Iterator => Some("use `loop:` on the step"),
+            ToolKind::Playbooks => Some("use `kind: playbook`"),
+            ToolKind::Secrets => Some("use a `keychain:` entry"),
+            ToolKind::SnowflakeTransfer => Some("use `kind: transfer`"),
+            // `kind: http` is admitted and executed by workers.
+            ToolKind::Gateway => Some("use `kind: http`"),
+            // No honest one-line replacement exists for gcs. `kind: provider` is a
+            // noetl-tools tool but not a kind this server admits, and `output.store`
+            // is dropped by the server, so neither is recommended until the owner
+            // decides which to admit.
+            ToolKind::Gcs => Some("no worker implements it; no direct replacement"),
+            _ => None,
+        }
+    }
+
+    /// Is this kind retired? See [`ToolKind::retirement`].
+    pub fn is_retired(&self) -> bool {
+        self.retirement().is_some()
+    }
+
+    /// Is this kind advertised as usable under `gates`: gate open and not retired?
+    /// The single answer behind the valid set, the schema enum and the manifest's
+    /// `enabled` flag.
+    pub fn advertised(&self, gates: ToolKindGates) -> bool {
+        gates.allows(self) && !self.is_retired()
+    }
+
+    /// The admission refusal for this kind on `step`, or `None` if it is admitted.
+    ///
+    /// The one message both registration and `/api/dsl/validate` print for a kind
+    /// that exists but is not accepted here: a gated kind whose flag is off, or a
+    /// retired kind (always refused; no worker registers a tool for it).
+    pub fn admission_error(&self, step: &str, gates: ToolKindGates) -> Option<String> {
+        if !gates.allows(self) {
+            return Some(format!(
+                "step '{step}' uses tool kind '{self}', which is recognised but disabled on \
+                 this server; {}=true enables it",
+                self.gate_env().unwrap_or("?")
+            ));
+        }
+        self.retirement().map(|hint| {
+            format!(
+                "step '{step}' uses tool kind '{self}', which no worker executes (retired); \
+                 {hint}."
+            )
+        })
+    }
+
+    /// The valid set, sorted, for an error message. Gated-off and retired kinds are
+    /// not advertised.
     pub fn valid_set() -> String {
         Self::valid_set_with(ToolKindGates::current())
     }
@@ -355,7 +437,7 @@ impl ToolKind {
     pub fn valid_set_with(gates: ToolKindGates) -> String {
         let mut v: Vec<String> = Self::ALL
             .iter()
-            .filter(|k| gates.allows(k))
+            .filter(|k| k.advertised(gates))
             .map(|k| k.to_string())
             .collect();
         v.sort();
@@ -402,8 +484,8 @@ impl std::fmt::Display for ToolKind {
 // Eval Condition - Tool-level flow control
 // ============================================================================
 
-/// Eval condition for per-task flow control.
-/// Evaluated after each tool execution.
+/// Eval condition (deprecated and inert: part of `tool.eval`, which no runtime
+/// evaluates; use a task's `spec.policy.rules` instead).
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCondition {
@@ -465,8 +547,9 @@ pub struct ToolSpec {
     #[cfg_attr(feature = "json-schema", schemars(with = "ToolKind"))]
     pub kind: ToolKind,
 
-    /// Tool-level flow control (canonical format).
-    /// Evaluated after tool execution.
+    /// Deprecated and inert: validated, but no runtime evaluates it, so its
+    /// conditions, retries, jumps and `set_vars` have no effect. Use a task's
+    /// `spec.policy.rules` inside a tool pipeline instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<Vec<EvalEntry>>,
 
@@ -819,17 +902,102 @@ impl Loop {
 // Next Transitions (Canonical v10 Format)
 // ============================================================================
 
+/// Strict string fields for `next` targets, arcs and the router spec (review
+/// r16).
+///
+/// A derived `String` field asks the deserializer for a string, and
+/// serde_yaml then reads any scalar as its text: `when: false` became
+/// `"false"`, `step: true` became `"true"`, `mode: 1` became `"1"`. `main`'s
+/// untagged buffer kept the scalar's type and refused these, and JSON and the
+/// schema refuse them too. These helpers ask for the value's own type
+/// (`deserialize_any`) and accept only a string: a quoted or `!!str` scalar
+/// is a string, a plain `false`/`1`/`1.5` is not. For the optional fields
+/// (`when`, `mode`) a null is absent, as on `main` and in the schema. A
+/// custom-tagged string (`when: !custom x`) keeps the r10 behaviour, tag
+/// dropped; a custom-tagged non-string is refused.
+mod strict_str {
+    use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, VariantAccess, Visitor};
+    use std::fmt;
+
+    struct Str;
+
+    impl<'de> Visitor<'de> for Str {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<String, E> {
+            Ok(s.to_owned())
+        }
+        fn visit_string<E: de::Error>(self, s: String) -> Result<String, E> {
+            Ok(s)
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<String, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant_seed(StrSeed)
+        }
+    }
+
+    struct StrSeed;
+
+    impl<'de> DeserializeSeed<'de> for StrSeed {
+        type Value = String;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+            d.deserialize_any(Str)
+        }
+    }
+
+    struct OptStr;
+
+    impl<'de> Visitor<'de> for OptStr {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string or null")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            Ok(Some(s.to_owned()))
+        }
+        fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+            Ok(Some(s))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(OptStr)
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant_seed(StrSeed).map(Some)
+        }
+    }
+
+    pub(super) fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        d.deserialize_any(Str)
+    }
+
+    pub(super) fn opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        d.deserialize_any(OptStr)
+    }
+}
+
 /// Arc specification for v10 next router format.
 /// Canonical format: next.arcs[].when for conditional routing (Petri-net arcs).
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextArc {
     /// Target step name.
+    #[serde(deserialize_with = "strict_str::string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
     pub step: String,
 
     /// Transition guard expression (Jinja2).
     /// Evaluated by server after step completion.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub when: Option<String>,
 
     /// Arc-level variable mutations to apply to execution context before
@@ -850,19 +1018,31 @@ pub struct NextArc {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextRouterSpec {
     /// Routing mode: exclusive (first match) or inclusive (all matches).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub mode: Option<String>,
 }
 
-/// Canonical v10 next router format with spec and arcs.
+/// Canonical v10 next router format with spec and arcs. A map with `step` but
+/// no `arcs` is refused (with or without `spec`): write a single target as
+/// `next: [{step: end}]` or `next: {arcs: [{step: end}]}`.
+//
+// `dependentRequired` mirrors that rule of the custom `NextSpec` decoder
+// (`next_spec_de`, reviews r9/r10), so the published schema refuses what the
+// parser refuses; `tests/schema_parity.rs` pins the two together.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(extend("dependentRequired" = {"step": ["arcs"]}))
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextRouter {
     /// Router specification (mode: exclusive/inclusive).
     #[serde(default)]
     pub spec: Option<NextRouterSpec>,
 
-    /// List of arcs (outgoing transitions).
+    /// List of arcs (outgoing transitions). Optional: a missing `arcs` is an
+    /// empty router, unless the map has `step` (then it is rejected).
     #[serde(default)]
     pub arcs: Vec<NextArc>,
 }
@@ -872,10 +1052,13 @@ pub struct NextRouter {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanonicalNextTarget {
     /// Target step name.
+    #[serde(deserialize_with = "strict_str::string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
     pub step: String,
 
     /// Transition guard expression (Jinja2).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub when: Option<String>,
 
     /// Arguments to pass to target step.
@@ -883,18 +1066,13 @@ pub struct CanonicalNextTarget {
     pub args: Option<HashMap<String, serde_json::Value>>,
 }
 
-/// Next step specification - supports multiple formats for compatibility.
-///
-/// **Variant order is load-bearing.** `#[serde(untagged)]` tries variants top
-/// to bottom, and serde deserializes a YAML *sequence* into a struct
-/// positionally — so if `Router` (a struct) came first it would greedily eat
-/// the list form `next: [{step: x}]` into a `NextRouter` with `spec` taken from
-/// element 0 and `arcs` defaulting to `[]`, silently dropping every target (and
-/// defeating the unknown-step validation in `validate_next_refs`). The
-/// sequence-shaped variants are therefore declared before the struct `Router`,
-/// which is reached only for the canonical map form `{ spec, arcs }`.
+/// Next step specification - supports multiple formats for compatibility: a
+/// step name, a list of step names, a list of `{ step, when?, args? }` targets,
+/// or a router map `{ spec?, arcs? }`. A router with no `arcs` is an empty
+/// router (it dispatches nothing), except a map with `step` and no `arcs`,
+/// which is rejected. A list is never read as a router.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum NextSpec {
     /// List of step targets with optional `when` (legacy canonical): a
@@ -907,10 +1085,429 @@ pub enum NextSpec {
     /// Single step name.
     Single(String),
 
-    /// Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` — a
-    /// map. Declared last so a sequence never deserializes into it positionally
-    /// (see the type-level note above).
+    /// Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` (a map).
     Router(NextRouter),
+}
+
+// Deserialization dispatches on shape, not on variant order. serde decodes a
+// *sequence* into a struct positionally, so a plain `#[serde(untagged)]` derive
+// lets any list that fails `Targets` and `List` (e.g. `next: [{}, []]`) fall
+// through into `Router`, with `spec` from element 0 and `arcs` from element 1:
+// a router with no arcs that validation accepts and that silently ends the
+// run (review r3). So the family is picked from the value's shape first: a
+// string is `Single`, a sequence is `Targets` or `List`, a map is `Router`.
+// Anything else, or a shape whose variants all fail, gets the error text the
+// untagged derive produced. `Serialize` and the JSON Schema stay untagged (the
+// attribute above), so the wire and schema forms are unchanged.
+//
+// The value is decoded in one streaming pass, with no intermediate buffer
+// (review r8). An earlier version staged it in a `serde_json::Value`, which
+// (a) failed on legal YAML that JSON cannot hold, such as a complex mapping
+// key (`? [a, b]: 1`) inside an unknown key or an ignored `args`/`set`, which
+// must only warn; and (b) collapsed duplicate members, so a direct JSON/YAML
+// decode silently kept the last of two `arcs` (or `spec`). Here unknown and
+// ignored members are skipped with `IgnoredAny` whatever they hold, and the
+// typed structs (`CanonicalNextTarget`, `NextArc`, `NextRouterSpec`) decode
+// straight from the input map, so their derived duplicate-field checks apply.
+// Retained `args`/`set` maps still read their keys as strings, so key
+// spelling (`True`, `~`, `0x1`) is kept.
+mod next_spec_de {
+    use super::{CanonicalNextTarget, NextArc, NextRouter, NextRouterSpec, NextSpec};
+    use serde::de::{
+        self, value::MapAccessDeserializer, DeserializeSeed, Deserializer, IgnoredAny, MapAccess,
+        SeqAccess, Visitor,
+    };
+    use serde::Deserialize;
+    use std::fmt;
+
+    /// Same text the untagged derive emitted, so error messages for malformed
+    /// `next` values keep their established wording.
+    pub(super) const NO_MATCH: &str = "data did not match any variant of untagged enum NextSpec";
+
+    /// A `next` map shaped like a single target (`next: {step: end}`): it has
+    /// `step` but no `arcs` (with or without `spec`, including `spec: null`).
+    /// Decoded as a router it would have no arcs and end the run without
+    /// dispatching anything (reviews r9, r10), so it is refused with migration
+    /// guidance, like the malformed lists of r3.
+    pub(super) const TARGET_SHAPED_MAP: &str = "`next` is a map with `step` but no `arcs`: \
+        a map is a router, and a router without `arcs` dispatches nothing and ends the run. \
+        Write a single target as a list, `next: [{step: end}]`, \
+        or as a router, `next: {arcs: [{step: end}]}`";
+
+    fn no_match<E: de::Error>() -> E {
+        E::custom(NO_MATCH)
+    }
+
+    pub(super) struct NextSpecVisitor;
+
+    impl<'de> Visitor<'de> for NextSpecVisitor {
+        type Value = NextSpec;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a step name, a list of step names or targets, or a router map")
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<NextSpec, E> {
+            Ok(NextSpec::Single(s.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, s: String) -> Result<NextSpec, E> {
+            Ok(NextSpec::Single(s))
+        }
+
+        // A sequence is `Targets` (all maps; also the empty list) or `List`
+        // (all strings). Anything else, including a mix, is an error: an entry
+        // written as a sequence must never fill a target's fields by position.
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NextSpec, A::Error> {
+            let mut names = Vec::new();
+            let mut targets = Vec::new();
+            while let Some(item) = seq.next_element::<SeqItem>()? {
+                match item {
+                    SeqItem::Name(n) => names.push(n),
+                    SeqItem::Target(t) => targets.push(t),
+                }
+            }
+            match (names.is_empty(), targets.is_empty()) {
+                (true, _) => Ok(NextSpec::Targets(targets)),
+                (false, true) => Ok(NextSpec::List(names)),
+                (false, false) => Err(no_match()),
+            }
+        }
+
+        // A map is a router. `spec` and `arcs` may each appear once (as the
+        // derived struct decoder enforced); every other key, whatever its type
+        // or value, is skipped (it only warns, see `parse`), except that a map
+        // with `step` and no `arcs` is target-shaped and refused, whether or
+        // not `spec` is present (see `TARGET_SHAPED_MAP`, reviews r9/r10).
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NextSpec, A::Error> {
+            let mut spec: Option<Option<NextRouterSpec>> = None;
+            let mut arcs: Option<Vec<NextArc>> = None;
+            let mut has_step = false;
+            while let Some(key) = map.next_key::<RouterKey>()? {
+                match key {
+                    RouterKey::Step => {
+                        has_step = true;
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                    RouterKey::Spec => {
+                        if spec.is_some() {
+                            return Err(no_match());
+                        }
+                        spec = Some(map.next_value::<SpecSlot>()?.0);
+                    }
+                    RouterKey::Arcs => {
+                        if arcs.is_some() {
+                            return Err(no_match());
+                        }
+                        arcs = Some(map.next_value::<ArcsSlot>()?.0);
+                    }
+                    RouterKey::Other => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            if has_step && arcs.is_none() {
+                return Err(de::Error::custom(TARGET_SHAPED_MAP));
+            }
+            Ok(NextSpec::Router(NextRouter {
+                spec: spec.flatten(),
+                arcs: arcs.unwrap_or_default(),
+            }))
+        }
+    }
+
+    /// One entry of the list form.
+    enum SeqItem {
+        Name(String),
+        Target(CanonicalNextTarget),
+    }
+
+    impl<'de> Deserialize<'de> for SeqItem {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = SeqItem;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a step name or a { step, when?, args? } map")
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<SeqItem, E> {
+                    Ok(SeqItem::Name(s.to_owned()))
+                }
+                fn visit_string<E: de::Error>(self, s: String) -> Result<SeqItem, E> {
+                    Ok(SeqItem::Name(s))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SeqItem, A::Error> {
+                    CanonicalNextTarget::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
+                        .map(SeqItem::Target)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// A router-level key: `spec`, `arcs`, `step` (only noted, to refuse a
+    /// target-shaped map), or anything else (any type, including a complex or
+    /// tagged key), which is consumed and skipped.
+    enum RouterKey {
+        Spec,
+        Arcs,
+        Step,
+        Other,
+    }
+
+    impl<'de> Deserialize<'de> for RouterKey {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RouterKey;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a router key")
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<RouterKey, E> {
+                    Ok(match s {
+                        "spec" => RouterKey::Spec,
+                        "arcs" => RouterKey::Arcs,
+                        "step" => RouterKey::Step,
+                        _ => RouterKey::Other,
+                    })
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_i128<E: de::Error>(self, _: i128) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_u128<E: de::Error>(self, _: u128) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_none<E: de::Error>(self) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<RouterKey, D2::Error> {
+                    IgnoredAny::deserialize(d).map(|_| RouterKey::Other)
+                }
+                fn visit_newtype_struct<D2: Deserializer<'de>>(
+                    self,
+                    d: D2,
+                ) -> Result<RouterKey, D2::Error> {
+                    IgnoredAny::deserialize(d).map(|_| RouterKey::Other)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_seq(seq).map(|_| RouterKey::Other)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_map(map).map(|_| RouterKey::Other)
+                }
+                fn visit_enum<A: de::EnumAccess<'de>>(
+                    self,
+                    data: A,
+                ) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_enum(data).map(|_| RouterKey::Other)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// `next.spec`: a map, or null (absent). A sequence (`spec: [exclusive]`)
+    /// or a scalar is an error.
+    struct SpecSlot(Option<NextRouterSpec>);
+
+    impl<'de> Deserialize<'de> for SpecSlot {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = SpecSlot;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a router spec map")
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<SpecSlot, E> {
+                    Ok(SpecSlot(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<SpecSlot, E> {
+                    Ok(SpecSlot(None))
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<SpecSlot, D2::Error> {
+                    d.deserialize_any(V)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SpecSlot, A::Error> {
+                    NextRouterSpec::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
+                        .map(|s| SpecSlot(Some(s)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// `next.arcs`: a sequence of maps. An arc written as a sequence
+    /// (`arcs: [[end]]`) is an error, never a positional `NextArc`.
+    struct ArcsSlot(Vec<NextArc>);
+
+    impl<'de> Deserialize<'de> for ArcsSlot {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = ArcsSlot;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a list of arc maps")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ArcsSlot, A::Error> {
+                    let mut arcs = Vec::new();
+                    while let Some(arc) = seq.next_element_seed(ArcSeed)? {
+                        arcs.push(arc);
+                    }
+                    Ok(ArcsSlot(arcs))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct ArcSeed;
+
+    impl<'de> DeserializeSeed<'de> for ArcSeed {
+        type Value = NextArc;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<NextArc, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = NextArc;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("an arc map { step, when?, set? }")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<NextArc, A::Error> {
+                    NextArc::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// The map of a list target, a router arc or a router spec, with each
+    /// direct key checked before the derived struct decoder sees it.
+    ///
+    /// Owner decision (review r10): a complex (`? [a, b]: 1`) or custom-tagged
+    /// (`!custom k: 1`) key placed directly on one of these maps is a hard
+    /// error, as on origin/main, where the untagged buffer refused both. The
+    /// derived field visitor alone is not enough: serde_yaml hands it a tagged
+    /// scalar key as its plain string, so `!custom when: x` would silently set
+    /// `when`. Here the key is read with `deserialize_any`, which reports a
+    /// custom tag as an enum and a complex key as a sequence or map, and both
+    /// are refused. Plain and core-tagged (`!!str`) string keys pass through
+    /// unchanged. A non-string scalar key (`1`, `true`, `~`) can never name a
+    /// field, so it is passed on as an empty name (an unknown field, skipped
+    /// and warned about by `parse`), never as a field index.
+    struct KeyChecked<A>(A);
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for KeyChecked<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            self.0.next_key_seed(KeySeed(seed))
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, A::Error> {
+            self.0.next_value_seed(seed)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.0.size_hint()
+        }
+    }
+
+    struct KeySeed<K>(K);
+
+    impl<'de, K: DeserializeSeed<'de>> DeserializeSeed<'de> for KeySeed<K> {
+        type Value = K::Value;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<K::Value, D::Error> {
+            d.deserialize_any(KeyVisitor(self.0))
+        }
+    }
+
+    struct KeyVisitor<K>(K);
+
+    impl<'de, K: DeserializeSeed<'de>> KeyVisitor<K> {
+        fn name<E: de::Error>(self, s: &str) -> Result<K::Value, E> {
+            use serde::de::IntoDeserializer;
+            self.0.deserialize(s.into_deserializer())
+        }
+    }
+
+    // Unlisted `visit_*` methods (sequence, map, enum = a custom tag, bytes)
+    // keep serde's default: an invalid-type error.
+    impl<'de, K: DeserializeSeed<'de>> Visitor<'de> for KeyVisitor<K> {
+        type Value = K::Value;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a plain field name (complex and tagged keys are not allowed here)")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<K::Value, E> {
+            self.name(s)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_i128<E: de::Error>(self, _: i128) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_u128<E: de::Error>(self, _: u128) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_none<E: de::Error>(self) -> Result<K::Value, E> {
+            self.name("")
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NextSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Every failure (wrong shape, duplicate `spec`/`arcs`, a bad target
+        // or arc) reports the established untagged-enum text, except the
+        // target-shaped map, which keeps its migration guidance (review r9).
+        deserializer
+            .deserialize_any(next_spec_de::NextSpecVisitor)
+            .map_err(|e| {
+                if e.to_string().contains(next_spec_de::TARGET_SHAPED_MAP) {
+                    serde::de::Error::custom(next_spec_de::TARGET_SHAPED_MAP)
+                } else {
+                    serde::de::Error::custom(next_spec_de::NO_MATCH)
+                }
+            })
+    }
 }
 
 // ============================================================================
@@ -2108,6 +2705,88 @@ mod tool_kind_tests {
         assert!(on.split(", ").any(|k| k == "agent"), "{on}");
     }
 
+    const RETIRED: [&str; 6] = [
+        "gateway",
+        "gcs",
+        "iterator",
+        "playbooks",
+        "secrets",
+        "snowflake_transfer",
+    ];
+
+    /// Exactly the six kinds no worker registers a tool for are retired
+    /// (product-fix plan #7). A seventh retired by accident would vanish from the schema.
+    #[test]
+    fn retirement_covers_exactly_the_six_kinds_without_a_worker_tool() {
+        let mut retired: Vec<String> = ToolKind::ALL
+            .iter()
+            .filter(|k| k.is_retired())
+            .map(|k| k.to_string())
+            .collect();
+        retired.sort();
+        assert_eq!(retired, RETIRED);
+        // Every hint that names a `kind:` names one this server admits.
+        for k in ToolKind::ALL.iter().filter(|k| k.is_retired()) {
+            let hint = k.retirement().unwrap();
+            for part in hint.split("`kind: ").skip(1) {
+                let named = part.split('`').next().unwrap();
+                let live = ToolKind::parse_with(named, ToolKindGates::OFF)
+                    .is_some_and(|t| !t.is_retired());
+                assert!(live, "{k} hint names '{named}', which is not a live kind");
+            }
+        }
+        // Retired kinds still decode: existing catalog entries keep parsing.
+        for k in RETIRED {
+            assert!(ToolKind::parse_with(k, ToolKindGates::OFF).is_some(), "{k}");
+        }
+    }
+
+    #[test]
+    fn the_valid_set_leaves_out_retired_kinds() {
+        for gates in [ToolKindGates::OFF, ToolKindGates::ALL_ON] {
+            let set = ToolKind::valid_set_with(gates);
+            for k in RETIRED {
+                assert!(!set.split(", ").any(|s| s == k), "{k} in {set}");
+            }
+            assert!(set.split(", ").any(|s| s == "playbook"), "{set}");
+        }
+    }
+
+    #[test]
+    fn the_admission_error_always_refuses_a_retired_kind_with_its_replacement() {
+        let e = ToolKind::Iterator
+            .admission_error("x", ToolKindGates::OFF)
+            .expect("refused");
+        assert_eq!(
+            e,
+            "step 'x' uses tool kind 'iterator', which no worker executes (retired); \
+             use `loop:` on the step."
+        );
+        for k in ToolKind::ALL.iter().filter(|k| k.is_retired()) {
+            for gates in [ToolKindGates::OFF, ToolKindGates::ALL_ON] {
+                let e = k.admission_error("s", gates).expect("retired kind refused");
+                assert!(e.contains(k.retirement().unwrap()), "{e}");
+                assert!(!e.contains("accepts it"), "{e}");
+            }
+        }
+        let gcs = ToolKind::Gcs
+            .admission_error("s", ToolKindGates::OFF)
+            .unwrap();
+        assert!(
+            gcs.contains("no worker implements it; no direct replacement"),
+            "{gcs}"
+        );
+        // A live kind is admitted; a gated-off kind names its gate, not retirement.
+        assert_eq!(
+            ToolKind::Http.admission_error("s", ToolKindGates::OFF),
+            None
+        );
+        let gated = ToolKind::Mcp
+            .admission_error("s", ToolKindGates::OFF)
+            .unwrap();
+        assert!(gated.contains("NOETL_TOOL_KIND_MCP=true") && !gated.contains("retired"));
+    }
+
     /// The two gates are independent: opening `mcp` must not open `agent`. This is
     /// load-bearing — `agent` has no executor in the worker yet, `mcp` does.
     #[test]
@@ -2259,10 +2938,8 @@ mod tool_kind_tests {
 
     /// Run `f` with this thread's gates overridden.
     fn with_gates<T>(g: ToolKindGates, f: impl FnOnce() -> T) -> T {
-        TEST_GATES.with(|c| c.set(Some(g)));
-        let out = f();
-        TEST_GATES.with(|c| c.set(None));
-        out
+        let _scope = GateScope::enter(g);
+        f()
     }
 
     /// With the `mcp` gate open, the MCP step shape used by the live ops agent

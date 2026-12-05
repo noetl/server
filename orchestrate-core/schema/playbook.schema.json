@@ -57,7 +57,7 @@
       "type": "object"
     },
     "EvalCondition": {
-      "description": "Eval condition for per-task flow control.\nEvaluated after each tool execution.",
+      "description": "Eval condition (deprecated and inert: part of `tool.eval`, which no runtime\nevaluates; use a task's `spec.policy.rules` instead).",
       "properties": {
         "attempts": {
           "default": null,
@@ -489,11 +489,16 @@
       "type": "object"
     },
     "NextRouter": {
-      "description": "Canonical v10 next router format with spec and arcs.",
+      "dependentRequired": {
+        "step": [
+          "arcs"
+        ]
+      },
+      "description": "Canonical v10 next router format with spec and arcs. A map with `step` but\nno `arcs` is refused (with or without `spec`): write a single target as\n`next: [{step: end}]` or `next: {arcs: [{step: end}]}`.",
       "properties": {
         "arcs": {
           "default": [],
-          "description": "List of arcs (outgoing transitions).",
+          "description": "List of arcs (outgoing transitions). Optional: a missing `arcs` is an\nempty router, unless the map has `step` (then it is rejected).",
           "items": {
             "$ref": "#/$defs/NextArc"
           },
@@ -550,10 +555,10 @@
         },
         {
           "$ref": "#/$defs/NextRouter",
-          "description": "Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` — a\nmap. Declared last so a sequence never deserializes into it positionally\n(see the type-level note above)."
+          "description": "Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` (a map)."
         }
       ],
-      "description": "Next step specification - supports multiple formats for compatibility.\n\n**Variant order is load-bearing.** `#[serde(untagged)]` tries variants top\nto bottom, and serde deserializes a YAML *sequence* into a struct\npositionally — so if `Router` (a struct) came first it would greedily eat\nthe list form `next: [{step: x}]` into a `NextRouter` with `spec` taken from\nelement 0 and `arcs` defaulting to `[]`, silently dropping every target (and\ndefeating the unknown-step validation in `validate_next_refs`). The\nsequence-shaped variants are therefore declared before the struct `Router`,\nwhich is reached only for the canonical map form `{ spec, arcs }`."
+      "description": "Next step specification - supports multiple formats for compatibility: a\nstep name, a list of step names, a list of `{ step, when?, args? }` targets,\nor a router map `{ spec?, arcs? }`. A router with no `arcs` is an empty\nrouter (it dispatches nothing), except a map with `step` and no `arcs`,\nwhich is rejected. A list is never read as a router."
     },
     "PipelineItem": {
       "anyOf": [
@@ -746,16 +751,10 @@
             "python",
             "workbook",
             "playbook",
-            "playbooks",
-            "secrets",
-            "iterator",
             "container",
             "script",
             "snowflake",
             "transfer",
-            "snowflake_transfer",
-            "gcs",
-            "gateway",
             "nats",
             "shell",
             "artifact",
@@ -805,7 +804,7 @@
           ]
         },
         "eval": {
-          "description": "Tool-level flow control (canonical format).\nEvaluated after tool execution.",
+          "description": "Deprecated and inert: validated, but no runtime evaluates it, so its\nconditions, retries, jumps and `set_vars` have no effect. Use a task's\n`spec.policy.rules` inside a tool pipeline instead.",
           "items": {
             "$ref": "#/$defs/EvalEntry"
           },
@@ -889,7 +888,7 @@
   },
   "$id": "https://noetl.ai/schema/v2/playbook.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "NoETL playbook grammar (noetl.io/v2), generated from the Rust authoring types in noetl-orchestrate-core 0.1.0. Permissive like the parser (unknown keys are not rejected); `tool.kind` is closed to the kinds this server accepts. Semantic rules (a `start` step, unique step names, existing `next` targets) are enforced by the server's validator, not by this schema.",
+  "description": "NoETL playbook grammar (noetl.io/v2), generated from the Rust authoring types in noetl-orchestrate-core 0.2.2. Permissive like the parser (unknown keys are not rejected); `tool.kind` is closed to the kinds this server accepts. Semantic rules (a `start` step, unique step names, existing `next` targets) are enforced by the shared validator (noetl-orchestrate-core `parse`, used by the server and the CLI), not by this schema.",
   "properties": {
     "apiVersion": {
       "description": "API version (noetl.io/v2).",

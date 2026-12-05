@@ -4,7 +4,9 @@
 #
 # One module per playbook. `build.rs` reads the YAML named by
 # `NOETL_PBC_PLAYBOOK` (default `examples/sum.yaml`), refuses it unless
-# `catalog::purity` passes, and embeds its sorted-key JSON plus its digest.
+# `catalog::compile_check` passes (the shared parser, then `catalog::purity`),
+# prints the parser's warnings as cargo warnings (they do not fail the build),
+# and embeds its sorted-key JSON plus its digest.
 #
 #   NOETL_PBC_PLAYBOOK=$PWD/examples/sum.yaml \
 #     cargo build --release --target wasm32-unknown-unknown

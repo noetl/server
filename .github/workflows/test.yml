@@ -39,8 +39,25 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history + tags for ci/check-core-version.sh (diffs against the
+          # last v* release tag).
+          fetch-depth: 0
+
+      # A change under orchestrate-core/ needs a noetl-orchestrate-core version
+      # bump: the release skips the crates.io upload when the version is already
+      # there, so an unbumped change would reach the server but never the CLI.
+      # Fails the PR early; release.yml's publish-crate runs the same script.
+      - name: orchestrate-core changed => version bumped
+        run: bash ci/check-core-version.sh
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Save the cache only from main. PR runs still RESTORE main's cache, but no
+          # longer write per-PR caches that evict it (10 GB repo limit) and force cold
+          # builds. Build placement policy: noetl/ai-meta agents/rules/build-placement.md
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # --all-targets, not the default. `cargo build`/`cargo test` alone skip
       # integration tests and `cfg(test)`-only code, so a binary can be broken
