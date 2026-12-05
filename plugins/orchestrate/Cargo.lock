@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "noetl-orchestrate-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -709,6 +709,7 @@ dependencies = [
  "minijinja",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "thiserror 2.0.18",
  "tracing",

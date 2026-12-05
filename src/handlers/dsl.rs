@@ -230,6 +230,8 @@ fn validate_input(headers: &HeaderMap, body: &[u8]) -> Result<String, String> {
 pub fn validate_document(kb: &DslKb, content: &str) -> Value {
     use crate::services::catalog as cat;
     let mut findings: Vec<Value> = Vec::new();
+    // Retry advice that does not change either verdict (and so does not affect `valid`).
+    let mut retry_warnings: Vec<Value> = Vec::new();
 
     let (register_verdict, kind, path) = match cat::registration_identity(content, "playbook") {
         Err(e) => {
@@ -251,18 +253,28 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
                     findings.push(finding("subscription_spec", e.to_string(), None, None));
                 }
             }
-            for (step, k, gate) in cat::tool_kind_offenders(&yaml) {
-                let (rule, msg) = match gate {
-                    Some(env) => (
-                        "gated_tool_kind",
-                        format!("tool kind '{k}' is recognised but disabled on this server; {env}=true enables it"),
-                    ),
-                    None => (
+            for o in cat::tool_kind_offenders(&yaml) {
+                // Gated and retired messages are the registration error's, verbatim.
+                let (rule, msg) = match o.refusal {
+                    cat::ToolKindRefusal::Gated(_) => ("gated_tool_kind", o.message),
+                    cat::ToolKindRefusal::Retired(_) => ("retired_tool_kind", o.message),
+                    cat::ToolKindRefusal::Unknown => (
                         "unknown_tool_kind",
-                        format!("unknown tool kind '{k}'. Valid kinds: {}", ToolKind::valid_set()),
+                        format!(
+                            "unknown tool kind '{}'. Valid kinds: {}",
+                            o.kind,
+                            ToolKind::valid_set()
+                        ),
                     ),
                 };
-                findings.push(finding(rule, msg, Some(step), None));
+                findings.push(finding(rule, msg, Some(o.step), None));
+            }
+            for f in cat::tool_retry_findings(&yaml) {
+                let item = finding(f.rule, f.message, Some(f.step), None);
+                match f.severity {
+                    cat::RetrySeverity::Error => findings.push(item),
+                    cat::RetrySeverity::Warning => retry_warnings.push(item),
+                }
             }
             for f in crate::services::secret_material::scan(&yaml).findings {
                 findings.push(finding(
@@ -286,6 +298,20 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
             execute_verdict = "reject";
         }
     }
+    // Non-fatal: keys the grammar does not define and fields the engine ignores
+    // (step `vars`, router-arc `args`, list-form `next[].set`). Reported from the
+    // shared core parser so the CLI shows the same list; they never change
+    // `valid` or either verdict. This is the only warning walk for the request:
+    // `parse_verdict` goes through `parse_playbook`, which does no warning work.
+    // The tool-retry advice (e.g. retry on an append transfer) is listed first.
+    let mut warnings: Vec<Value> = retry_warnings;
+    if let (Some("playbook"), Ok(doc)) = (kind.as_deref(), serde_yaml::from_str(content)) {
+        warnings.extend(
+            noetl_orchestrate_core::parse::playbook_warnings(&doc)
+                .into_iter()
+                .map(|w| finding(w.rule, w.message, w.step, Some(w.path))),
+        );
+    }
     json!({
         "valid": findings.is_empty(),
         "register_verdict": register_verdict,
@@ -293,6 +319,7 @@ pub fn validate_document(kb: &DslKb, content: &str) -> Value {
         "kind": kind,
         "path": path,
         "findings": findings,
+        "warnings": warnings,
         "schema_digest": kb.schema_digest,
         "api_version": dsl::API_VERSION,
         "note": "Dry run: nothing was registered, stored or executed.",
@@ -489,10 +516,192 @@ mod tests {
     }
 
     #[test]
+    fn warnings_are_reported_without_changing_validity() {
+        let doc = GOOD.replace(
+            "  next: end\n",
+            "  vars: { total: 1 }\n  retries: 3\n  next: end\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["valid"], true, "{r}");
+        assert_eq!(r["execute_verdict"], "accept");
+        let w: Vec<(String, String)> = r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                (
+                    w["rule"].as_str().unwrap().to_string(),
+                    w["path"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert!(
+            w.contains(&("unknown_key".into(), "workflow[0].retries".into())),
+            "{r}"
+        );
+        assert!(
+            w.contains(&("ignored_field".into(), "workflow[0].vars".into())),
+            "{r}"
+        );
+        assert_eq!(
+            validate_document(kb(ToolKindGates::OFF), GOOD)["warnings"],
+            json!([])
+        );
+    }
+
+    /// noetl/server#617: the parsed-but-not-enforced loop/frame numeric fields
+    /// keep their `ignored_field` warning whether the value is a literal or a
+    /// template, and a template does not change validity.
+    #[test]
+    fn unenforced_loop_numerics_warn_for_literals_and_templates() {
+        let unenforced = [
+            "workflow[0].loop.spec.max_in_flight",
+            "workflow[0].loop.spec.frame.max_seconds",
+            "workflow[0].loop.spec.frame.max_bytes",
+            "workflow[0].loop.spec.frame.lease_seconds",
+            "workflow[0].loop.spec.frame.heartbeat_seconds",
+        ];
+        for value in ["3", "\"{{ workload.n }}\""] {
+            let doc = GOOD.replace(
+                "  tool:\n    kind: python\n",
+                &format!(
+                    "  loop:\n    iterator: row\n    cursor: {{ claim: \"select 1\" }}\n    \
+                     spec:\n      mode: cursor\n      max_in_flight: {value}\n      frame:\n        \
+                     max_rows: {value}\n        max_seconds: {value}\n        max_bytes: {value}\n        \
+                     lease_seconds: {value}\n        heartbeat_seconds: {value}\n  \
+                     tool:\n    kind: python\n"
+                ),
+            );
+            assert_ne!(doc, GOOD);
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{value}: {r}");
+            assert_eq!(r["execute_verdict"], "accept", "{value}: {r}");
+            let ignored: Vec<&str> = r["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["rule"] == "ignored_field")
+                .map(|w| w["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(ignored, unenforced, "{value}: {r}");
+        }
+    }
+
+    #[test]
     fn a_shape_error_is_playbook_parse() {
         let doc = GOOD.replace("  tool:\n    kind: noop\n", "");
         let r = validate_document(kb(ToolKindGates::OFF), &doc);
         assert_eq!(rules(&r), vec!["playbook_parse"], "{r}");
+    }
+
+    /// Review r3: a malformed `next` list used to decode positionally into an
+    /// empty router and validate clean; it is now a parse error.
+    #[test]
+    fn a_malformed_next_sequence_is_playbook_parse() {
+        for bad in ["[{}, []]", "[{}]", "[{mode: exclusive}, []]", "[1, 2]"] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert!(
+                rules(&r).contains(&"playbook_parse".to_string()),
+                "{bad}: {r}"
+            );
+        }
+    }
+
+    /// Reviews r9/r10: a target-shaped `next` map (`step` and no `arcs`, with
+    /// or without `spec`, including `spec: null`) used to decode as an empty
+    /// router and validate clean, ending the run without dispatching `end`;
+    /// it is now a parse error that says how to migrate.
+    #[test]
+    fn a_target_shaped_next_map_is_playbook_parse_with_guidance() {
+        for bad in [
+            "{step: end}",
+            "{step: end, when: \"{{ true }}\"}",
+            "{step: end, spec: {mode: exclusive}}",
+            "{step: end, spec: null}",
+        ] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            // `register_verdict` is not pinned: registration only parses with
+            // `parse_on_register`, as for the r3 shapes above.
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert_eq!(rules(&r), vec!["playbook_parse"], "{bad}: {r}");
+            let msg = r["findings"][0]["message"].as_str().unwrap();
+            assert!(msg.contains("next: [{step: end}]"), "{bad}: {r}");
+            assert!(msg.contains("next: {arcs: [{step: end}]}"), "{bad}: {r}");
+        }
+        for good in ["[{step: end}]", "{arcs: [{step: end}]}"] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {good}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{good}: {r}");
+        }
+    }
+
+    /// Review r15: a key or shape the decoder hard-rejects is a parse finding
+    /// only. It must not also show up in `warnings` as an "ignored" key: the
+    /// complex or custom-tagged key directly on a list target, arc or router
+    /// spec (owner decision), and a target-shaped `next` map. Router-level
+    /// keys of any shape, and plain unknown keys on a target, still warn.
+    #[test]
+    fn hard_rejected_next_keys_are_not_also_ignored_warnings() {
+        let next_warnings = |r: &Value| -> Vec<String> {
+            r["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|w| w["path"].as_str())
+                .filter(|p| p.contains(".next"))
+                .map(str::to_owned)
+                .collect()
+        };
+        for bad in [
+            "[{step: end, !custom ext: 1}]",
+            "[{step: end, ? [a, b]: 1}]",
+            "{arcs: [{step: end, !custom ext: 1}]}",
+            "{arcs: [{step: end, ? [a, b]: 1}]}",
+            "{spec: {mode: exclusive, !custom ext: 1}, arcs: [{step: end}]}",
+            "{spec: {mode: exclusive, ? [a, b]: 1}, arcs: [{step: end}]}",
+            "{step: end}",
+            "{step: end, when: \"{{ true }}\", ext: 1}",
+        ] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {bad}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], false, "{bad}: {r}");
+            assert_eq!(r["execute_verdict"], "reject", "{bad}: {r}");
+            assert_eq!(rules(&r), vec!["playbook_parse"], "{bad}: {r}");
+            assert_eq!(next_warnings(&r), Vec::<String>::new(), "{bad}: {r}");
+        }
+        // Contrasts that stay warnings: router-level complex/tagged keys, and
+        // a plain unknown key on a list target.
+        for (warn, path) in [
+            ("{arcs: [{step: end}], !custom ext: 1}", "next.!custom ext"),
+            ("{arcs: [{step: end}], ? [a, b]: 1}", "next.- a\n- b"),
+            ("[{step: end, ext: 1}]", "next[0].ext"),
+        ] {
+            let doc = GOOD.replace("  next: end\n", &format!("  next: {warn}\n"));
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{warn}: {r}");
+            let got = next_warnings(&r);
+            assert_eq!(got.len(), 1, "{warn}: {r}");
+            assert!(got[0].ends_with(path), "{warn}: {got:?}");
+        }
+    }
+
+    /// Review r3: `$schema` is known at the top level, so validate reports no warning.
+    #[test]
+    fn a_top_level_schema_key_does_not_warn() {
+        for url in [
+            "https://noetl.io/schema/playbook.schema.json",
+            "https://noetl.ai/schema/v2/playbook.schema.json",
+        ] {
+            let doc = format!("$schema: {url}\n{GOOD}");
+            let r = validate_document(kb(ToolKindGates::OFF), &doc);
+            assert_eq!(r["valid"], true, "{r}");
+            assert_eq!(r["warnings"], json!([]), "{url}: {r}");
+        }
     }
 
     #[test]
@@ -517,6 +726,246 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("NOETL_TOOL_KIND_MCP=true"));
+    }
+
+    /// product-fix plan #7: a retired kind is an offender with the replacement named,
+    /// and registration always refuses it.
+    #[test]
+    fn retired_kinds_are_named_per_step_and_reject_registration() {
+        let doc = GOOD.replace("kind: python\n    code: \"result = 1\"", "kind: iterator");
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["register_verdict"], "reject", "{r}");
+        let f = r["findings"].as_array().unwrap();
+        let retired = f
+            .iter()
+            .find(|x| x["rule"] == "retired_tool_kind")
+            .expect("retired finding");
+        assert_eq!(retired["step"], "start");
+        let msg = retired["message"].as_str().unwrap();
+        assert_eq!(
+            msg,
+            "step 'start' uses tool kind 'iterator', which no worker executes (retired); \
+             use `loop:` on the step."
+        );
+    }
+
+    /// product-fix plan #7: retired kinds hidden in a nested (label-as-key) pipeline
+    /// item or in a top-level `workbook[].tool` reached through `kind: workbook` are
+    /// findings too, and the register verdict agrees.
+    #[test]
+    fn retired_kinds_in_nested_pipelines_and_workbook_tools_are_findings() {
+        let nested = GOOD.replace(
+            "  tool:\n    kind: python\n    code: \"result = 1\"",
+            "  tool:\n  - fetch:\n      kind: gcs\n  - shape:\n      kind: python\n      code: \"result = 1\"",
+        );
+        let workbook = GOOD
+            .replace(
+                "workflow:\n",
+                "workbook:\n- name: load\n  tool:\n    kind: gateway\nworkflow:\n",
+            )
+            .replace(
+                "kind: python\n    code: \"result = 1\"",
+                "kind: workbook\n    name: load",
+            );
+        let workbook_item = GOOD
+            .replace(
+                "workflow:\n",
+                "workbook:\n- name: load\n  tool:\n    kind: snowflake_transfer\nworkflow:\n",
+            )
+            .replace(
+                "  tool:\n    kind: python\n    code: \"result = 1\"",
+                "  tool:\n  - name: load\n    kind: workbook",
+            );
+        for (doc, step, kind) in [
+            (&nested, "fetch", "gcs"),
+            (&workbook, "workbook.load", "gateway"),
+            (&workbook_item, "workbook.load", "snowflake_transfer"),
+        ] {
+            let r = validate_document(kb(ToolKindGates::OFF), doc);
+            assert_eq!(r["register_verdict"], "reject", "{kind}: {r}");
+            let f = r["findings"].as_array().unwrap();
+            let retired: Vec<&Value> = f
+                .iter()
+                .filter(|x| x["rule"] == "retired_tool_kind")
+                .collect();
+            assert_eq!(retired.len(), 1, "{kind}: {r}");
+            assert_eq!(retired[0]["step"], step, "{kind}");
+            let msg = retired[0]["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&format!("tool kind '{kind}'")) && msg.contains("(retired)"),
+                "{msg}"
+            );
+        }
+        let retired_msg = |doc: &str| {
+            let r = validate_document(kb(ToolKindGates::OFF), doc);
+            r["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["rule"] == "retired_tool_kind")
+                .unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // gcs names no replacement: there is no admissible one.
+        let msg = retired_msg(&nested);
+        assert!(msg.contains("no direct replacement"), "{msg}");
+        assert!(
+            !msg.contains("provider") && !msg.contains("output.store"),
+            "{msg}"
+        );
+        // gateway points at `kind: http`, which is admitted.
+        let msg = retired_msg(&workbook);
+        assert!(msg.contains("use `kind: http`"), "{msg}");
+        assert!(!msg.contains("no direct replacement"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn tools_mark_retired_kinds_with_their_replacement() {
+        let (_, _, m) = get_json(routes_for(kb(ToolKindGates::ALL_ON)), "/api/dsl/tools").await;
+        let kinds = m["tool_kinds"].as_array().unwrap();
+        let mut retired: Vec<&str> = kinds
+            .iter()
+            .filter(|k| k["retired"] == true)
+            .map(|k| k["name"].as_str().unwrap())
+            .collect();
+        retired.sort();
+        assert_eq!(
+            retired,
+            [
+                "gateway",
+                "gcs",
+                "iterator",
+                "playbooks",
+                "secrets",
+                "snowflake_transfer"
+            ]
+        );
+        for k in kinds {
+            if k["retired"] == true {
+                assert_eq!(k["enabled"], false, "{k}");
+                assert!(k["replacement"].as_str().is_some(), "{k}");
+            } else {
+                assert!(k.get("replacement").is_none(), "{k}");
+            }
+        }
+        let it = kinds.iter().find(|k| k["name"] == "iterator").unwrap();
+        assert_eq!(it["replacement"], "use `loop:` on the step");
+        let enabled = m["enabled_tool_kinds"].as_array().unwrap();
+        assert!(!enabled.iter().any(|e| e == "iterator"));
+    }
+
+    /// product-fix plan #8: a malformed tool `retry:` is a finding that rejects
+    /// registration; a legacy shape is accepted.
+    #[test]
+    fn tool_retry_shape_is_validated() {
+        let ok = GOOD.replace(
+            "    code: \"result = 1\"\n",
+            "    code: \"result = 1\"\n    retry:\n      max_attempts: 2\n      retry_on: [\"timeout\"]\n      backoff: 5\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &ok);
+        assert_eq!(r["valid"], true, "{r}");
+        assert_eq!(r["warnings"], json!([]));
+
+        let bad = GOOD.replace(
+            "    code: \"result = 1\"\n",
+            "    code: \"result = 1\"\n    retry:\n      max_attempts: 2\n      max_retries: 1\n      retry_onn: [\"timeout\"]\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &bad);
+        assert_eq!(r["register_verdict"], "reject", "{r}");
+        let f = r["findings"].as_array().unwrap();
+        let unknown = f
+            .iter()
+            .find(|x| x["rule"] == "retry_unknown_key")
+            .expect("unknown key");
+        assert_eq!(unknown["step"], "start");
+        assert!(unknown["message"].as_str().unwrap().contains("retry_onn"));
+        assert!(f.iter().any(|x| x["rule"] == "retry_count_conflict"), "{r}");
+    }
+
+    /// The shared parser's warnings and the tool-retry advice are both listed
+    /// (a shadowed binding once dropped the retry advice).
+    #[test]
+    fn retry_advice_and_parser_warnings_coexist() {
+        let doc = GOOD
+            .replace(
+                "    kind: python\n    code: \"result = 1\"\n",
+                "    kind: transfer\n    retry:\n      max_attempts: 2\n",
+            )
+            .replace("  next: end\n", "  vars: { total: 1 }\n  next: end\n");
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        let rules: Vec<&str> = r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["rule"].as_str().unwrap())
+            .collect();
+        assert!(rules.contains(&"retry_on_append_transfer"), "{r}");
+        assert!(rules.contains(&"ignored_field"), "{r}");
+        assert_eq!(r["valid"], true, "{r}");
+    }
+
+    /// `retry:` on an append transfer is advice, not a rejection.
+    #[test]
+    fn retry_on_append_transfer_is_a_warning() {
+        let doc = GOOD.replace(
+            "    kind: python\n    code: \"result = 1\"\n",
+            "    kind: transfer\n    retry:\n      max_attempts: 2\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["register_verdict"], "accept", "{r}");
+        assert!(!rules(&r).iter().any(|x| x.starts_with("retry")), "{r}");
+        let w = r["warnings"].as_array().unwrap();
+        assert_eq!(w.len(), 1, "{r}");
+        assert_eq!(w[0]["rule"], "retry_on_append_transfer");
+        assert_eq!(w[0]["step"], "start");
+    }
+
+    /// A `kind: workbook` step runs the named workbook task's tool, so a
+    /// `workbook[].tool` `retry:` is validated like one on the step: malformed
+    /// shapes and child kinds reject, an append transfer warns, each named
+    /// `workbook.<task>`.
+    #[test]
+    fn workbook_tool_retry_is_validated() {
+        let doc = GOOD.replace(
+            "workflow:\n",
+            "workbook:\n\
+             - name: fetch\n\
+             \x20 tool:\n\
+             \x20   kind: http\n\
+             \x20   url: https://example.invalid\n\
+             \x20   retry: true\n\
+             - name: child\n\
+             \x20 tool:\n\
+             \x20   kind: playbook\n\
+             \x20   path: x/y\n\
+             \x20   retry:\n\
+             \x20     max_attempts: 2\n\
+             - name: load\n\
+             \x20 tool:\n\
+             \x20   kind: transfer\n\
+             \x20   retry:\n\
+             \x20     max_attempts: 2\n\
+             workflow:\n",
+        );
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        assert_eq!(r["register_verdict"], "reject", "{r}");
+        let f = r["findings"].as_array().unwrap();
+        let shape = f
+            .iter()
+            .find(|x| x["rule"] == "retry_value")
+            .expect("malformed retry");
+        assert_eq!(shape["step"], "workbook.fetch", "{r}");
+        let child = f
+            .iter()
+            .find(|x| x["rule"] == "retry_on_child_kind")
+            .expect("child kind");
+        assert_eq!(child["step"], "workbook.child", "{r}");
+        let w = r["warnings"].as_array().unwrap();
+        assert_eq!(w.len(), 1, "{r}");
+        assert_eq!(w[0]["rule"], "retry_on_append_transfer");
+        assert_eq!(w[0]["step"], "workbook.load");
     }
 
     #[test]

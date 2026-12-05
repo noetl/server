@@ -1,0 +1,165 @@
+{
+  "version": 1,
+  "rows": [
+    {
+      "id": "guard-mixed-eq-false-when-false",
+      "kind": "guard",
+      "template": "{{ a }} == 'false'",
+      "vars": { "a": false },
+      "expected": true,
+      "mode": "today",
+      "note": "Mixed guard: renders to the text `False == 'false'`, which is a non-empty string and so truthy. noetl/server#623."
+    },
+    {
+      "id": "guard-mixed-eq-false-when-true",
+      "kind": "guard",
+      "template": "{{ a }} == 'false'",
+      "vars": { "a": true },
+      "expected": true,
+      "mode": "today",
+      "note": "Same mixed guard with a=true: also truthy. The comparison is never evaluated, so the guard always fires."
+    },
+    {
+      "id": "guard-mixed-gt",
+      "kind": "guard",
+      "template": "{{ n }} > 5",
+      "vars": { "n": 3 },
+      "expected": true,
+      "mode": "today",
+      "note": "Mixed guard: renders to the text `3 > 5`, truthy although 3 > 5 is false."
+    },
+    {
+      "id": "guard-mixed-step-result",
+      "kind": "guard",
+      "template": "{{ check.status }} == 'failed'",
+      "steps": { "check": { "status": "ok" } },
+      "expected": true,
+      "mode": "today",
+      "note": "Mixed guard over a step result: renders to `ok == 'failed'`, truthy."
+    },
+    {
+      "id": "guard-expr-eq-match",
+      "kind": "guard",
+      "template": "{{ x == 'y' }}",
+      "vars": { "x": "y" },
+      "expected": true,
+      "mode": "today",
+      "note": "Whole-expression guard: the comparison is evaluated by the engine. This is the recommended spelling."
+    },
+    {
+      "id": "guard-expr-eq-mismatch",
+      "kind": "guard",
+      "template": "{{ x == 'y' }}",
+      "vars": { "x": "z" },
+      "expected": false,
+      "mode": "today",
+      "note": "Whole-expression guard renders `False`, which is falsy."
+    },
+    {
+      "id": "guard-bare-expr-gt",
+      "kind": "guard",
+      "template": "n > 5",
+      "vars": { "n": 3 },
+      "expected": false,
+      "mode": "today",
+      "note": "A guard with no template syntax is wrapped in `{{ }}` and evaluated as an expression."
+    },
+    {
+      "id": "render-plain-zip-coerced",
+      "kind": "render",
+      "template": { "zip": "02134" },
+      "expected": { "zip": 2134 },
+      "mode": "today",
+      "note": "A plain string leaf that parses as an integer is typed as a number; the leading zero is lost. noetl/server#623."
+    },
+    {
+      "id": "render-plain-true-capitalised",
+      "kind": "render",
+      "template": "True",
+      "expected": true,
+      "mode": "today",
+      "note": "A plain `True` leaf is typed as the boolean true (noetl/ai-meta#231 accepts the Python spelling)."
+    },
+    {
+      "id": "render-empty-string",
+      "kind": "render",
+      "template": "",
+      "expected": null,
+      "mode": "today",
+      "note": "An empty string leaf is typed as null."
+    },
+    {
+      "id": "render-exact-token-number",
+      "kind": "render",
+      "template": "{{ n }}",
+      "vars": { "n": 3 },
+      "expected": 3,
+      "mode": "today",
+      "note": "An exact-token leaf keeps the value's type: a number stays a number."
+    },
+    {
+      "id": "render-mixed-string",
+      "kind": "render",
+      "template": "id-{{ n }}",
+      "vars": { "n": 3 },
+      "expected": "id-3",
+      "mode": "today",
+      "note": "A mixed leaf that does not parse as a scalar stays a string."
+    },
+    {
+      "id": "render-http-headers",
+      "kind": "render",
+      "template": {
+        "Authorization": "Bearer {{ token }}",
+        "X-Request-Id": "{{ n }}",
+        "X-Zip": "02134",
+        "Accept": "application/json"
+      },
+      "vars": { "token": "abc", "n": 3 },
+      "expected": {
+        "Authorization": "Bearer abc",
+        "X-Request-Id": 3,
+        "X-Zip": 2134,
+        "Accept": "application/json"
+      },
+      "mode": "today",
+      "note": "Header values go through the same leaf typing: numeric-looking values become numbers here and the worker must stringify them again."
+    },
+    {
+      "id": "render-http-params",
+      "kind": "render",
+      "template": {
+        "page": "1",
+        "active": "true",
+        "q": "{{ x }}",
+        "limit": "{{ n }}"
+      },
+      "vars": { "x": "y", "n": 3 },
+      "expected": {
+        "page": 1,
+        "active": true,
+        "q": "y",
+        "limit": 3
+      },
+      "mode": "today",
+      "note": "Query params: plain `1` / `true` are typed as number / boolean; rendered strings stay strings."
+    },
+    {
+      "id": "strict-render-plain-zip-stays-string",
+      "kind": "render",
+      "template": { "zip": "02134" },
+      "expected": { "zip": "02134" },
+      "mode": "strict",
+      "note": "PROPOSED (noetl/server#623 Phase 1, pending owner decision 2): only exact-token leaves are typed; plain strings stay strings. Not asserted yet."
+    },
+    {
+      "id": "strict-render-exact-token-number",
+      "kind": "render",
+      "template": "{{ n }}",
+      "vars": { "n": 3 },
+      "expected": 3,
+      "mode": "strict",
+      "note": "PROPOSED (noetl/server#623 Phase 1): exact-token leaves keep their type in strict mode too. Not asserted yet."
+    }
+  ]
+}

@@ -212,7 +212,29 @@ pub async fn repair_execution(
         );
     };
 
-    let missing = report.missing_event_ids.clone();
+    // noetl/ehdb#444 — an id the tier has already refused as over its frame
+    // cap is reported, not re-sent. Re-sending it can never succeed, and on
+    // prod it was re-sent every sweep for two days: 8 attempts, ~63 s, every
+    // 2 min, each one a worker-side `unavailable` that held DEMOTED open.
+    let (unmirrorable, missing) = split_unmirrorable(&report.missing_event_ids, |id| {
+        crate::handlers::ehdb_eventlog_mirror::is_unmirrorable(id)
+    });
+    if missing.is_empty() && !unmirrorable.is_empty() {
+        return (
+            "unmirrorable",
+            json!({
+                "action": "ehdb.tier.repair",
+                "execution_id": execution_id.to_string(),
+                "outcome": "unmirrorable",
+                "missing_before": unmirrorable.len(),
+                "repaired": 0,
+                "unmirrorable": unmirrorable,
+                "unmirrorable_count": unmirrorable.len(),
+                "detail": "every missing event was refused by the tier as over its request-frame \
+                           cap; re-sending cannot succeed (noetl/ehdb#444)",
+            }),
+        );
+    }
     if missing.is_empty() {
         return (
             "already_complete",
@@ -267,21 +289,38 @@ pub async fn repair_execution(
     //
     // Hydrating here restores the property the comment asserted.
     let hydrated = hydrate_rows(state, execution_id, &mut rows).await;
-    crate::handlers::ehdb_eventlog_mirror::mirror_rows(state, &rows).await;
+    // Delivered in THIS task, never through the live async queue
+    // (noetl/ehdb#444): a repair batch that retries must not hold every live
+    // execution's mirror behind it, and the after-check below only means
+    // something once delivery has actually happened. Same chokepoint, same
+    // payload as the live path — only the queueing differs.
+    crate::handlers::ehdb_eventlog_mirror::mirror_rows_background(state, &rows).await;
 
     // After. Inspect again, for the same reason.
     let after = compare_execution(state, execution_id, ParityRecording::Inspect, None).await;
-    let (missing_after, ehdb_after) = match after.report.as_ref() {
-        Some(r) => (r.missing_event_ids.len(), r.ehdb_count),
-        None => (missing.len(), report.ehdb_count),
+    // Ids refused as oversize during THIS repair are not "still missing for an
+    // unknown reason"; they are named under `unmirrorable` instead.
+    let (unmirrorable_after, missing_after, ehdb_after) = match after.report.as_ref() {
+        Some(r) => {
+            let (u, m) = split_unmirrorable(&r.missing_event_ids, |id| {
+                crate::handlers::ehdb_eventlog_mirror::is_unmirrorable(id)
+            });
+            (u, m.len(), r.ehdb_count)
+        }
+        None => (unmirrorable.clone(), missing.len(), report.ehdb_count),
+    };
+    let outcome = if missing_after == 0 && !unmirrorable_after.is_empty() {
+        "unmirrorable"
+    } else {
+        repair_outcome(missing_after)
     };
 
     (
-        repair_outcome(missing_after),
+        outcome,
         json!({
             "action": "ehdb.tier.repair",
             "execution_id": execution_id.to_string(),
-            "outcome": repair_outcome(missing_after),
+            "outcome": outcome,
             // How many re-mirrored rows carried an externalised result that had
             // to be resolved before sending. Reported because a repair that
             // closes the count and leaves content divergent looks identical to
@@ -295,8 +334,15 @@ pub async fn repair_execution(
             "remirrored": rows.len(),
             "unrecoverable": unrecoverable,
             "unrecoverable_count": unrecoverable.len(),
+            "unmirrorable": unmirrorable_after,
+            "unmirrorable_count": unmirrorable_after.len(),
         }),
     )
+}
+
+/// Split missing ids into `(unmirrorable, still_to_repair)`, order kept.
+fn split_unmirrorable(ids: &[i64], is_unmirrorable: impl Fn(i64) -> bool) -> (Vec<i64>, Vec<i64>) {
+    ids.iter().copied().partition(|id| is_unmirrorable(*id))
 }
 
 #[cfg(test)]
@@ -356,7 +402,9 @@ mod tests {
     #[test]
     fn the_repair_is_scoped_to_the_reported_absent_ids() {
         assert!(
-            src().contains("report.missing_event_ids.clone()"),
+            // noetl/ehdb#444: the comparator's ids, minus the ones the tier has
+            // already refused as oversize (which are reported, not re-sent).
+            src().contains("split_unmirrorable(&report.missing_event_ids"),
             "the repair set must come from the comparator's structured ids"
         );
         assert!(
@@ -375,9 +423,40 @@ mod tests {
     #[test]
     fn it_mirrors_through_the_same_chokepoint_the_live_path_uses() {
         assert!(
-            src().contains("ehdb_eventlog_mirror::mirror_rows(state, &rows)"),
+            src().contains("ehdb_eventlog_mirror::mirror_rows_background(state, &rows)"),
             "a second mirror implementation would be a second thing to keep true, \
              and a repaired record must be byte-identical to a first delivery"
+        );
+    }
+
+    /// noetl/ehdb#444 — a refused-as-oversize id is split out, never re-sent.
+    #[test]
+    fn unmirrorable_ids_are_split_out_of_the_repair_set() {
+        let (u, m) = split_unmirrorable(&[5, 6, 7, 8], |id| id == 6 || id == 8);
+        assert_eq!(u, vec![6, 8], "the oversize ids are named");
+        assert_eq!(
+            m,
+            vec![5, 7],
+            "only the rest is fetched and re-mirrored, in order"
+        );
+        let (u, m) = split_unmirrorable(&[1, 2], |_| false);
+        assert!(u.is_empty());
+        assert_eq!(m, vec![1, 2]);
+    }
+
+    /// noetl/ehdb#444 — the repair must not ride the live async queue: a
+    /// retrying repair batch held every live execution's mirror behind it.
+    #[test]
+    fn the_repair_does_not_go_through_the_live_queue() {
+        let code = src();
+        assert!(code.len() > 2000, "repair slice too small");
+        assert!(
+            !code.contains("ehdb_eventlog_mirror::mirror_rows(state"),
+            "the repair calls the queue-eligible live entry point again"
+        );
+        assert!(
+            !code.contains("ehdb_eventlog_mirror_queue::"),
+            "the repair must not submit to the live queue"
         );
     }
 
@@ -453,7 +532,7 @@ mod tests {
                  will hide a content gap that repair cannot clear",
             );
         let m = code
-            .find("mirror_rows(state, &rows)")
+            .find("mirror_rows_background(state, &rows)")
             .expect("the repair no longer re-mirrors");
         assert!(
             h < m,

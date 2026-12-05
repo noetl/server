@@ -73,7 +73,7 @@ use registry::{Capabilities, Query, Registry, Upsert};
 use tasks::{Board, Completion, NewTask, PlaybookRef};
 
 /// Mounts the instance routes. Strict `== "true"`.
-pub const REGISTRY_ENV: &str = "NOETL_INSTANCE_REGISTRY";
+pub const REGISTRY_ENV: &str = noetl_orchestrate_core::dsl::INSTANCE_REGISTRY_ENV;
 /// Longest inbox long-poll the server will hold open.
 pub const MAX_WAIT_MS: u64 = 25_000;
 /// How often expiries, forgetting and the graph sweep run.
@@ -268,7 +268,13 @@ impl InstanceState {
                 .call("graph.deactivate", graph::sweep(ns, now - ttl, now))
                 .await
             {
-                tracing::warn!(error = %e, "instance graph sweep failed");
+                if sweep_found_nothing(&e) {
+                    // The namespace appears with the first registration's projection; until
+                    // then there is nothing to deactivate.
+                    tracing::debug!("instance graph sweep: no topology namespace yet");
+                } else {
+                    tracing::warn!(error = %e, "instance graph sweep failed");
+                }
             }
         }
     }
@@ -287,6 +293,37 @@ impl InstanceState {
                 "callback_failed"
             });
         }
+    }
+}
+
+/// A sweep error that only means "nothing has been written here yet": ehgraph answers
+/// `NOT_FOUND` for a namespace no upsert has created. Not a failure, so not a WARN every
+/// sweep (2026-11-10: prod logged one per 15 s while no instance had registered).
+fn sweep_found_nothing(e: &str) -> bool {
+    serde_json::from_str::<Value>(e).is_ok_and(|v| {
+        v["code"] == "NOT_FOUND"
+            && v["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("namespace ") && m.ends_with(" not found"))
+    })
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::sweep_found_nothing;
+
+    #[test]
+    fn a_missing_namespace_is_not_a_sweep_failure_but_other_errors_are() {
+        assert!(sweep_found_nothing(
+            r#"{"code":"NOT_FOUND","message":"namespace topology not found"}"#
+        ));
+        assert!(!sweep_found_nothing(
+            r#"{"code":"NOT_FOUND","message":"node instance:x not found"}"#
+        ));
+        assert!(!sweep_found_nothing(
+            r#"{"code":"UNAUTHORIZED","message":"unknown credential"}"#
+        ));
+        assert!(!sweep_found_nothing("connection reset"));
     }
 }
 
@@ -712,13 +749,15 @@ pub fn spawn_sweeper(state: InstanceState) {
     });
 }
 
-/// `(signed routes, gated routes)` when [`REGISTRY_ENV`] is on, else two empty routers.
+/// `(signed routes, gated routes, state)` when [`REGISTRY_ENV`] is on, else two
+/// empty routers and no state. The state is handed to catalog discovery
+/// (noetl/ai-meta#548), which reuses this gate and this registry.
 /// With `NOETL_INSTANCE_STORE=postgres` the board is restored from `noetl.instance_tasks`
 /// before the routes are returned, so the first claim already sees the old tasks. Needs the
 /// multi-threaded runtime (the server's `#[tokio::main]`).
-pub fn routes(pool: &crate::db::DbPool) -> (Router, Router) {
+pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState>) {
     if !registry_enabled() {
-        return (Router::new(), Router::new());
+        return (Router::new(), Router::new(), None);
     }
     let mut state = InstanceState::from_env();
     if store::postgres_store_enabled() {
@@ -755,5 +794,9 @@ pub fn routes(pool: &crate::db::DbPool) -> (Router, Router) {
         graph = state.graph.is_some(),
         "instance registry serving at /api/instances"
     );
-    (routes_for(state.clone()), admin_routes_for(state))
+    (
+        routes_for(state.clone()),
+        admin_routes_for(state.clone()),
+        Some(state),
+    )
 }
