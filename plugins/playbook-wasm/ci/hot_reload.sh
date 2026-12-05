@@ -9,6 +9,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${OUT:-$PWD/target/pbc}; mkdir -p "$OUT"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
+# The greps below match cargo's plain "warning: ..." text. CI sets CARGO_TERM_COLOR=always,
+# which wraps "warning" in ANSI codes and made them miss; keep the output plain here.
+export CARGO_TERM_COLOR=never
 build() {  # build <yaml> <out.wasm>
   NOETL_PBC_PLAYBOOK="$PWD/$1" cargo build -q --release --target wasm32-unknown-unknown
   cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/noetl_playbook_wasm.wasm" "$2"
