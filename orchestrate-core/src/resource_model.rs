@@ -269,7 +269,7 @@ fn step_kinds() -> Value {
                 "measured": []
             }
         ],
-        "kinds_note": "Profiled: the kinds whose execution was read in the worker and tools code. Also accepted by the parser and not profiled here: artifact, gateway, gcs, iterator, nats, playbooks, secrets, snowflake_transfer, workbook (see the tool-kind manifest); nothing is measured for them."
+        "kinds_note": "Profiled: the kinds whose execution was read in the worker and tools code. Also accepted by the parser and not profiled here: artifact, nats, workbook (see the tool-kind manifest); nothing is measured for them. Retired kinds (no worker executes them) are not profiled; the manifest lists them with their replacements."
     })
 }
 
@@ -498,6 +498,32 @@ mod tests {
         let mut bad = Vec::new();
         check(&model(), None, "$", &mut bad);
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The kinds note must not list a retired kind as accepted (product-fix plan #7).
+    #[test]
+    fn the_kinds_note_names_no_retired_kind() {
+        fn find(v: &Value) -> Option<&str> {
+            match v {
+                Value::Object(o) => o
+                    .get("kinds_note")
+                    .and_then(Value::as_str)
+                    .or_else(|| o.values().find_map(find)),
+                Value::Array(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        let m = model();
+        let note = find(&m).expect("kinds_note");
+        let words: Vec<&str> = note
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        for k in crate::playbook::ToolKind::ALL
+            .iter()
+            .filter(|k| k.is_retired())
+        {
+            assert!(!words.contains(&k.to_string().as_str()), "{k}: {note}");
+        }
     }
 
     /// Negative control: the walker must be able to fail.
