@@ -853,6 +853,7 @@ pub async fn import(
 ) -> AppResult<(i64, i16)> {
     let (yaml, _, kind) = crate::services::catalog::registration_identity(content, "Playbook")?;
     crate::services::catalog::registration_checks(&yaml, &kind)?;
+    let _ = crate::services::catalog::warn_inert_tool_eval(local_path, &kind, &yaml);
     if kind.eq_ignore_ascii_case("credential") {
         return Err(AppError::Validation(
             "credential resources are never imported".into(),
@@ -1011,9 +1012,11 @@ pub fn object_store_for(
             };
             (store, key)
         }
-        "db" | "ehdb" => return Err(bad(format!(
+        "db" | "ehdb" => {
+            return Err(bad(format!(
             "'{scheme}://' is not an object store (fetch_uri resolves it through catalog_sources)"
-        ))),
+        )))
+        }
         "file" => {
             return Err(bad(
                 "file:// sources are for the CLI and daemon, never a server".into(),
