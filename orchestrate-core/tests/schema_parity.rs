@@ -251,7 +251,22 @@ fn schema_and_parser_agree_on_numeric_loop_fields() {
     const FLOAT_FIELDS: &[&str] = &["max_seconds", "lease_seconds", "heartbeat_seconds"];
     let v = validator();
     let mut mismatches = Vec::new();
-    for (value, int_ok, float_ok) in NUMERIC_FIELD_CASES {
+    // Review r9: long leading-zero decimals. Up to 308 digits after the `0`
+    // is always a finite f64; 309 nines overflows, so both refuse 309 digits
+    // (even the finite all-zero one) and the 400-digit overflow.
+    let long_cases = [
+        (format!("\"0{}\"", "9".repeat(308)), false, true),
+        (format!("\"-0{}\"", "9".repeat(308)), false, true),
+        (format!("\"0{}\"", "9".repeat(309)), false, false),
+        (format!("\"0{}\"", "0".repeat(309)), false, false),
+        (format!("\"0{}\"", "9".repeat(400)), false, false),
+    ];
+    let cases = NUMERIC_FIELD_CASES
+        .iter()
+        .map(|&(value, int_ok, float_ok)| (value.to_string(), int_ok, float_ok))
+        .chain(long_cases);
+    for (value, int_ok, float_ok) in cases {
+        let (value, int_ok, float_ok) = (&value, &int_ok, &float_ok);
         let fields = INTEGER_FIELDS
             .iter()
             .map(|f| (f, int_ok))

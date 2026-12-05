@@ -857,16 +857,25 @@ pub trait TemplatedNumber: Copy + Sized {
     const LEADING_ZERO_PATTERN: Option<&'static str>;
 }
 
-/// `[+-]0` followed by digits: a string under YAML 1.2, but a number to a
-/// plain `f64` field (serde_yaml's `digits_but_not_number`). The same set as
-/// [`LEADING_ZERO_DIGITS_PATTERN`].
+/// `[+-]0` followed by 1 to [`LEADING_ZERO_MAX_DIGITS`] digits: a string under
+/// YAML 1.2, but a number to a plain `f64` field (serde_yaml's
+/// `digits_but_not_number`). The same set as [`LEADING_ZERO_DIGITS_PATTERN`].
 fn leading_zero_digits(s: &str) -> bool {
     let s = s.strip_prefix(['-', '+']).unwrap_or(s);
-    s.len() > 1 && s.starts_with('0') && s[1..].bytes().all(|b| b.is_ascii_digit())
+    (2..=LEADING_ZERO_MAX_DIGITS + 1).contains(&s.len())
+        && s.starts_with('0')
+        && s[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The most digits after the leading `0` (review r9). A JSON Schema pattern
+/// cannot say "parses to a finite `f64`", so the set is bounded by length
+/// instead: 308 digits are below 10^308 < `f64::MAX`, so every accepted string
+/// is finite, while 309 nines would overflow to infinity. Must match the
+/// `{1,308}` in [`LEADING_ZERO_DIGITS_PATTERN`].
+const LEADING_ZERO_MAX_DIGITS: usize = 308;
+
 /// [`leading_zero_digits`] as a JSON Schema pattern.
-const LEADING_ZERO_DIGITS_PATTERN: &str = "^[+-]?0[0-9]+$";
+const LEADING_ZERO_DIGITS_PATTERN: &str = "^[+-]?0[0-9]{1,308}$";
 
 /// A string that a [`NumberOrTemplate`] reads as a template: `{{` followed
 /// later by `}}`, or `{%` followed later by `%}`. Exactly the schema's
@@ -2569,6 +2578,15 @@ mod tests {
         // Finite only, as the plain field: `0` then 400 digits overflows.
         let huge = format!("0{}", "9".repeat(400));
         assert_eq!(both::<f64>(&huge), ("None".into(), "None".into()));
+        // Review r9: the schema bounds the digits by length, and so does the
+        // parser: 308 digits after the `0` are always finite, 309 are refused.
+        assert!(LEADING_ZERO_DIGITS_PATTERN.contains(&format!("{{1,{LEADING_ZERO_MAX_DIGITS}}}")));
+        let max = f64::from_leading_zero_digits(&format!("0{}", "9".repeat(308)));
+        assert!(max.is_some_and(f64::is_finite));
+        assert_eq!(
+            f64::from_leading_zero_digits(&format!("0{}", "0".repeat(309))),
+            None
+        );
     }
 
     /// Review r3: a string is a template exactly when the schema's template

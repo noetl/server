@@ -181,7 +181,7 @@
                 },
                 {
                   "description": "A decimal with leading zeros (`01`), read as a number.",
-                  "pattern": "^[+-]?0[0-9]+$",
+                  "pattern": "^[+-]?0[0-9]{1,308}$",
                   "type": "string"
                 }
               ]
@@ -208,7 +208,7 @@
                 },
                 {
                   "description": "A decimal with leading zeros (`01`), read as a number.",
-                  "pattern": "^[+-]?0[0-9]+$",
+                  "pattern": "^[+-]?0[0-9]{1,308}$",
                   "type": "string"
                 }
               ]
@@ -279,7 +279,7 @@
                 },
                 {
                   "description": "A decimal with leading zeros (`01`), read as a number.",
-                  "pattern": "^[+-]?0[0-9]+$",
+                  "pattern": "^[+-]?0[0-9]{1,308}$",
                   "type": "string"
                 }
               ]
