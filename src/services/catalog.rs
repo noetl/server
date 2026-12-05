@@ -66,7 +66,7 @@ impl CatalogService {
         // the same function, not two copies of it.
         let (yaml, path, kind) = registration_identity(&content, &request.resource_type)?;
         registration_checks(&yaml, &kind)?;
-        warn_inert_tool_eval(&path, &kind, &yaml);
+        let _ = warn_inert_tool_eval(&path, &kind, &yaml);
         // `registration_identity` already proved `metadata` exists.
         let metadata = yaml
             .get("metadata")
@@ -654,11 +654,12 @@ pub(crate) fn inert_tool_eval_paths(yaml: &serde_yaml::Value, kind: &str) -> Vec
 }
 
 /// Log a registration-time warning for each inert `tool.eval` (see
-/// [`inert_tool_eval_paths`]). Advice only: the registration proceeds.
-fn warn_inert_tool_eval(path: &str, kind: &str, yaml: &serde_yaml::Value) {
+/// [`inert_tool_eval_paths`]) and return how many it found. Advice only: the
+/// registration proceeds. Called by `register` and by the peer/URI import.
+pub(crate) fn warn_inert_tool_eval(path: &str, kind: &str, yaml: &serde_yaml::Value) -> usize {
     let found = inert_tool_eval_paths(yaml, kind);
     if found.is_empty() {
-        return;
+        return 0;
     }
     tracing::warn!(
         path,
@@ -666,6 +667,7 @@ fn warn_inert_tool_eval(path: &str, kind: &str, yaml: &serde_yaml::Value) {
         eval_paths = %found.join(", "),
         "catalog register: tool.eval is never evaluated by any runtime; use spec.policy.rules in a tool pipeline (registered anyway)"
     );
+    found.len()
 }
 
 /// Source backends a `kind: Subscription` may declare.
@@ -1456,6 +1458,23 @@ mod tool_kind_validation_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_playbook_with_tool_eval_still_passes_the_registration_checks() {
+        let doc: serde_yaml::Value = serde_yaml::from_str(
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: t\n  path: t/p\nworkflow:\n  - step: start\n    tool:\n      kind: noop\n      eval:\n        - expr: \"true\"\n          do: continue\n",
+        )
+        .unwrap();
+        // Warned about (counted), never refused.
+        assert_eq!(warn_inert_tool_eval("t/p", "playbook", &doc), 1);
+        assert!(registration_checks(&doc, "playbook").is_ok());
+        // Nothing to warn about: zero.
+        let none: serde_yaml::Value = serde_yaml::from_str(
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: t\n  path: t/p\nworkflow:\n  - step: start\n    tool:\n      kind: noop\n",
+        )
+        .unwrap();
+        assert_eq!(warn_inert_tool_eval("t/p", "playbook", &none), 0);
+    }
+
     #[test]
     fn inert_tool_eval_is_found_at_every_tool_position() {
         let doc = |body: &str| -> serde_yaml::Value {

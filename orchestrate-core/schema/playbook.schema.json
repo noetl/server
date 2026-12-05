@@ -805,7 +805,7 @@
           ]
         },
         "eval": {
-          "description": "Tool-level flow control (canonical format).\nEvaluated after tool execution.",
+          "description": "Deprecated and inert: validated, but no runtime evaluates it, so its\nconditions, retries, jumps and `set_vars` have no effect. Use a task's\n`spec.policy.rules` inside a tool pipeline instead.",
           "items": {
             "$ref": "#/$defs/EvalEntry"
           },
