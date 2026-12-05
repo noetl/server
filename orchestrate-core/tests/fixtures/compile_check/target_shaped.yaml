@@ -1,0 +1,12 @@
+# Not compilable: a `next` map with `step` but no `arcs` is refused by the
+# shared parser (a router without arcs would dispatch nothing). build.rs must
+# refuse it instead of baking in a module that fails when invoked.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: target_shaped, path: compiled/target_shaped }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: { step: end, spec: { mode: exclusive } }
+  - step: end
+    tool: { kind: noop }

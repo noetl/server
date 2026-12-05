@@ -1,0 +1,156 @@
+name: assemble-multiarch-manifest
+
+# Combine the <version>-amd64 image (built by release.yml on GitHub) and the <version>-arm64 image
+# (built on the Mac Studio by noetl/ops scripts/local-build/noetl-publish-mac.sh --push) into the
+# multi-arch manifest list ghcr.io/noetl/server:<version>. Metadata only: no build, about a minute.
+# Dispatched by that script after it pushed the arm64 image; can also be run by hand.
+#
+# ⚠ Core gate (noetl/server#620). An image carries the parser, so the unsuffixed <version> tag and
+# `latest` must not go public unless the noetl-orchestrate-core version at the v<version> tag is on
+# crates.io, live (not yanked) and built from that tag's orchestrate-core/. The `verify-core` job
+# proves it the same way release.yml's publish-crate does (ci/check-core-version.sh, the sparse-index
+# lookup, ci/verify-published-core.sh), and `assemble` needs it. This workflow never publishes the
+# core: if it is missing, release.yml's publish-crate has to publish it first.
+#
+# ⚠ What this does NOT gate: the arm64 path. noetl-publish-mac.sh --push pushes
+# ghcr.io/noetl/server:<version>-arm64 from the Mac BEFORE it dispatches this workflow, so that
+# arch-suffixed tag is public whatever the core state is; only the manifest list (<version>, and
+# `latest` when move_latest is true) is gated here. Same for the <version>-amd64 tag, which
+# release.yml's publish-image pushes only after its own publish-crate gate succeeded.
+# Guarded by tests/release_pipeline_guards.rs.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the v prefix (e.g. 3.112.3)."
+        required: true
+        type: string
+      move_latest:
+        description: "Also move the :latest tag to this version."
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: assemble-multiarch-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  # The core gate. Read-only: no registry login, no crates.io token.
+  verify-core:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      core_version: ${{ steps.core.outputs.version }}
+    steps:
+      - name: Normalise and validate the version input
+        id: v
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION#v}"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::the version input is not X.Y.Z (got '${VERSION}')"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+      # The gate scripts come from this workflow's ref (older release tags predate
+      # ci/verify-published-core.sh); the source they check is the release tag's.
+      - uses: actions/checkout@v4
+        with:
+          path: gate
+      # Full history + tags: ci/check-core-version.sh diffs against the previous
+      # v* release tag. A missing tag fails the checkout, and so the gate.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.v.outputs.tag }}
+          path: release-src
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: orchestrate-core changed => noetl-orchestrate-core version bumped (at the release tag)
+        working-directory: release-src
+        run: bash "${GITHUB_WORKSPACE}/gate/ci/check-core-version.sh"
+      # Same lookup as release.yml's publish-crate, except that "not published"
+      # FAILS here: this workflow has no business uploading the core.
+      - name: Is this noetl-orchestrate-core version live on crates.io?
+        id: core
+        working-directory: release-src
+        run: |
+          set -euo pipefail
+          VER="$(grep -m1 -E '^version = "' orchestrate-core/Cargo.toml | cut -d'"' -f2)"
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::could not read the noetl-orchestrate-core version from orchestrate-core/Cargo.toml (got '${VER}')"
+            exit 1
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          INDEX="${RUNNER_TEMP}/noetl-orchestrate-core.index"
+          CODE="$(curl -sS --retry 5 --retry-delay 3 -A 'noetl-release-ci' -o "${INDEX}" -w '%{http_code}' \
+            https://index.crates.io/no/et/noetl-orchestrate-core || true)"
+          case "${CODE}" in
+            200) STATE="$(jq -r --arg v "${VER}" 'select(.vers == $v) | if .yanked then "yanked" else "live" end' "${INDEX}")" ;;
+            404) STATE="" ;;
+            *)
+              echo "::error::could not read the crates.io sparse index for noetl-orchestrate-core (HTTP ${CODE:-none}); refusing to guess whether ${VER} is published"
+              exit 1
+              ;;
+          esac
+          if [[ "${STATE}" == "yanked" ]]; then
+            echo "::error::noetl-orchestrate-core ${VER} is YANKED on crates.io; not assembling a manifest for a release built against it."
+            exit 1
+          fi
+          if [[ "${STATE}" == "live" ]]; then
+            echo "noetl-orchestrate-core ${VER} is live on crates.io"
+          else
+            echo "::error::noetl-orchestrate-core ${VER} is not on crates.io. Run release.yml for this version (its publish-crate job publishes the core) before assembling the manifest."
+            exit 1
+          fi
+      - name: Verify the published noetl-orchestrate-core is the release tag's source
+        working-directory: release-src
+        env:
+          VER: ${{ steps.core.outputs.version }}
+        run: bash "${GITHUB_WORKSPACE}/gate/ci/verify-published-core.sh" "${VER}"
+
+  assemble:
+    runs-on: ubuntu-latest
+    # ⚠ Waits for verify-core; the explicit result check keeps that true even if a
+    # future edit adds always() here. Guarded by tests/release_pipeline_guards.rs.
+    needs: [verify-core]
+    if: ${{ needs.verify-core.result == 'success' }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Assemble the multi-arch manifest list
+        env:
+          # The version verify-core checked, not the raw input.
+          VERSION: ${{ needs.verify-core.outputs.version }}
+          MOVE_LATEST: ${{ inputs.move_latest }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION#v}"
+          if [[ -z "${VERSION}" ]]; then
+            echo "::error::verify-core produced no version"
+            exit 1
+          fi
+          IMG=ghcr.io/noetl/server
+          for a in amd64 arm64; do
+            if ! docker buildx imagetools inspect "${IMG}:${VERSION}-${a}" >/dev/null 2>&1; then
+              echo "::error title=missing image::${IMG}:${VERSION}-${a} does not exist yet (amd64 comes from release.yml, arm64 from noetl-publish-mac.sh --push)."
+              exit 1
+            fi
+          done
+          TAGS=(-t "${IMG}:${VERSION}")
+          if [[ "${MOVE_LATEST}" == "true" ]]; then TAGS+=(-t "${IMG}:latest"); fi
+          docker buildx imagetools create "${TAGS[@]}" "${IMG}:${VERSION}-amd64" "${IMG}:${VERSION}-arm64"
+          docker buildx imagetools inspect "${IMG}:${VERSION}"

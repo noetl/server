@@ -2184,6 +2184,18 @@ pub async fn compare_execution(
         }
     };
 
+    // noetl/ehdb#444 — and whatever the mirror says it is still holding.
+    //
+    // The clock-based horizon alone scored events that were still queued or
+    // inside a retry as `missing_event` once they were older than the window;
+    // on prod one retrying batch held the queue past 30 s for two days. The
+    // in-flight floor is the mirror's own statement of what has not settled,
+    // bounded in age (`INFLIGHT_MAX_AGE`) so it can never hide a stuck batch.
+    let horizon = combine_horizon(
+        horizon,
+        crate::handlers::ehdb_eventlog_mirror::inflight_floor(execution_id),
+    );
+
     let report = compare_inner(execution_id, &authoritative, &mirrored, horizon, content_on);
     let outcome = outcome_for(&report);
     if report.pending_authoritative > 0 {
@@ -2225,6 +2237,19 @@ pub async fn compare_execution(
         report: Some(report),
         detail: None,
         tier_query_source,
+    }
+}
+
+/// Narrow a clock horizon by the mirror's in-flight floor (noetl/ehdb#444).
+///
+/// Both are "the newest comparable id"; the stricter one wins. `None` from
+/// either side means that side imposes no limit.
+pub(crate) fn combine_horizon(time: Option<i64>, inflight_floor: Option<i64>) -> Option<i64> {
+    let from_inflight = inflight_floor.map(|min_pending| min_pending - 1);
+    match (time, from_inflight) {
+        (Some(t), Some(f)) => Some(t.min(f)),
+        (t, None) => t,
+        (None, f) => f,
     }
 }
 
@@ -2605,6 +2630,53 @@ pub(crate) async fn sample_candidates(
 
 #[cfg(test)]
 mod tests {
+
+    /// noetl/ehdb#444 — an event the mirror still holds is pending, not missing.
+    #[test]
+    fn the_inflight_floor_narrows_the_clock_horizon() {
+        assert_eq!(
+            combine_horizon(None, None),
+            None,
+            "no limit from either side"
+        );
+        assert_eq!(combine_horizon(Some(100), None), Some(100));
+        assert_eq!(
+            combine_horizon(None, Some(50)),
+            Some(49),
+            "tolerance 0 (no clock horizon) must still hold back an in-flight event"
+        );
+        assert_eq!(
+            combine_horizon(Some(100), Some(50)),
+            Some(49),
+            "stricter wins"
+        );
+        assert_eq!(
+            combine_horizon(Some(40), Some(50)),
+            Some(40),
+            "stricter wins"
+        );
+    }
+
+    /// The real comparator: an in-flight event older than the clock window is
+    /// held back as pending instead of being scored `missing_event`.
+    #[test]
+    fn an_inflight_event_is_pending_not_missing() {
+        let (auth, mirrored) = control_fixtures();
+        // The tier is missing the last event, which is OLDER than the clock
+        // window (time horizon admits all three) but still in flight.
+        let tier: Vec<MirroredRecord> = mirrored[..2].to_vec();
+        let horizon = combine_horizon(Some(9_003), Some(9_003));
+        let r = compare_cross_store_with_horizon(1, &auth, &tier, horizon);
+        assert!(
+            r.holds && r.pending_authoritative == 1,
+            "an event the mirror still holds must be pending, not missing_event: {:?}",
+            r.kinds()
+        );
+        // Once settled (no floor), the same gap is a real divergence.
+        let r =
+            compare_cross_store_with_horizon(1, &auth, &tier, combine_horizon(Some(9_003), None));
+        assert!(r.kinds().contains(DivergenceKind::MissingEvent.as_str()));
+    }
 
     /// Run `ticks` sampler ticks over a fixed candidate set where `bad` is
     /// always unreadable; return how many times `bad` was actually read.
@@ -3814,7 +3886,10 @@ mod tests {
 
         let r = compare_cross_store(1, &auth, &mirrored);
         assert_eq!(r.authoritative_expected, 35);
-        assert_eq!(r.ehdb_count, 35, "was 38 before the fix, and paged as `count`");
+        assert_eq!(
+            r.ehdb_count, 35,
+            "was 38 before the fix, and paged as `count`"
+        );
         assert_eq!(r.tier_duplicate_ids, 3);
         assert_eq!(
             r.kinds().into_iter().collect::<Vec<_>>(),

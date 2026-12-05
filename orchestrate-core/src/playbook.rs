@@ -5,7 +5,7 @@
 //! - step.when for transition enable guard
 //! - next[].when for conditional routing
 //! - loop.spec.mode for iteration mode
-//! - tool.eval for per-task flow control
+//! - tool.eval (deprecated: validated but never evaluated; use spec.policy.rules)
 //! - No case/when/then blocks (removed in canonical format)
 
 use serde::{Deserialize, Serialize};
@@ -202,16 +202,37 @@ where
     check_gate(kind, effective_gates()).map_err(serde::de::Error::custom)
 }
 
-#[cfg(test)]
 thread_local! {
-    /// Test-only per-thread override of the process gates, so the deserialisation path
-    /// can be exercised with a gate open without touching the process environment.
-    static TEST_GATES: std::cell::Cell<Option<ToolKindGates>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override of the process gates, set only for the duration of a
+    /// [`GateScope`]. This is how [`crate::parse::parse_playbook_with`] applies
+    /// caller-chosen gates (the CLI opens `mcp`/`agent` for local runs) without
+    /// touching the process environment or the server's process-wide gates.
+    static GATE_OVERRIDE: std::cell::Cell<Option<ToolKindGates>> = const { std::cell::Cell::new(None) };
 }
 
-fn effective_gates() -> ToolKindGates {
-    #[cfg(test)]
-    if let Some(g) = TEST_GATES.with(|c| c.get()) {
+/// RAII guard: while alive, `tool.kind` deserialisation on this thread uses the
+/// given gates instead of [`ToolKindGates::current`]. Restores the previous
+/// override on drop (so scopes nest, and a panic inside the scope cannot leak an
+/// open gate into the next parse on the same thread).
+pub(crate) struct GateScope {
+    previous: Option<ToolKindGates>,
+}
+
+impl GateScope {
+    pub(crate) fn enter(gates: ToolKindGates) -> Self {
+        let previous = GATE_OVERRIDE.with(|c| c.replace(Some(gates)));
+        GateScope { previous }
+    }
+}
+
+impl Drop for GateScope {
+    fn drop(&mut self) {
+        GATE_OVERRIDE.with(|c| c.set(self.previous));
+    }
+}
+
+pub(crate) fn effective_gates() -> ToolKindGates {
+    if let Some(g) = GATE_OVERRIDE.with(|c| c.get()) {
         return g;
     }
     ToolKindGates::current()
@@ -346,7 +367,68 @@ impl ToolKind {
         }
     }
 
-    /// The valid set, sorted, for an error message. Gated-off kinds are not advertised.
+    /// Why this kind is retired, as a replacement hint, or `None` if it is live.
+    ///
+    /// A retired kind still decodes (it stays in the enum, so catalog entries and
+    /// commands that name it keep parsing), but no worker registers a tool for it:
+    /// noetl-tools has no `gcs`, `gateway`, `iterator`, `secrets`, `snowflake_transfer`
+    /// or `playbooks` tool, so a step using one fails at execute with "Tool not
+    /// found". The server therefore refuses them where a playbook is admitted
+    /// (registration, `/api/dsl/validate`, `/api/dsl/tools`) with no override, and
+    /// leaves them out of the advertised vocabulary (valid set, schema, enabled
+    /// kinds). product-fix plan #7.
+    pub fn retirement(&self) -> Option<&'static str> {
+        match self {
+            ToolKind::Iterator => Some("use `loop:` on the step"),
+            ToolKind::Playbooks => Some("use `kind: playbook`"),
+            ToolKind::Secrets => Some("use a `keychain:` entry"),
+            ToolKind::SnowflakeTransfer => Some("use `kind: transfer`"),
+            // `kind: http` is admitted and executed by workers.
+            ToolKind::Gateway => Some("use `kind: http`"),
+            // No honest one-line replacement exists for gcs. `kind: provider` is a
+            // noetl-tools tool but not a kind this server admits, and `output.store`
+            // is dropped by the server, so neither is recommended until the owner
+            // decides which to admit.
+            ToolKind::Gcs => Some("no worker implements it; no direct replacement"),
+            _ => None,
+        }
+    }
+
+    /// Is this kind retired? See [`ToolKind::retirement`].
+    pub fn is_retired(&self) -> bool {
+        self.retirement().is_some()
+    }
+
+    /// Is this kind advertised as usable under `gates`: gate open and not retired?
+    /// The single answer behind the valid set, the schema enum and the manifest's
+    /// `enabled` flag.
+    pub fn advertised(&self, gates: ToolKindGates) -> bool {
+        gates.allows(self) && !self.is_retired()
+    }
+
+    /// The admission refusal for this kind on `step`, or `None` if it is admitted.
+    ///
+    /// The one message both registration and `/api/dsl/validate` print for a kind
+    /// that exists but is not accepted here: a gated kind whose flag is off, or a
+    /// retired kind (always refused; no worker registers a tool for it).
+    pub fn admission_error(&self, step: &str, gates: ToolKindGates) -> Option<String> {
+        if !gates.allows(self) {
+            return Some(format!(
+                "step '{step}' uses tool kind '{self}', which is recognised but disabled on \
+                 this server; {}=true enables it",
+                self.gate_env().unwrap_or("?")
+            ));
+        }
+        self.retirement().map(|hint| {
+            format!(
+                "step '{step}' uses tool kind '{self}', which no worker executes (retired); \
+                 {hint}."
+            )
+        })
+    }
+
+    /// The valid set, sorted, for an error message. Gated-off and retired kinds are
+    /// not advertised.
     pub fn valid_set() -> String {
         Self::valid_set_with(ToolKindGates::current())
     }
@@ -355,7 +437,7 @@ impl ToolKind {
     pub fn valid_set_with(gates: ToolKindGates) -> String {
         let mut v: Vec<String> = Self::ALL
             .iter()
-            .filter(|k| gates.allows(k))
+            .filter(|k| k.advertised(gates))
             .map(|k| k.to_string())
             .collect();
         v.sort();
@@ -402,8 +484,8 @@ impl std::fmt::Display for ToolKind {
 // Eval Condition - Tool-level flow control
 // ============================================================================
 
-/// Eval condition for per-task flow control.
-/// Evaluated after each tool execution.
+/// Eval condition (deprecated and inert: part of `tool.eval`, which no runtime
+/// evaluates; use a task's `spec.policy.rules` instead).
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCondition {
@@ -465,8 +547,9 @@ pub struct ToolSpec {
     #[cfg_attr(feature = "json-schema", schemars(with = "ToolKind"))]
     pub kind: ToolKind,
 
-    /// Tool-level flow control (canonical format).
-    /// Evaluated after tool execution.
+    /// Deprecated and inert: validated, but no runtime evaluates it, so its
+    /// conditions, retries, jumps and `set_vars` have no effect. Use a task's
+    /// `spec.policy.rules` inside a tool pipeline instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<Vec<EvalEntry>>,
 
@@ -718,6 +801,386 @@ pub enum LoopMode {
     Cursor,
 }
 
+/// A numeric `loop.spec` / `loop.spec.frame` field: a literal number, or a
+/// Jinja template string resolved at render time (noetl/server#617), e.g.
+/// `max_rows: "{{ workload.batch }}"`.
+///
+/// Serialises back to what was written: a literal as the same number it
+/// always serialised to, a template as its string. Deserialising a literal
+/// goes through `T`'s own `Deserialize`, so literals accept and reject exactly
+/// what the plain `T` field did (range, integer vs float). A string must
+/// contain template syntax (`{{ ... }}` or `{% ... %}`); any other string, and
+/// any other type, is a parse error. A template that renders to something
+/// that is not a valid `T` is a runtime error ([`Self::resolve`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum NumberOrTemplate<T> {
+    /// A literal number.
+    Number(T),
+    /// A Jinja template string, rendered when the field is read.
+    Template(String),
+}
+
+impl<T> From<T> for NumberOrTemplate<T> {
+    fn from(n: T) -> Self {
+        NumberOrTemplate::Number(n)
+    }
+}
+
+/// The numeric types a [`NumberOrTemplate`] can hold, with how a rendered
+/// template string is read back as one.
+pub trait TemplatedNumber: Copy + Sized {
+    /// The type as named in runtime error messages.
+    const KIND: &'static str;
+    /// Parse a rendered template (already trimmed). `None` = not a valid value.
+    fn from_rendered(s: &str) -> Option<Self>;
+
+    // Literal parity (review r1). A literal is read with `deserialize_any`,
+    // which is the only way to see a template string, but serde_yaml then
+    // classifies the scalar itself rather than parsing it as `T`, as a plain
+    // `T` field did. These hooks give back what the plain field read where
+    // the two differ; `None` = the plain field refused it too.
+
+    /// An integer beyond 64 bits (serde_yaml reports one as 128-bit).
+    fn from_wide_int(v: i128) -> Option<Self>;
+    /// An integer beyond 64 bits that does not fit `i128`.
+    fn from_wide_uint(v: u128) -> Option<Self>;
+    /// A negative zero (`-0`), which serde_yaml reports as the integer 0.
+    fn negative_zero() -> Self;
+    /// A plain scalar with leading zeros (`01`, `-007`), which serde_yaml
+    /// reports as a string.
+    fn from_leading_zero_digits(s: &str) -> Option<Self>;
+    /// The JSON Schema `pattern` of the non-template strings
+    /// [`Self::from_leading_zero_digits`] accepts (review r3). `None` = no
+    /// non-template string is accepted. The pattern cannot express "parses to
+    /// a finite number", so it admits a known superset: a leading-zero string
+    /// that overflows to infinity matches it but is refused by the parser
+    /// (review r10).
+    const LEADING_ZERO_PATTERN: Option<&'static str>;
+}
+
+/// `[+-]0` followed by digits: a string under YAML 1.2, but a number to a
+/// plain `f64` field (serde_yaml's `digits_but_not_number`). The same set as
+/// [`LEADING_ZERO_DIGITS_PATTERN`]; no length cap (review r10), so a finite
+/// literal of any length is read as the plain field read it.
+fn leading_zero_digits(s: &str) -> bool {
+    let s = s.strip_prefix(['-', '+']).unwrap_or(s);
+    s.len() > 1 && s.starts_with('0') && s[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// [`leading_zero_digits`] as a JSON Schema pattern. Deliberately permissive
+/// for `f64` fields: a leading-zero string is accepted when it parses to a
+/// finite number, which a pattern cannot express (review r10).
+const LEADING_ZERO_DIGITS_PATTERN: &str = "^[+-]?0[0-9]+$";
+
+/// The schema description of [`LEADING_ZERO_DIGITS_PATTERN`].
+#[cfg_attr(not(feature = "json-schema"), allow(dead_code))]
+const LEADING_ZERO_DESCRIPTION: &str = "A decimal with leading zeros (`01`), read as a number. \
+     A leading-zero string is accepted when it parses to a finite number; the schema pattern \
+     cannot express finiteness.";
+
+/// A string that a [`NumberOrTemplate`] reads as a template: `{{` followed
+/// later by `}}`, or `{%` followed later by `%}`. Exactly the schema's
+/// [`TEMPLATE_PATTERN`] (an unanchored search), so the parser and the schema
+/// accept the same strings (review r3); the looser
+/// `crate::template::contains_template_syntax` also takes `"}} {{"`.
+fn is_template_string(s: &str) -> bool {
+    let opens_then_closes =
+        |open: &str, close: &str| s.find(open).is_some_and(|at| s[at + 2..].contains(close));
+    opens_then_closes("{{", "}}") || opens_then_closes("{%", "%}")
+}
+
+/// [`is_template_string`] as a JSON Schema pattern.
+#[cfg_attr(not(feature = "json-schema"), allow(dead_code))]
+const TEMPLATE_PATTERN: &str = "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}";
+
+macro_rules! integer_literal_parity {
+    () => {
+        fn from_wide_int(v: i128) -> Option<Self> {
+            Self::try_from(v).ok()
+        }
+        fn from_wide_uint(v: u128) -> Option<Self> {
+            Self::try_from(v).ok()
+        }
+        fn negative_zero() -> Self {
+            0
+        }
+        /// A plain integer field refused leading zeros.
+        fn from_leading_zero_digits(_: &str) -> Option<Self> {
+            None
+        }
+        const LEADING_ZERO_PATTERN: Option<&'static str> = None;
+    };
+}
+
+/// The exact integer a rendered decimal denotes, or `None` if it is not a
+/// whole number in `i64` range. Accepts what `f64` parsing accepts in decimal
+/// form (`"4"`, `"+4"`, `"4.0"`, which a Jinja division renders, `"4."`,
+/// `"4e2"`, `"40e-1"`), but works on the digits, never through an `f64`, so a
+/// value above 2^53 is not rounded: `"9007199254740993"` is itself and
+/// `"9007199254740992.5"` is not a whole number.
+fn exact_integer(s: &str) -> Option<i64> {
+    let (negative, unsigned) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], unsigned[at + 1..].parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all_digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !all_digits(int_part)
+        || !all_digits(frac_part)
+    {
+        return None;
+    }
+    // value = digits * 10^scale, digits without leading zeros. More than 20
+    // whole digits is out of i64 range, so it is refused before any arithmetic.
+    let digits = format!("{int_part}{frac_part}");
+    let digits = digits.trim_start_matches('0');
+    let scale = exponent.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+    // Checked: an extreme exponent (`1e9223372036854775807`) must be refused,
+    // not overflow.
+    let whole_digits = i64::try_from(digits.len()).ok()?.checked_add(scale)?;
+    let magnitude: i128 = if digits.is_empty() {
+        0 // zero, whatever the scale
+    } else if scale >= 0 {
+        if whole_digits > 20 {
+            return None;
+        }
+        let base: i128 = digits.parse().ok()?;
+        base.checked_mul(10i128.checked_pow(u32::try_from(scale).ok()?)?)?
+    } else {
+        let keep = usize::try_from(whole_digits.max(0)).ok()?;
+        let (kept, dropped) = digits.split_at(keep);
+        if dropped.bytes().any(|b| b != b'0') {
+            return None; // a fractional part
+        }
+        match kept.len() {
+            0 => 0,
+            1..=20 => kept.parse().ok()?,
+            _ => return None,
+        }
+    };
+    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
+}
+
+impl TemplatedNumber for i32 {
+    const KIND: &'static str = "32-bit integer";
+    fn from_rendered(s: &str) -> Option<Self> {
+        exact_integer(s).and_then(|v| i32::try_from(v).ok())
+    }
+    integer_literal_parity!();
+}
+
+impl TemplatedNumber for i64 {
+    const KIND: &'static str = "64-bit integer";
+    fn from_rendered(s: &str) -> Option<Self> {
+        exact_integer(s)
+    }
+    integer_literal_parity!();
+}
+
+impl TemplatedNumber for f64 {
+    const KIND: &'static str = "finite number";
+    fn from_rendered(s: &str) -> Option<Self> {
+        s.parse::<f64>().ok().filter(|f| f.is_finite())
+    }
+    // `as` rounds to nearest, as parsing the decimal text did.
+    fn from_wide_int(v: i128) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn from_wide_uint(v: u128) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn negative_zero() -> Self {
+        -0.0
+    }
+    /// Finite only, as serde_yaml's `parse_f64` (the plain field) required.
+    fn from_leading_zero_digits(s: &str) -> Option<Self> {
+        leading_zero_digits(s)
+            .then(|| s.strip_prefix('+').unwrap_or(s).parse().ok())
+            .flatten()
+            .filter(|f: &f64| f.is_finite())
+    }
+    const LEADING_ZERO_PATTERN: Option<&'static str> = Some(LEADING_ZERO_DIGITS_PATTERN);
+}
+
+impl<T: TemplatedNumber> NumberOrTemplate<T> {
+    /// The literal value, if this is not a template.
+    pub fn literal(&self) -> Option<T> {
+        match self {
+            NumberOrTemplate::Number(n) => Some(*n),
+            NumberOrTemplate::Template(_) => None,
+        }
+    }
+
+    /// The value: a literal as is, a template rendered with `render` and
+    /// parsed as `T`. `field` names the field in the error, e.g.
+    /// `loop.spec.frame.max_rows`.
+    ///
+    /// The error names the field, the template as authored (truncated to
+    /// [`TEMPLATE_IN_ERROR_MAX_CHARS`]) and the expected type, but never the
+    /// rendered value: it comes from run-time context (workload, secrets) and
+    /// the error is logged and persisted (review r7).
+    pub fn resolve<F>(&self, field: &str, render: F) -> crate::error::CoreResult<T>
+    where
+        F: FnOnce(&str) -> crate::error::CoreResult<String>,
+    {
+        match self {
+            NumberOrTemplate::Number(n) => Ok(*n),
+            NumberOrTemplate::Template(t) => {
+                let rendered = render(t)?;
+                T::from_rendered(rendered.trim()).ok_or_else(|| {
+                    crate::error::CoreError::Validation(format!(
+                        "'{field}' template '{}' did not render to a valid {}",
+                        truncate_template_for_error(t),
+                        T::KIND
+                    ))
+                })
+            }
+        }
+    }
+}
+
+/// The most characters of an authored template a resolve error quotes.
+const TEMPLATE_IN_ERROR_MAX_CHARS: usize = 80;
+
+/// `t` cut to [`TEMPLATE_IN_ERROR_MAX_CHARS`] characters, with `...` marking
+/// a cut.
+fn truncate_template_for_error(t: &str) -> std::borrow::Cow<'_, str> {
+    match t.char_indices().nth(TEMPLATE_IN_ERROR_MAX_CHARS) {
+        Some((at, _)) => format!("{}...", &t[..at]).into(),
+        None => t.into(),
+    }
+}
+
+/// Read with `deserialize_any`, since a template string can only be seen that
+/// way; a number is then handed to `T`'s own `Deserialize`. Under serde_yaml,
+/// `deserialize_any` classifies a plain scalar itself, which differs from what
+/// a plain `T` field parsed in a few lexical forms; the [`TemplatedNumber`]
+/// hooks map those back, so every scalar a plain `T` field read is read as the
+/// same value (`01` -> 1.0, `-0` -> -0.0 and 2^64 -> 1.8e19 for `f64`).
+///
+/// What cannot be told apart through serde's data model, so is a widening
+/// over the plain field: an `f64` field also takes a hex/octal/binary integer
+/// (`0x10`), which arrives as the same integer as `16`, and a quoted
+/// leading-zero decimal (`"01"`), which arrives as the same string as the
+/// plain `01` (serde_yaml reports no scalar style through `deserialize_any`).
+/// Refusing `"01"` would refuse the plain `01` the old field read.
+///
+/// Parser and published schema accept the same strings (review r3): a
+/// template ([`is_template_string`] = the schema's template pattern) on every
+/// field, plus, on an `f64` field only, a leading-zero decimal (the schema's
+/// [`TemplatedNumber::LEADING_ZERO_PATTERN`]; plain `01` is that same string
+/// in YAML's JSON data model). Every other string, `"5"` and `"abc"`
+/// included, is refused by both. One known superset (review r10): the schema
+/// pattern cannot express finiteness, so it also admits a leading-zero string
+/// that overflows to infinity, which the parser refuses as the plain field did.
+impl<'de, T: Deserialize<'de> + TemplatedNumber> Deserialize<'de> for NumberOrTemplate<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_any(number_or_template::NotVisitor(std::marker::PhantomData))
+    }
+}
+
+mod number_or_template {
+    use super::{NumberOrTemplate, TemplatedNumber};
+    use serde::de::{self, Deserialize, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    pub(super) struct NotVisitor<T>(pub(super) PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de> + TemplatedNumber> NotVisitor<T> {
+        fn number<E: de::Error, V: IntoDeserializer<'de, E>>(
+            v: V,
+        ) -> Result<NumberOrTemplate<T>, E> {
+            T::deserialize(v.into_deserializer()).map(NumberOrTemplate::Number)
+        }
+
+        fn hooked<E: de::Error>(
+            self,
+            v: Option<T>,
+            unexpected: de::Unexpected,
+        ) -> Result<NumberOrTemplate<T>, E> {
+            v.map(NumberOrTemplate::Number)
+                .ok_or_else(|| E::invalid_value(unexpected, &self))
+        }
+    }
+
+    impl<'de, T: Deserialize<'de> + TemplatedNumber> Visitor<'de> for NotVisitor<T> {
+        type Value = NumberOrTemplate<T>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a number or a template string such as \"{{ workload.value }}\"")
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            // serde_yaml reports `0` as unsigned, so a signed 0 is a `-0`.
+            if v == 0 {
+                return Ok(NumberOrTemplate::Number(T::negative_zero()));
+            }
+            Self::number(v)
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Self::number(v)
+        }
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+            let wide = de::Unexpected::Other("128-bit integer");
+            self.hooked(T::from_wide_int(v), wide)
+        }
+        fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+            let wide = de::Unexpected::Other("128-bit integer");
+            self.hooked(T::from_wide_uint(v), wide)
+        }
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Self::number(v)
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            if super::is_template_string(s) {
+                Ok(NumberOrTemplate::Template(s.to_owned()))
+            } else {
+                self.hooked(T::from_leading_zero_digits(s), de::Unexpected::Str(s))
+            }
+        }
+        /// A custom-tagged value (`!custom 5`): the tag is dropped, as for
+        /// the strict string fields.
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant::<NumberOrTemplate<T>>()
+        }
+    }
+}
+
+#[cfg(feature = "json-schema")]
+impl<T: schemars::JsonSchema + TemplatedNumber> schemars::JsonSchema for NumberOrTemplate<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("NumberOrTemplate_{}", T::schema_name()).into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut any_of = vec![
+            serde_json::to_value(generator.subschema_for::<T>()).expect("schema is JSON"),
+            serde_json::json!({
+                "type": "string",
+                "description": "A Jinja template rendered at run time to a number.",
+                "pattern": TEMPLATE_PATTERN
+            }),
+        ];
+        if let Some(pattern) = T::LEADING_ZERO_PATTERN {
+            any_of.push(serde_json::json!({
+                "type": "string",
+                "description": LEADING_ZERO_DESCRIPTION,
+                "pattern": pattern
+            }));
+        }
+        schemars::json_schema!({ "anyOf": any_of })
+    }
+}
+
 /// Frame sizing / leasing policy for a `mode: cursor` loop.
 ///
 /// Only `max_rows` is load-bearing in the orchestrator-driven port (it caps
@@ -730,18 +1193,22 @@ pub enum LoopMode {
 pub struct FrameSpec {
     /// Max rows claimed per frame (the claim SQL's `LIMIT {{ __frame_max_rows }}`).
     #[serde(default)]
-    pub max_rows: Option<i64>,
+    pub max_rows: Option<NumberOrTemplate<i64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub max_seconds: Option<f64>,
+    pub max_seconds: Option<NumberOrTemplate<f64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub max_bytes: Option<i64>,
+    pub max_bytes: Option<NumberOrTemplate<i64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub lease_seconds: Option<f64>,
+    pub lease_seconds: Option<NumberOrTemplate<f64>>,
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub heartbeat_seconds: Option<f64>,
+    pub heartbeat_seconds: Option<NumberOrTemplate<f64>>,
     /// Rows of one frame to dispatch concurrently (1 = sequential within frame).
     #[serde(default)]
-    pub row_concurrency: Option<i32>,
+    pub row_concurrency: Option<NumberOrTemplate<i32>>,
     /// `row` (default) binds `iter.<name>` to one row; `frame` is reserved.
     #[serde(default)]
     pub process: Option<String>,
@@ -776,8 +1243,9 @@ pub struct LoopSpec {
     pub mode: LoopMode,
 
     /// Maximum concurrent iterations in parallel mode / frames in cursor mode.
+    /// Parsed but not yet enforced by the orchestrator; a templated value is accepted but not validated.
     #[serde(default)]
-    pub max_in_flight: Option<i32>,
+    pub max_in_flight: Option<NumberOrTemplate<i32>>,
 
     /// Frame sizing/leasing policy (cursor mode only).
     #[serde(default)]
@@ -819,17 +1287,102 @@ impl Loop {
 // Next Transitions (Canonical v10 Format)
 // ============================================================================
 
+/// Strict string fields for `next` targets, arcs and the router spec (review
+/// r16).
+///
+/// A derived `String` field asks the deserializer for a string, and
+/// serde_yaml then reads any scalar as its text: `when: false` became
+/// `"false"`, `step: true` became `"true"`, `mode: 1` became `"1"`. `main`'s
+/// untagged buffer kept the scalar's type and refused these, and JSON and the
+/// schema refuse them too. These helpers ask for the value's own type
+/// (`deserialize_any`) and accept only a string: a quoted or `!!str` scalar
+/// is a string, a plain `false`/`1`/`1.5` is not. For the optional fields
+/// (`when`, `mode`) a null is absent, as on `main` and in the schema. A
+/// custom-tagged string (`when: !custom x`) keeps the r10 behaviour, tag
+/// dropped; a custom-tagged non-string is refused.
+mod strict_str {
+    use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, VariantAccess, Visitor};
+    use std::fmt;
+
+    struct Str;
+
+    impl<'de> Visitor<'de> for Str {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<String, E> {
+            Ok(s.to_owned())
+        }
+        fn visit_string<E: de::Error>(self, s: String) -> Result<String, E> {
+            Ok(s)
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<String, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant_seed(StrSeed)
+        }
+    }
+
+    struct StrSeed;
+
+    impl<'de> DeserializeSeed<'de> for StrSeed {
+        type Value = String;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+            d.deserialize_any(Str)
+        }
+    }
+
+    struct OptStr;
+
+    impl<'de> Visitor<'de> for OptStr {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string or null")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            Ok(Some(s.to_owned()))
+        }
+        fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+            Ok(Some(s))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(OptStr)
+        }
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+            let (_tag, v) = data.variant::<de::IgnoredAny>()?;
+            v.newtype_variant_seed(StrSeed).map(Some)
+        }
+    }
+
+    pub(super) fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        d.deserialize_any(Str)
+    }
+
+    pub(super) fn opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        d.deserialize_any(OptStr)
+    }
+}
+
 /// Arc specification for v10 next router format.
 /// Canonical format: next.arcs[].when for conditional routing (Petri-net arcs).
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextArc {
     /// Target step name.
+    #[serde(deserialize_with = "strict_str::string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
     pub step: String,
 
     /// Transition guard expression (Jinja2).
     /// Evaluated by server after step completion.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub when: Option<String>,
 
     /// Arc-level variable mutations to apply to execution context before
@@ -850,19 +1403,31 @@ pub struct NextArc {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextRouterSpec {
     /// Routing mode: exclusive (first match) or inclusive (all matches).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub mode: Option<String>,
 }
 
-/// Canonical v10 next router format with spec and arcs.
+/// Canonical v10 next router format with spec and arcs. A map with `step` but
+/// no `arcs` is refused (with or without `spec`): write a single target as
+/// `next: [{step: end}]` or `next: {arcs: [{step: end}]}`.
+//
+// `dependentRequired` mirrors that rule of the custom `NextSpec` decoder
+// (`next_spec_de`, reviews r9/r10), so the published schema refuses what the
+// parser refuses; `tests/schema_parity.rs` pins the two together.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "json-schema",
+    schemars(extend("dependentRequired" = {"step": ["arcs"]}))
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NextRouter {
     /// Router specification (mode: exclusive/inclusive).
     #[serde(default)]
     pub spec: Option<NextRouterSpec>,
 
-    /// List of arcs (outgoing transitions).
+    /// List of arcs (outgoing transitions). Optional: a missing `arcs` is an
+    /// empty router, unless the map has `step` (then it is rejected).
     #[serde(default)]
     pub arcs: Vec<NextArc>,
 }
@@ -872,10 +1437,13 @@ pub struct NextRouter {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanonicalNextTarget {
     /// Target step name.
+    #[serde(deserialize_with = "strict_str::string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
     pub step: String,
 
     /// Transition guard expression (Jinja2).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_str::opt_string")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub when: Option<String>,
 
     /// Arguments to pass to target step.
@@ -883,18 +1451,13 @@ pub struct CanonicalNextTarget {
     pub args: Option<HashMap<String, serde_json::Value>>,
 }
 
-/// Next step specification - supports multiple formats for compatibility.
-///
-/// **Variant order is load-bearing.** `#[serde(untagged)]` tries variants top
-/// to bottom, and serde deserializes a YAML *sequence* into a struct
-/// positionally — so if `Router` (a struct) came first it would greedily eat
-/// the list form `next: [{step: x}]` into a `NextRouter` with `spec` taken from
-/// element 0 and `arcs` defaulting to `[]`, silently dropping every target (and
-/// defeating the unknown-step validation in `validate_next_refs`). The
-/// sequence-shaped variants are therefore declared before the struct `Router`,
-/// which is reached only for the canonical map form `{ spec, arcs }`.
+/// Next step specification - supports multiple formats for compatibility: a
+/// step name, a list of step names, a list of `{ step, when?, args? }` targets,
+/// or a router map `{ spec?, arcs? }`. A router with no `arcs` is an empty
+/// router (it dispatches nothing), except a map with `step` and no `arcs`,
+/// which is rejected. A list is never read as a router.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum NextSpec {
     /// List of step targets with optional `when` (legacy canonical): a
@@ -907,10 +1470,429 @@ pub enum NextSpec {
     /// Single step name.
     Single(String),
 
-    /// Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` — a
-    /// map. Declared last so a sequence never deserializes into it positionally
-    /// (see the type-level note above).
+    /// Canonical v10 router format: `{ spec: { mode: ... }, arcs: [...] }` (a map).
     Router(NextRouter),
+}
+
+// Deserialization dispatches on shape, not on variant order. serde decodes a
+// *sequence* into a struct positionally, so a plain `#[serde(untagged)]` derive
+// lets any list that fails `Targets` and `List` (e.g. `next: [{}, []]`) fall
+// through into `Router`, with `spec` from element 0 and `arcs` from element 1:
+// a router with no arcs that validation accepts and that silently ends the
+// run (review r3). So the family is picked from the value's shape first: a
+// string is `Single`, a sequence is `Targets` or `List`, a map is `Router`.
+// Anything else, or a shape whose variants all fail, gets the error text the
+// untagged derive produced. `Serialize` and the JSON Schema stay untagged (the
+// attribute above), so the wire and schema forms are unchanged.
+//
+// The value is decoded in one streaming pass, with no intermediate buffer
+// (review r8). An earlier version staged it in a `serde_json::Value`, which
+// (a) failed on legal YAML that JSON cannot hold, such as a complex mapping
+// key (`? [a, b]: 1`) inside an unknown key or an ignored `args`/`set`, which
+// must only warn; and (b) collapsed duplicate members, so a direct JSON/YAML
+// decode silently kept the last of two `arcs` (or `spec`). Here unknown and
+// ignored members are skipped with `IgnoredAny` whatever they hold, and the
+// typed structs (`CanonicalNextTarget`, `NextArc`, `NextRouterSpec`) decode
+// straight from the input map, so their derived duplicate-field checks apply.
+// Retained `args`/`set` maps still read their keys as strings, so key
+// spelling (`True`, `~`, `0x1`) is kept.
+mod next_spec_de {
+    use super::{CanonicalNextTarget, NextArc, NextRouter, NextRouterSpec, NextSpec};
+    use serde::de::{
+        self, value::MapAccessDeserializer, DeserializeSeed, Deserializer, IgnoredAny, MapAccess,
+        SeqAccess, Visitor,
+    };
+    use serde::Deserialize;
+    use std::fmt;
+
+    /// Same text the untagged derive emitted, so error messages for malformed
+    /// `next` values keep their established wording.
+    pub(super) const NO_MATCH: &str = "data did not match any variant of untagged enum NextSpec";
+
+    /// A `next` map shaped like a single target (`next: {step: end}`): it has
+    /// `step` but no `arcs` (with or without `spec`, including `spec: null`).
+    /// Decoded as a router it would have no arcs and end the run without
+    /// dispatching anything (reviews r9, r10), so it is refused with migration
+    /// guidance, like the malformed lists of r3.
+    pub(super) const TARGET_SHAPED_MAP: &str = "`next` is a map with `step` but no `arcs`: \
+        a map is a router, and a router without `arcs` dispatches nothing and ends the run. \
+        Write a single target as a list, `next: [{step: end}]`, \
+        or as a router, `next: {arcs: [{step: end}]}`";
+
+    fn no_match<E: de::Error>() -> E {
+        E::custom(NO_MATCH)
+    }
+
+    pub(super) struct NextSpecVisitor;
+
+    impl<'de> Visitor<'de> for NextSpecVisitor {
+        type Value = NextSpec;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a step name, a list of step names or targets, or a router map")
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<NextSpec, E> {
+            Ok(NextSpec::Single(s.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, s: String) -> Result<NextSpec, E> {
+            Ok(NextSpec::Single(s))
+        }
+
+        // A sequence is `Targets` (all maps; also the empty list) or `List`
+        // (all strings). Anything else, including a mix, is an error: an entry
+        // written as a sequence must never fill a target's fields by position.
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NextSpec, A::Error> {
+            let mut names = Vec::new();
+            let mut targets = Vec::new();
+            while let Some(item) = seq.next_element::<SeqItem>()? {
+                match item {
+                    SeqItem::Name(n) => names.push(n),
+                    SeqItem::Target(t) => targets.push(t),
+                }
+            }
+            match (names.is_empty(), targets.is_empty()) {
+                (true, _) => Ok(NextSpec::Targets(targets)),
+                (false, true) => Ok(NextSpec::List(names)),
+                (false, false) => Err(no_match()),
+            }
+        }
+
+        // A map is a router. `spec` and `arcs` may each appear once (as the
+        // derived struct decoder enforced); every other key, whatever its type
+        // or value, is skipped (it only warns, see `parse`), except that a map
+        // with `step` and no `arcs` is target-shaped and refused, whether or
+        // not `spec` is present (see `TARGET_SHAPED_MAP`, reviews r9/r10).
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NextSpec, A::Error> {
+            let mut spec: Option<Option<NextRouterSpec>> = None;
+            let mut arcs: Option<Vec<NextArc>> = None;
+            let mut has_step = false;
+            while let Some(key) = map.next_key::<RouterKey>()? {
+                match key {
+                    RouterKey::Step => {
+                        has_step = true;
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                    RouterKey::Spec => {
+                        if spec.is_some() {
+                            return Err(no_match());
+                        }
+                        spec = Some(map.next_value::<SpecSlot>()?.0);
+                    }
+                    RouterKey::Arcs => {
+                        if arcs.is_some() {
+                            return Err(no_match());
+                        }
+                        arcs = Some(map.next_value::<ArcsSlot>()?.0);
+                    }
+                    RouterKey::Other => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            if has_step && arcs.is_none() {
+                return Err(de::Error::custom(TARGET_SHAPED_MAP));
+            }
+            Ok(NextSpec::Router(NextRouter {
+                spec: spec.flatten(),
+                arcs: arcs.unwrap_or_default(),
+            }))
+        }
+    }
+
+    /// One entry of the list form.
+    enum SeqItem {
+        Name(String),
+        Target(CanonicalNextTarget),
+    }
+
+    impl<'de> Deserialize<'de> for SeqItem {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = SeqItem;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a step name or a { step, when?, args? } map")
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<SeqItem, E> {
+                    Ok(SeqItem::Name(s.to_owned()))
+                }
+                fn visit_string<E: de::Error>(self, s: String) -> Result<SeqItem, E> {
+                    Ok(SeqItem::Name(s))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SeqItem, A::Error> {
+                    CanonicalNextTarget::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
+                        .map(SeqItem::Target)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// A router-level key: `spec`, `arcs`, `step` (only noted, to refuse a
+    /// target-shaped map), or anything else (any type, including a complex or
+    /// tagged key), which is consumed and skipped.
+    enum RouterKey {
+        Spec,
+        Arcs,
+        Step,
+        Other,
+    }
+
+    impl<'de> Deserialize<'de> for RouterKey {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = RouterKey;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a router key")
+                }
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<RouterKey, E> {
+                    Ok(match s {
+                        "spec" => RouterKey::Spec,
+                        "arcs" => RouterKey::Arcs,
+                        "step" => RouterKey::Step,
+                        _ => RouterKey::Other,
+                    })
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_i128<E: de::Error>(self, _: i128) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_u128<E: de::Error>(self, _: u128) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_none<E: de::Error>(self) -> Result<RouterKey, E> {
+                    Ok(RouterKey::Other)
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<RouterKey, D2::Error> {
+                    IgnoredAny::deserialize(d).map(|_| RouterKey::Other)
+                }
+                fn visit_newtype_struct<D2: Deserializer<'de>>(
+                    self,
+                    d: D2,
+                ) -> Result<RouterKey, D2::Error> {
+                    IgnoredAny::deserialize(d).map(|_| RouterKey::Other)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_seq(seq).map(|_| RouterKey::Other)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_map(map).map(|_| RouterKey::Other)
+                }
+                fn visit_enum<A: de::EnumAccess<'de>>(
+                    self,
+                    data: A,
+                ) -> Result<RouterKey, A::Error> {
+                    IgnoredAny.visit_enum(data).map(|_| RouterKey::Other)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// `next.spec`: a map, or null (absent). A sequence (`spec: [exclusive]`)
+    /// or a scalar is an error.
+    struct SpecSlot(Option<NextRouterSpec>);
+
+    impl<'de> Deserialize<'de> for SpecSlot {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = SpecSlot;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a router spec map")
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<SpecSlot, E> {
+                    Ok(SpecSlot(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<SpecSlot, E> {
+                    Ok(SpecSlot(None))
+                }
+                fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<SpecSlot, D2::Error> {
+                    d.deserialize_any(V)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SpecSlot, A::Error> {
+                    NextRouterSpec::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
+                        .map(|s| SpecSlot(Some(s)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// `next.arcs`: a sequence of maps. An arc written as a sequence
+    /// (`arcs: [[end]]`) is an error, never a positional `NextArc`.
+    struct ArcsSlot(Vec<NextArc>);
+
+    impl<'de> Deserialize<'de> for ArcsSlot {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = ArcsSlot;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a list of arc maps")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ArcsSlot, A::Error> {
+                    let mut arcs = Vec::new();
+                    while let Some(arc) = seq.next_element_seed(ArcSeed)? {
+                        arcs.push(arc);
+                    }
+                    Ok(ArcsSlot(arcs))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct ArcSeed;
+
+    impl<'de> DeserializeSeed<'de> for ArcSeed {
+        type Value = NextArc;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<NextArc, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = NextArc;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("an arc map { step, when?, set? }")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<NextArc, A::Error> {
+                    NextArc::deserialize(MapAccessDeserializer::new(KeyChecked(map)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    /// The map of a list target, a router arc or a router spec, with each
+    /// direct key checked before the derived struct decoder sees it.
+    ///
+    /// Owner decision (review r10): a complex (`? [a, b]: 1`) or custom-tagged
+    /// (`!custom k: 1`) key placed directly on one of these maps is a hard
+    /// error, as on origin/main, where the untagged buffer refused both. The
+    /// derived field visitor alone is not enough: serde_yaml hands it a tagged
+    /// scalar key as its plain string, so `!custom when: x` would silently set
+    /// `when`. Here the key is read with `deserialize_any`, which reports a
+    /// custom tag as an enum and a complex key as a sequence or map, and both
+    /// are refused. Plain and core-tagged (`!!str`) string keys pass through
+    /// unchanged. A non-string scalar key (`1`, `true`, `~`) can never name a
+    /// field, so it is passed on as an empty name (an unknown field, skipped
+    /// and warned about by `parse`), never as a field index.
+    struct KeyChecked<A>(A);
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for KeyChecked<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            self.0.next_key_seed(KeySeed(seed))
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, A::Error> {
+            self.0.next_value_seed(seed)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.0.size_hint()
+        }
+    }
+
+    struct KeySeed<K>(K);
+
+    impl<'de, K: DeserializeSeed<'de>> DeserializeSeed<'de> for KeySeed<K> {
+        type Value = K::Value;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<K::Value, D::Error> {
+            d.deserialize_any(KeyVisitor(self.0))
+        }
+    }
+
+    struct KeyVisitor<K>(K);
+
+    impl<'de, K: DeserializeSeed<'de>> KeyVisitor<K> {
+        fn name<E: de::Error>(self, s: &str) -> Result<K::Value, E> {
+            use serde::de::IntoDeserializer;
+            self.0.deserialize(s.into_deserializer())
+        }
+    }
+
+    // Unlisted `visit_*` methods (sequence, map, enum = a custom tag, bytes)
+    // keep serde's default: an invalid-type error.
+    impl<'de, K: DeserializeSeed<'de>> Visitor<'de> for KeyVisitor<K> {
+        type Value = K::Value;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a plain field name (complex and tagged keys are not allowed here)")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<K::Value, E> {
+            self.name(s)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_i128<E: de::Error>(self, _: i128) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_u128<E: de::Error>(self, _: u128) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<K::Value, E> {
+            self.name("")
+        }
+        fn visit_none<E: de::Error>(self) -> Result<K::Value, E> {
+            self.name("")
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NextSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Every failure (wrong shape, duplicate `spec`/`arcs`, a bad target
+        // or arc) reports the established untagged-enum text, except the
+        // target-shaped map, which keeps its migration guidance (review r9).
+        deserializer
+            .deserialize_any(next_spec_de::NextSpecVisitor)
+            .map_err(|e| {
+                if e.to_string().contains(next_spec_de::TARGET_SHAPED_MAP) {
+                    serde::de::Error::custom(next_spec_de::TARGET_SHAPED_MAP)
+                } else {
+                    serde::de::Error::custom(next_spec_de::NO_MATCH)
+                }
+            })
+    }
 }
 
 // ============================================================================
@@ -1380,6 +2362,283 @@ fn default_attempt() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// noetl/server#617: a rendered template is read back as the field's type,
+    /// or fails naming the field, the template and the expected type (never
+    /// the rendered value, review r7).
+    #[test]
+    fn number_or_template_resolve() {
+        fn ok(v: &str) -> impl FnOnce(&str) -> crate::error::CoreResult<String> + '_ {
+            move |_| Ok(v.to_string())
+        }
+        let t = |s: &str| NumberOrTemplate::<i64>::Template(s.to_string());
+        assert_eq!(
+            NumberOrTemplate::Number(9i64)
+                .resolve("f", ok("x"))
+                .unwrap(),
+            9
+        );
+        assert_eq!(t("{{ n }}").resolve("f", ok(" 12\n")).unwrap(), 12);
+        assert_eq!(t("{{ n / 2 }}").resolve("f", ok("4.0")).unwrap(), 4);
+        for bad in ["", "abc", "2.5", "inf", "9223372036854775808"] {
+            let e = t("{{ n }}").resolve("x.max_rows", ok(bad)).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "Validation error: 'x.max_rows' template '{{ n }}' did not render to a \
+                 valid 64-bit integer"
+            );
+        }
+        // Review r1: whole numbers are read from the digits, never through an
+        // f64, so nothing above 2^53 is rounded into (or out of) range.
+        let int = |v: &str| t("{{ n }}").resolve("f", ok(v)).ok();
+        for (rendered, want) in [
+            ("9007199254740993", Some(9007199254740993)),
+            ("9007199254740993.0", Some(9007199254740993)),
+            ("9007199254740992.5", None),
+            ("9223372036854775807.000", Some(i64::MAX)),
+            ("9223372036854775807.5", None),
+            ("-9223372036854775808.0", Some(i64::MIN)),
+            ("9223372036854775808.0", None),
+            ("+7", Some(7)),
+            ("5.", Some(5)),
+            ("-0.0", Some(0)),
+            ("1e3", Some(1000)),
+            ("40E-1", Some(4)),
+            ("4.5e1", Some(45)),
+            ("1.25e1", None),
+            ("1e19", None),
+            ("1e400", None),
+            ("1e-400", None),
+            ("0.0e400", Some(0)),
+            (".5", None),
+            ("-", None),
+            ("1e", None),
+            ("1.2.3", None),
+            ("NaN", None),
+            ("0x10", None),
+        ] {
+            assert_eq!(int(rendered), want, "{rendered}");
+        }
+        // Review r4: extreme exponents are refused with the invalid-number
+        // error, not an arithmetic overflow panic.
+        for bad in [
+            "1e9223372036854775807",
+            "1e-9223372036854775808",
+            "12e9223372036854775807",
+            "1.5e-9223372036854775808",
+            "-1e9223372036854775807",
+            "1e9223372036854775808",
+        ] {
+            let e = t("{{ n }}").resolve("x.max_rows", ok(bad)).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "Validation error: 'x.max_rows' template '{{ n }}' did not render to a \
+                 valid 64-bit integer",
+                "{bad}"
+            );
+        }
+        assert_eq!(int("0e9223372036854775807"), Some(0));
+        assert_eq!(int("0e-9223372036854775808"), Some(0));
+        let i = |v: &str| NumberOrTemplate::<i32>::Template("{{ n }}".into()).resolve("f", ok(v));
+        assert!(i("1e9223372036854775807").is_err() && i("1e-9223372036854775808").is_err());
+        assert_eq!(i("-2147483648.0").unwrap(), i32::MIN);
+        assert_eq!(i("2147483647.000").unwrap(), i32::MAX);
+        assert!(i("2147483648").is_err() && i("2147483648.0").is_err());
+        assert!(i("2147483646.5").is_err());
+        let f = |v: &str| NumberOrTemplate::<f64>::Template("{{ n }}".into()).resolve("f", ok(v));
+        assert_eq!(f("2.5").unwrap(), 2.5);
+        assert!(f("NaN").is_err() && f("inf").is_err() && f("x").is_err());
+        // A render failure is passed through unchanged.
+        let e = t("{{ n }}")
+            .resolve("f", |_| {
+                Err(crate::error::CoreError::Template("boom".into()))
+            })
+            .unwrap_err();
+        assert_eq!(e.to_string(), "Template error: boom");
+    }
+
+    /// Review r7: a resolve error never carries the rendered value (it may be
+    /// a secret from the workload), and quotes the authored template bounded.
+    #[test]
+    fn number_or_template_error_omits_rendered_value() {
+        let renderer = crate::template::TemplateRenderer::new();
+        let mut ctx = std::collections::HashMap::new();
+        ctx.insert(
+            "workload".to_string(),
+            serde_json::json!({ "token": "s3cr3t-value" }),
+        );
+        let e = NumberOrTemplate::<i64>::Template("{{ workload.token }}".into())
+            .resolve("loop.spec.frame.max_rows", |t| renderer.render(t, &ctx))
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("s3cr3t"), "{e}");
+        assert_eq!(
+            e,
+            "Validation error: 'loop.spec.frame.max_rows' template '{{ workload.token }}' \
+             did not render to a valid 64-bit integer"
+        );
+
+        let long = format!("{{{{ {} }}}}", "é".repeat(200));
+        let e = NumberOrTemplate::<f64>::Template(long.clone())
+            .resolve("f", |_| Ok("x".into()))
+            .unwrap_err()
+            .to_string();
+        let quoted: String = long.chars().take(80).collect();
+        assert_eq!(
+            e,
+            format!("Validation error: 'f' template '{quoted}...' did not render to a valid finite number")
+        );
+    }
+
+    /// Review r1: a literal reads as exactly what the plain field it replaced
+    /// (origin/main's `Option<i64>` / `Option<f64>` / `Option<i32>`) read,
+    /// across YAML's lexical edge cases. The only differences are the
+    /// documented widenings serde's data model cannot tell apart.
+    #[test]
+    fn number_or_template_literals_match_the_plain_fields() {
+        #[derive(Deserialize)]
+        #[serde(bound = "T: Deserialize<'de>")]
+        struct Plain<T> {
+            #[serde(default)]
+            v: Option<T>,
+        }
+        #[derive(Deserialize)]
+        #[serde(bound = "T: Deserialize<'de> + TemplatedNumber")]
+        struct Templated<T> {
+            #[serde(default)]
+            v: Option<NumberOrTemplate<T>>,
+        }
+        fn both<T>(scalar: &str) -> (String, String)
+        where
+            T: for<'de> Deserialize<'de> + TemplatedNumber + std::fmt::Debug,
+        {
+            let doc = format!("v: {scalar}\n");
+            let plain = serde_yaml::from_str::<Plain<T>>(&doc).ok().map(|p| p.v);
+            let templated = serde_yaml::from_str::<Templated<T>>(&doc)
+                .ok()
+                .map(|p| p.v.map(|n| n.literal().expect("a literal")));
+            // Debug keeps -0.0 and NaN apart from 0.0.
+            (format!("{plain:?}"), format!("{templated:?}"))
+        }
+        // `|`-separated; some scalars contain spaces.
+        let scalars = concat!(
+            "0|-0|+0|00|-00|01|-01|+01|007|1|+1|-1|1.0|1.5|-0.0|+1.5|.5|5.|1e3|1E3|",
+            "1e-3|-1e3|1e400|.inf|-.inf|.nan|inf|NaN|0x10|-0x10|+0x10|0o17|-0o7|",
+            "0b101|0x|0x7fffffffffffffff|-0x8000000000000000|1_000|2147483647|",
+            "2147483648|-2147483648|-2147483649|9007199254740993|",
+            "9223372036854775807|9223372036854775808|-9223372036854775808|",
+            "-9223372036854775809|18446744073709551615|18446744073709551616|",
+            "340282366920938463463374607431768211456|true|false|~|null|\"5\"|'5'|",
+            "\"1.5\"|abc|[1]|{a: 1}|!custom 01|!custom 5",
+        )
+        .split('|');
+        // Integers in hex/octal/binary reach the visitor as the same integer
+        // as their decimal form, and a quoted leading-zero decimal as the same
+        // string as the plain one; the plain f64 field refused both.
+        let f64_widened = [
+            "0x10",
+            "-0x10",
+            "+0x10",
+            "0o17",
+            "-0o7",
+            "0b101",
+            "0x7fffffffffffffff",
+            "-0x8000000000000000",
+        ];
+        for s in scalars {
+            let (plain, templated) = both::<i64>(s);
+            assert_eq!(plain, templated, "i64: {s}");
+            let (plain, templated) = both::<i32>(s);
+            assert_eq!(plain, templated, "i32: {s}");
+            let (plain, templated) = both::<f64>(s);
+            if f64_widened.contains(&s) {
+                assert_eq!(plain, "None", "f64: {s} was refused");
+                assert_ne!(templated, "None", "f64: {s} is now read");
+            } else {
+                assert_eq!(plain, templated, "f64: {s}");
+            }
+        }
+        // Spot-check the values the reviewer named.
+        assert_eq!(both::<f64>("01").1, "Some(Some(1.0))");
+        assert_eq!(both::<f64>("-0").1, "Some(Some(-0.0))");
+        assert_eq!(both::<i64>("0x10").1, "Some(Some(16))");
+        // Review r3: a quoted leading-zero decimal reaches the visitor as the
+        // same string as the plain `01`, so an `f64` field must take it to keep
+        // reading the plain `01`; the published schema accepts that same
+        // string on `f64` fields (tests/schema_parity.rs), and nothing else
+        // that is not a template. Integer fields refuse it, as before.
+        let quoted = both::<f64>("\"01\"");
+        assert_eq!(
+            (quoted.0.as_str(), quoted.1.as_str()),
+            ("None", "Some(Some(1.0))")
+        );
+        for s in ["\"01\"", "'01'", "\"abc\"", "\"5\"", "\"1.5\""] {
+            assert_eq!(both::<i64>(s), ("None".into(), "None".into()), "i64: {s}");
+            assert_eq!(both::<i32>(s), ("None".into(), "None".into()), "i32: {s}");
+        }
+        for s in ["\"abc\"", "\"5\"", "\"1.5\"", "\"0x10\"", "\" 01\""] {
+            assert_eq!(both::<f64>(s), ("None".into(), "None".into()), "f64: {s}");
+        }
+        // Finite only, as the plain field: `0` then 400 digits overflows.
+        let huge = format!("0{}", "9".repeat(400));
+        assert_eq!(both::<f64>(&huge), ("None".into(), "None".into()));
+        // Review r10: no length cap. Beyond 308 digits after the `0`, the new
+        // field reads exactly what the old plain `Option<f64>` read: a finite
+        // literal of any length is accepted, an overflow refused by both.
+        let zeros_309 = format!("0{}", "0".repeat(309));
+        assert_eq!(
+            both::<f64>(&zeros_309),
+            ("Some(Some(0.0))".into(), "Some(Some(0.0))".into())
+        );
+        let neg_zeros_309 = format!("-0{}", "0".repeat(309));
+        assert_eq!(
+            both::<f64>(&neg_zeros_309),
+            ("Some(Some(-0.0))".into(), "Some(Some(-0.0))".into())
+        );
+        // 400 digits, non-zero: finite (`...1` = 1.0) and overflowing (nines).
+        let one_400 = format!("0{}1", "0".repeat(398));
+        assert_eq!(
+            both::<f64>(&one_400),
+            ("Some(Some(1.0))".into(), "Some(Some(1.0))".into())
+        );
+        let nines_400 = format!("0{}", "9".repeat(399));
+        assert_eq!(both::<f64>(&nines_400), ("None".into(), "None".into()));
+        for s in [&zeros_309, &neg_zeros_309, &one_400, &nines_400] {
+            let (plain, templated) = both::<f64>(s);
+            assert_eq!(plain, templated, "f64: {} digits", s.len());
+        }
+    }
+
+    /// Review r3: a string is a template exactly when the schema's template
+    /// pattern (an unanchored `{{ ... }}` / `{% ... %}` search) matches it.
+    #[test]
+    fn number_or_template_strings_follow_the_schema_template_pattern() {
+        let read = |s: &str| serde_yaml::from_str::<NumberOrTemplate<i64>>(s).ok();
+        for s in [
+            "'{{ x }}'",
+            "'{{}}'",
+            "'a {{ x }} b'",
+            "'{% if a %}1{% endif %}'",
+            "'{%%}'",
+            "'{{ a }} }} {{'",
+        ] {
+            assert!(
+                matches!(read(s), Some(NumberOrTemplate::Template(_))),
+                "{s}"
+            );
+        }
+        for s in [
+            "'}} {{'",
+            "'%} {%'",
+            "'{{'",
+            "'{{}'",
+            "'{%}'",
+            "'{ { x } }'",
+            "'x'",
+        ] {
+            assert_eq!(read(s), None, "{s}");
+        }
+    }
 
     #[test]
     fn test_tool_kind_subscription_parses() {
@@ -2108,6 +3367,88 @@ mod tool_kind_tests {
         assert!(on.split(", ").any(|k| k == "agent"), "{on}");
     }
 
+    const RETIRED: [&str; 6] = [
+        "gateway",
+        "gcs",
+        "iterator",
+        "playbooks",
+        "secrets",
+        "snowflake_transfer",
+    ];
+
+    /// Exactly the six kinds no worker registers a tool for are retired
+    /// (product-fix plan #7). A seventh retired by accident would vanish from the schema.
+    #[test]
+    fn retirement_covers_exactly_the_six_kinds_without_a_worker_tool() {
+        let mut retired: Vec<String> = ToolKind::ALL
+            .iter()
+            .filter(|k| k.is_retired())
+            .map(|k| k.to_string())
+            .collect();
+        retired.sort();
+        assert_eq!(retired, RETIRED);
+        // Every hint that names a `kind:` names one this server admits.
+        for k in ToolKind::ALL.iter().filter(|k| k.is_retired()) {
+            let hint = k.retirement().unwrap();
+            for part in hint.split("`kind: ").skip(1) {
+                let named = part.split('`').next().unwrap();
+                let live = ToolKind::parse_with(named, ToolKindGates::OFF)
+                    .is_some_and(|t| !t.is_retired());
+                assert!(live, "{k} hint names '{named}', which is not a live kind");
+            }
+        }
+        // Retired kinds still decode: existing catalog entries keep parsing.
+        for k in RETIRED {
+            assert!(ToolKind::parse_with(k, ToolKindGates::OFF).is_some(), "{k}");
+        }
+    }
+
+    #[test]
+    fn the_valid_set_leaves_out_retired_kinds() {
+        for gates in [ToolKindGates::OFF, ToolKindGates::ALL_ON] {
+            let set = ToolKind::valid_set_with(gates);
+            for k in RETIRED {
+                assert!(!set.split(", ").any(|s| s == k), "{k} in {set}");
+            }
+            assert!(set.split(", ").any(|s| s == "playbook"), "{set}");
+        }
+    }
+
+    #[test]
+    fn the_admission_error_always_refuses_a_retired_kind_with_its_replacement() {
+        let e = ToolKind::Iterator
+            .admission_error("x", ToolKindGates::OFF)
+            .expect("refused");
+        assert_eq!(
+            e,
+            "step 'x' uses tool kind 'iterator', which no worker executes (retired); \
+             use `loop:` on the step."
+        );
+        for k in ToolKind::ALL.iter().filter(|k| k.is_retired()) {
+            for gates in [ToolKindGates::OFF, ToolKindGates::ALL_ON] {
+                let e = k.admission_error("s", gates).expect("retired kind refused");
+                assert!(e.contains(k.retirement().unwrap()), "{e}");
+                assert!(!e.contains("accepts it"), "{e}");
+            }
+        }
+        let gcs = ToolKind::Gcs
+            .admission_error("s", ToolKindGates::OFF)
+            .unwrap();
+        assert!(
+            gcs.contains("no worker implements it; no direct replacement"),
+            "{gcs}"
+        );
+        // A live kind is admitted; a gated-off kind names its gate, not retirement.
+        assert_eq!(
+            ToolKind::Http.admission_error("s", ToolKindGates::OFF),
+            None
+        );
+        let gated = ToolKind::Mcp
+            .admission_error("s", ToolKindGates::OFF)
+            .unwrap();
+        assert!(gated.contains("NOETL_TOOL_KIND_MCP=true") && !gated.contains("retired"));
+    }
+
     /// The two gates are independent: opening `mcp` must not open `agent`. This is
     /// load-bearing — `agent` has no executor in the worker yet, `mcp` does.
     #[test]
@@ -2259,10 +3600,8 @@ mod tool_kind_tests {
 
     /// Run `f` with this thread's gates overridden.
     fn with_gates<T>(g: ToolKindGates, f: impl FnOnce() -> T) -> T {
-        TEST_GATES.with(|c| c.set(Some(g)));
-        let out = f();
-        TEST_GATES.with(|c| c.set(None));
-        out
+        let _scope = GateScope::enter(g);
+        f()
     }
 
     /// With the `mcp` gate open, the MCP step shape used by the live ops agent
