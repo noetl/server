@@ -834,38 +834,136 @@ pub trait TemplatedNumber: Copy + Sized {
     const KIND: &'static str;
     /// Parse a rendered template (already trimmed). `None` = not a valid value.
     fn from_rendered(s: &str) -> Option<Self>;
+
+    // Literal parity (review r1). A literal is read with `deserialize_any`,
+    // which is the only way to see a template string, but serde_yaml then
+    // classifies the scalar itself rather than parsing it as `T`, as a plain
+    // `T` field did. These hooks give back what the plain field read where
+    // the two differ; `None` = the plain field refused it too.
+
+    /// An integer beyond 64 bits (serde_yaml reports one as 128-bit).
+    fn from_wide_int(v: i128) -> Option<Self>;
+    /// An integer beyond 64 bits that does not fit `i128`.
+    fn from_wide_uint(v: u128) -> Option<Self>;
+    /// A negative zero (`-0`), which serde_yaml reports as the integer 0.
+    fn negative_zero() -> Self;
+    /// A plain scalar with leading zeros (`01`, `-007`), which serde_yaml
+    /// reports as a string.
+    fn from_leading_zero_digits(s: &str) -> Option<Self>;
 }
 
-/// An integral float (`"4.0"`, which a Jinja division renders) within
-/// `[min, max_exclusive)`, as an `i64`.
-fn integral_float(s: &str, min: f64, max_exclusive: f64) -> Option<i64> {
-    let f: f64 = s.parse().ok()?;
-    (f.is_finite() && f.fract() == 0.0 && f >= min && f < max_exclusive).then_some(f as i64)
+/// `[+-]0` followed by digits: a string under YAML 1.2, but a number to a
+/// plain `f64` field (serde_yaml's `digits_but_not_number`).
+fn leading_zero_digits(s: &str) -> bool {
+    let s = s.strip_prefix(['-', '+']).unwrap_or(s);
+    s.len() > 1 && s.starts_with('0') && s[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+macro_rules! integer_literal_parity {
+    () => {
+        fn from_wide_int(v: i128) -> Option<Self> {
+            Self::try_from(v).ok()
+        }
+        fn from_wide_uint(v: u128) -> Option<Self> {
+            Self::try_from(v).ok()
+        }
+        fn negative_zero() -> Self {
+            0
+        }
+        /// A plain integer field refused leading zeros.
+        fn from_leading_zero_digits(_: &str) -> Option<Self> {
+            None
+        }
+    };
+}
+
+/// The exact integer a rendered decimal denotes, or `None` if it is not a
+/// whole number in `i64` range. Accepts what `f64` parsing accepts in decimal
+/// form (`"4"`, `"+4"`, `"4.0"`, which a Jinja division renders, `"4."`,
+/// `"4e2"`, `"40e-1"`), but works on the digits, never through an `f64`, so a
+/// value above 2^53 is not rounded: `"9007199254740993"` is itself and
+/// `"9007199254740992.5"` is not a whole number.
+fn exact_integer(s: &str) -> Option<i64> {
+    let (negative, unsigned) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], unsigned[at + 1..].parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all_digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !all_digits(int_part)
+        || !all_digits(frac_part)
+    {
+        return None;
+    }
+    // value = digits * 10^scale, digits without leading zeros. More than 20
+    // whole digits is out of i64 range, so it is refused before any arithmetic.
+    let digits = format!("{int_part}{frac_part}");
+    let digits = digits.trim_start_matches('0');
+    let scale = exponent.checked_sub(frac_part.len() as i64)?;
+    let magnitude: i128 = if digits.is_empty() {
+        0 // zero, whatever the scale
+    } else if scale >= 0 {
+        if digits.len() as i64 + scale > 20 {
+            return None;
+        }
+        let base: i128 = digits.parse().ok()?;
+        base.checked_mul(10i128.checked_pow(scale as u32)?)?
+    } else {
+        let keep = (digits.len() as i64 + scale).max(0) as usize;
+        let (kept, dropped) = digits.split_at(keep);
+        if dropped.bytes().any(|b| b != b'0') {
+            return None; // a fractional part
+        }
+        match kept.len() {
+            0 => 0,
+            1..=20 => kept.parse().ok()?,
+            _ => return None,
+        }
+    };
+    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
 }
 
 impl TemplatedNumber for i32 {
     const KIND: &'static str = "32-bit integer";
     fn from_rendered(s: &str) -> Option<Self> {
-        s.parse()
-            .ok()
-            .or_else(|| integral_float(s, i32::MIN as f64, i32::MAX as f64 + 1.0).map(|v| v as i32))
+        exact_integer(s).and_then(|v| i32::try_from(v).ok())
     }
+    integer_literal_parity!();
 }
 
 impl TemplatedNumber for i64 {
     const KIND: &'static str = "64-bit integer";
     fn from_rendered(s: &str) -> Option<Self> {
-        // 2^63 is exactly representable; i64::MAX as f64 rounds up to it.
-        s.parse()
-            .ok()
-            .or_else(|| integral_float(s, i64::MIN as f64, i64::MAX as f64))
+        exact_integer(s)
     }
+    integer_literal_parity!();
 }
 
 impl TemplatedNumber for f64 {
     const KIND: &'static str = "finite number";
     fn from_rendered(s: &str) -> Option<Self> {
         s.parse::<f64>().ok().filter(|f| f.is_finite())
+    }
+    // `as` rounds to nearest, as parsing the decimal text did.
+    fn from_wide_int(v: i128) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn from_wide_uint(v: u128) -> Option<Self> {
+        Some(v as f64)
+    }
+    fn negative_zero() -> Self {
+        -0.0
+    }
+    fn from_leading_zero_digits(s: &str) -> Option<Self> {
+        leading_zero_digits(s)
+            .then(|| s.strip_prefix('+').unwrap_or(s).parse().ok())
+            .flatten()
     }
 }
 
@@ -900,38 +998,69 @@ impl<T: TemplatedNumber> NumberOrTemplate<T> {
     }
 }
 
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for NumberOrTemplate<T> {
+/// Read with `deserialize_any`, since a template string can only be seen that
+/// way; a number is then handed to `T`'s own `Deserialize`. Under serde_yaml,
+/// `deserialize_any` classifies a plain scalar itself, which differs from what
+/// a plain `T` field parsed in a few lexical forms; the [`TemplatedNumber`]
+/// hooks map those back, so every scalar a plain `T` field read is read as the
+/// same value (`01` -> 1.0, `-0` -> -0.0 and 2^64 -> 1.8e19 for `f64`). What
+/// cannot be told apart through serde's data model: an `f64` field now also
+/// takes a hex/octal/binary integer (`0x10`), which arrives as the same
+/// integer as `16`, and a quoted leading-zero decimal (`"01"`), which arrives
+/// as the same string as the plain `01`.
+impl<'de, T: Deserialize<'de> + TemplatedNumber> Deserialize<'de> for NumberOrTemplate<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         d.deserialize_any(number_or_template::NotVisitor(std::marker::PhantomData))
     }
 }
 
 mod number_or_template {
-    use super::NumberOrTemplate;
+    use super::{NumberOrTemplate, TemplatedNumber};
     use serde::de::{self, Deserialize, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
     use std::fmt;
     use std::marker::PhantomData;
 
     pub(super) struct NotVisitor<T>(pub(super) PhantomData<T>);
 
-    impl<'de, T: Deserialize<'de>> NotVisitor<T> {
+    impl<'de, T: Deserialize<'de> + TemplatedNumber> NotVisitor<T> {
         fn number<E: de::Error, V: IntoDeserializer<'de, E>>(
             v: V,
         ) -> Result<NumberOrTemplate<T>, E> {
             T::deserialize(v.into_deserializer()).map(NumberOrTemplate::Number)
         }
+
+        fn hooked<E: de::Error>(
+            self,
+            v: Option<T>,
+            unexpected: de::Unexpected,
+        ) -> Result<NumberOrTemplate<T>, E> {
+            v.map(NumberOrTemplate::Number)
+                .ok_or_else(|| E::invalid_value(unexpected, &self))
+        }
     }
 
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for NotVisitor<T> {
+    impl<'de, T: Deserialize<'de> + TemplatedNumber> Visitor<'de> for NotVisitor<T> {
         type Value = NumberOrTemplate<T>;
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a number or a template string such as \"{{ workload.value }}\"")
         }
         fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            // serde_yaml reports `0` as unsigned, so a signed 0 is a `-0`.
+            if v == 0 {
+                return Ok(NumberOrTemplate::Number(T::negative_zero()));
+            }
             Self::number(v)
         }
         fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
             Self::number(v)
+        }
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+            let wide = de::Unexpected::Other("128-bit integer");
+            self.hooked(T::from_wide_int(v), wide)
+        }
+        fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+            let wide = de::Unexpected::Other("128-bit integer");
+            self.hooked(T::from_wide_uint(v), wide)
         }
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
             Self::number(v)
@@ -940,7 +1069,7 @@ mod number_or_template {
             if crate::template::contains_template_syntax(s) {
                 Ok(NumberOrTemplate::Template(s.to_owned()))
             } else {
-                Err(E::invalid_value(de::Unexpected::Str(s), &self))
+                self.hooked(T::from_leading_zero_digits(s), de::Unexpected::Str(s))
             }
         }
         /// A custom-tagged value (`!custom 5`): the tag is dropped, as for
@@ -2178,9 +2307,42 @@ mod tests {
                 )
             );
         }
+        // Review r1: whole numbers are read from the digits, never through an
+        // f64, so nothing above 2^53 is rounded into (or out of) range.
+        let int = |v: &str| t("{{ n }}").resolve("f", ok(v)).ok();
+        for (rendered, want) in [
+            ("9007199254740993", Some(9007199254740993)),
+            ("9007199254740993.0", Some(9007199254740993)),
+            ("9007199254740992.5", None),
+            ("9223372036854775807.000", Some(i64::MAX)),
+            ("9223372036854775807.5", None),
+            ("-9223372036854775808.0", Some(i64::MIN)),
+            ("9223372036854775808.0", None),
+            ("+7", Some(7)),
+            ("5.", Some(5)),
+            ("-0.0", Some(0)),
+            ("1e3", Some(1000)),
+            ("40E-1", Some(4)),
+            ("4.5e1", Some(45)),
+            ("1.25e1", None),
+            ("1e19", None),
+            ("1e400", None),
+            ("1e-400", None),
+            ("0.0e400", Some(0)),
+            (".5", None),
+            ("-", None),
+            ("1e", None),
+            ("1.2.3", None),
+            ("NaN", None),
+            ("0x10", None),
+        ] {
+            assert_eq!(int(rendered), want, "{rendered}");
+        }
         let i = |v: &str| NumberOrTemplate::<i32>::Template("{{ n }}".into()).resolve("f", ok(v));
         assert_eq!(i("-2147483648.0").unwrap(), i32::MIN);
+        assert_eq!(i("2147483647.000").unwrap(), i32::MAX);
         assert!(i("2147483648").is_err() && i("2147483648.0").is_err());
+        assert!(i("2147483646.5").is_err());
         let f = |v: &str| NumberOrTemplate::<f64>::Template("{{ n }}".into()).resolve("f", ok(v));
         assert_eq!(f("2.5").unwrap(), 2.5);
         assert!(f("NaN").is_err() && f("inf").is_err() && f("x").is_err());
@@ -2191,6 +2353,85 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(e.to_string(), "Template error: boom");
+    }
+
+    /// Review r1: a literal reads as exactly what the plain field it replaced
+    /// (origin/main's `Option<i64>` / `Option<f64>` / `Option<i32>`) read,
+    /// across YAML's lexical edge cases. The only differences are the
+    /// documented widenings serde's data model cannot tell apart.
+    #[test]
+    fn number_or_template_literals_match_the_plain_fields() {
+        #[derive(Deserialize)]
+        #[serde(bound = "T: Deserialize<'de>")]
+        struct Plain<T> {
+            #[serde(default)]
+            v: Option<T>,
+        }
+        #[derive(Deserialize)]
+        #[serde(bound = "T: Deserialize<'de> + TemplatedNumber")]
+        struct Templated<T> {
+            #[serde(default)]
+            v: Option<NumberOrTemplate<T>>,
+        }
+        fn both<T>(scalar: &str) -> (String, String)
+        where
+            T: for<'de> Deserialize<'de> + TemplatedNumber + std::fmt::Debug,
+        {
+            let doc = format!("v: {scalar}\n");
+            let plain = serde_yaml::from_str::<Plain<T>>(&doc).ok().map(|p| p.v);
+            let templated = serde_yaml::from_str::<Templated<T>>(&doc)
+                .ok()
+                .map(|p| p.v.map(|n| n.literal().expect("a literal")));
+            // Debug keeps -0.0 and NaN apart from 0.0.
+            (format!("{plain:?}"), format!("{templated:?}"))
+        }
+        // `|`-separated; some scalars contain spaces.
+        let scalars = concat!(
+            "0|-0|+0|00|-00|01|-01|+01|007|1|+1|-1|1.0|1.5|-0.0|+1.5|.5|5.|1e3|1E3|",
+            "1e-3|-1e3|1e400|.inf|-.inf|.nan|inf|NaN|0x10|-0x10|+0x10|0o17|-0o7|",
+            "0b101|0x|0x7fffffffffffffff|-0x8000000000000000|1_000|2147483647|",
+            "2147483648|-2147483648|-2147483649|9007199254740993|",
+            "9223372036854775807|9223372036854775808|-9223372036854775808|",
+            "-9223372036854775809|18446744073709551615|18446744073709551616|",
+            "340282366920938463463374607431768211456|true|false|~|null|\"5\"|'5'|",
+            "\"1.5\"|abc|[1]|{a: 1}|!custom 01|!custom 5",
+        )
+        .split('|');
+        // Integers in hex/octal/binary reach the visitor as the same integer
+        // as their decimal form, and a quoted leading-zero decimal as the same
+        // string as the plain one; the plain f64 field refused both.
+        let f64_widened = [
+            "0x10",
+            "-0x10",
+            "+0x10",
+            "0o17",
+            "-0o7",
+            "0b101",
+            "0x7fffffffffffffff",
+            "-0x8000000000000000",
+        ];
+        for s in scalars {
+            let (plain, templated) = both::<i64>(s);
+            assert_eq!(plain, templated, "i64: {s}");
+            let (plain, templated) = both::<i32>(s);
+            assert_eq!(plain, templated, "i32: {s}");
+            let (plain, templated) = both::<f64>(s);
+            if f64_widened.contains(&s) {
+                assert_eq!(plain, "None", "f64: {s} was refused");
+                assert_ne!(templated, "None", "f64: {s} is now read");
+            } else {
+                assert_eq!(plain, templated, "f64: {s}");
+            }
+        }
+        // Spot-check the values the reviewer named.
+        assert_eq!(both::<f64>("01").1, "Some(Some(1.0))");
+        assert_eq!(both::<f64>("-0").1, "Some(Some(-0.0))");
+        assert_eq!(both::<i64>("0x10").1, "Some(Some(16))");
+        let quoted = both::<f64>("\"01\"");
+        assert_eq!(
+            (quoted.0.as_str(), quoted.1.as_str()),
+            ("None", "Some(Some(1.0))")
+        );
     }
 
     #[test]

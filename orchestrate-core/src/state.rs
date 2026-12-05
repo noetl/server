@@ -259,6 +259,14 @@ pub struct StepInfo {
     /// Per-frame progress, keyed by frame index.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cursor_frames: std::collections::BTreeMap<i64, CursorFrame>,
+    /// `(max_rows, row_concurrency)` resolved once at cursor-loop entry and
+    /// carried on the `step.enter` context (`__frame_max_rows`,
+    /// `__frame_row_concurrency`), so templated frame limits keep the value
+    /// they rendered to against the entry context (transition `args`, arc
+    /// `set`) on every later drive pass (noetl/server#617). `None` for a
+    /// `step.enter` written before these keys existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_frame_limits: Option<(i64, usize)>,
 }
 
 /// Per-frame progress of a `mode: cursor` loop (noetl/ai-meta#100).
@@ -301,6 +309,7 @@ impl StepInfo {
             cursor_issued: std::collections::HashMap::new(),
             cursor_completed: std::collections::BTreeSet::new(),
             cursor_frames: std::collections::BTreeMap::new(),
+            cursor_frame_limits: None,
         }
     }
 
@@ -667,6 +676,26 @@ impl WorkflowState {
                         step.cursor_issued.clear();
                         step.cursor_completed.clear();
                         step.cursor_frames.clear();
+                        // noetl/server#617: the frame limits resolved at
+                        // entry (same dual-shape read).
+                        let enter_i64 = |key: &str| {
+                            event
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.get("context"))
+                                .and_then(|c| c.get(key))
+                                .and_then(|v| v.as_i64())
+                                .or_else(|| {
+                                    event
+                                        .context
+                                        .as_ref()
+                                        .and_then(|c| c.get(key))
+                                        .and_then(|v| v.as_i64())
+                                })
+                        };
+                        step.cursor_frame_limits = enter_i64("__frame_max_rows")
+                            .zip(enter_i64("__frame_row_concurrency"))
+                            .map(|(rows, conc)| (rows.max(1), conc.max(1) as usize));
                     }
                 }
             }

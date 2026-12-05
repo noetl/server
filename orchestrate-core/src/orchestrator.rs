@@ -973,8 +973,18 @@ impl WorkflowOrchestrator {
                 let Some(cursor) = loop_cfg.cursor.as_ref() else {
                     continue;
                 };
-                let (max_rows, row_concurrency) =
-                    cursor_frame_limits(&self.renderer, &step_name, loop_cfg, context)?;
+                // noetl/server#617: use the limits resolved at entry, against
+                // the entry context (transition args, arc set); this pass's
+                // `context` does not carry those. Re-resolve only for a
+                // `step.enter` written before the limits were recorded.
+                let entry_limits = state
+                    .steps
+                    .get(&step_name)
+                    .and_then(|si| si.cursor_frame_limits);
+                let (max_rows, row_concurrency) = match entry_limits {
+                    Some(limits) => limits,
+                    None => cursor_frame_limits(&self.renderer, &step_name, loop_cfg, context)?,
+                };
 
                 // Frame state is maintained incrementally on StepInfo by
                 // apply_event (no per-trigger event rescan).  Read the latest
@@ -1727,9 +1737,12 @@ impl WorkflowOrchestrator {
                         // the body per claimed row, re-claims, and drains.
                         if loop_cfg.mode() == LoopMode::Cursor {
                             if let Some(cursor) = loop_cfg.cursor.as_ref() {
-                                // Resolves row_concurrency too, so a bad
-                                // template fails on entry, not mid-loop.
-                                let (max_rows, _) = cursor_frame_limits(
+                                // Resolved once, here, against the entry
+                                // context (transition args, arc set), and
+                                // carried on the step.enter so every drive
+                                // pass uses the same values (noetl/server#617).
+                                // A bad template fails on entry, not mid-loop.
+                                let (max_rows, row_concurrency) = cursor_frame_limits(
                                     &self.renderer,
                                     &current_step_name,
                                     loop_cfg,
@@ -1741,6 +1754,14 @@ impl WorkflowOrchestrator {
                                 };
                                 enter_obj
                                     .insert("__cursor_loop".to_string(), serde_json::json!(true));
+                                enter_obj.insert(
+                                    "__frame_max_rows".to_string(),
+                                    serde_json::json!(max_rows),
+                                );
+                                enter_obj.insert(
+                                    "__frame_row_concurrency".to_string(),
+                                    serde_json::json!(row_concurrency),
+                                );
                                 events_to_emit.push(EventToEmit {
                                     event_type: "step.enter".to_string(),
                                     node_name: Some(current_step_name.clone()),
@@ -2275,6 +2296,129 @@ workflow:
             })
             .count();
         assert_eq!(bodies, 2, "4 claimed rows, row_concurrency renders to 2");
+    }
+
+    /// noetl/server#617 review r1: frame limits that render against
+    /// transition-local values (`next[].args`, arc `set`) keep those values on
+    /// every drive pass, not only at entry. The later passes' context does not
+    /// carry the args, so they read the limits recorded on the `step.enter`.
+    #[test]
+    fn templated_frame_limits_from_transition_values_hold_across_drive_passes() {
+        let cursor_step = r#"
+  - step: cur
+    loop:
+      iterator: row
+      cursor: { claim: "select id from q limit {{ __frame_max_rows }}" }
+      spec:
+        mode: cursor
+        frame: { max_rows: "{{ batch }}", row_concurrency: "{{ conc }}" }
+    tool: { kind: python, code: "result = {}" }
+"#;
+        let head = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: { name: t, path: t }\n\
+                    workflow:\n  - step: start\n    tool: { kind: python, code: \"result = {}\" }\n";
+        for (how, next) in [
+            (
+                "args",
+                "    next: [{ step: cur, args: { batch: 3, conc: 2 } }]\n",
+            ),
+            (
+                "arc set",
+                "    next: { arcs: [{ step: cur, set: { ctx.batch: 3, ctx.conc: 2 } }] }\n",
+            ),
+        ] {
+            let playbook: crate::playbook::Playbook =
+                serde_yaml::from_str(&format!("{head}{next}{cursor_step}")).unwrap();
+            let mut events = started_then_start_done(serde_json::json!({}));
+
+            // Pass 1: entry resolves against the transition values.
+            let entry = WorkflowOrchestrator::new()
+                .evaluate(&events, &playbook, Some("command.completed"))
+                .unwrap_or_else(|e| panic!("{how}: entry: {e}"));
+            let claim0: Vec<&Command> = entry
+                .commands
+                .iter()
+                .filter(|c| c.step_name == "cur")
+                .collect();
+            assert_eq!(claim0.len(), 1, "{how}: {:?}", entry.commands);
+            assert_eq!(claim_sql(claim0[0]), "select id from q limit 3", "{how}");
+            let enter_ctx = entry
+                .events_to_emit
+                .iter()
+                .find(|e| e.event_type == "step.enter" && e.node_name.as_deref() == Some("cur"))
+                .and_then(|e| e.context.clone())
+                .unwrap_or_else(|| panic!("{how}: no step.enter: {:?}", entry.events_to_emit));
+
+            // Persist the entry, then claim frame 0 (3 rows).
+            let mut enter = make_event("step.enter", Some("cur"));
+            enter.event_id = 5;
+            enter.context = Some(enter_ctx);
+            let mut claim = make_event("command.issued", Some("cur"));
+            claim.event_id = 6;
+            claim.meta = Some(
+                serde_json::json!({"command_id": "c0", "cursor": {"phase": "claim", "frame": 0}}),
+            );
+            let mut claim_data = make_event("call.done", Some("cur"));
+            claim_data.event_id = 7;
+            claim_data.result = Some(serde_json::json!({
+                "context": {"command_id": "c0", "data": {"rows": [{"id": 1}, {"id": 2}, {"id": 3}]}}
+            }));
+            let mut claim_done = make_event("command.completed", Some("cur"));
+            claim_done.event_id = 8;
+            claim_done.meta = Some(serde_json::json!({"command_id": "c0"}));
+            events.extend([enter, claim, claim_data, claim_done]);
+
+            // Pass 2: body dispatch bounded by the entry-resolved concurrency.
+            let pass2 = WorkflowOrchestrator::new()
+                .evaluate(&events, &playbook, Some("command.completed"))
+                .unwrap_or_else(|e| panic!("{how}: body pass: {e}"));
+            let bodies = |r: &OrchestrationResult| {
+                r.commands
+                    .iter()
+                    .filter(|c| {
+                        c.metadata
+                            .as_ref()
+                            .and_then(|m| m.pointer("/cursor/phase"))
+                            .and_then(|p| p.as_str())
+                            == Some("body")
+                    })
+                    .count()
+            };
+            assert_eq!(bodies(&pass2), 2, "{how}: conc 2 from the entry");
+
+            // All three rows done: pass 3 re-claims with the entry's max_rows.
+            let mut id = 9;
+            for r in 0..3 {
+                let cid = format!("b{r}");
+                let mut issued = make_event("command.issued", Some("cur"));
+                issued.event_id = id;
+                issued.meta = Some(serde_json::json!({
+                    "command_id": cid, "cursor": {"phase": "body", "frame": 0}
+                }));
+                let mut done = make_event("command.completed", Some("cur"));
+                done.event_id = id + 1;
+                done.meta = Some(serde_json::json!({ "command_id": cid }));
+                id += 2;
+                events.extend([issued, done]);
+            }
+            let pass3 = WorkflowOrchestrator::new()
+                .evaluate(&events, &playbook, Some("command.completed"))
+                .unwrap_or_else(|e| panic!("{how}: re-claim pass: {e}"));
+            let claim1: Vec<&Command> = pass3
+                .commands
+                .iter()
+                .filter(|c| c.step_name == "cur" && bodies_free(c))
+                .collect();
+            assert_eq!(claim1.len(), 1, "{how}: {:?}", pass3.commands);
+            assert_eq!(claim_sql(claim1[0]), "select id from q limit 3", "{how}");
+        }
+
+        fn bodies_free(c: &Command) -> bool {
+            c.metadata
+                .as_ref()
+                .and_then(|m| m.pointer("/cursor/phase"))
+                .and_then(|p| p.as_str())
+                != Some("body")
+        }
     }
 
     #[test]
