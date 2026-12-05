@@ -1836,19 +1836,28 @@ struct GraphJob {
     cond: Option<String>,
     /// The job re-serialized without comments, for publication detection.
     text: String,
-    /// Every string value in the job as CODE (`code_lines`: shell comments
-    /// inside `run:` blocks and pure `echo`s dropped), one logical line each.
+    /// The job's EXECUTABLE fields as CODE, one logical line each: every step's
+    /// `run:` (`code_lines`: shell comments and pure `echo`s dropped) and the
+    /// job's / steps' `uses:`. Labels (`name:`, `id:`), `env:`, `with:` and
+    /// `if:` are not code, so prose there never classifies a job.
     code: String,
 }
 
-/// Collect the code lines of every string value under `v` (keys are not code).
-fn value_code(v: &serde_yaml::Value, out: &mut Vec<String>) {
-    match v {
-        serde_yaml::Value::String(s) => out.extend(code_lines(s)),
-        serde_yaml::Value::Sequence(seq) => seq.iter().for_each(|x| value_code(x, out)),
-        serde_yaml::Value::Mapping(m) => m.values().for_each(|x| value_code(x, out)),
-        serde_yaml::Value::Tagged(t) => value_code(&t.value, out),
-        _ => {}
+/// Collect the code of a job: job-level `uses:` (reusable workflow) plus each
+/// step's `uses:` and `run:`. Nothing else in a job executes.
+fn value_code(job: &serde_yaml::Value, out: &mut Vec<String>) {
+    let uses = |v: &serde_yaml::Value, out: &mut Vec<String>| {
+        if let Some(u) = v.get("uses").and_then(serde_yaml::Value::as_str) {
+            out.push(u.to_string());
+        }
+    };
+    uses(job, out);
+    let steps = job.get("steps").and_then(serde_yaml::Value::as_sequence);
+    for step in steps.into_iter().flatten() {
+        uses(step, out);
+        if let Some(r) = step.get("run").and_then(serde_yaml::Value::as_str) {
+            out.extend(code_lines(r));
+        }
     }
 }
 
@@ -2667,6 +2676,50 @@ fn workflow_policy_fixtures() {
         v.iter().any(|m| m.contains("classified NotPublishing")),
         "{v:?}"
     );
+    // Labels and config are not code: markers in job/step `name:`, `id:`,
+    // `env:` and `with:` values do not make a job a publisher...
+    let labels = "jobs:\n  t:\n    name: Verify docker push is disabled\n    runs-on: x\n    env:\n      NOTE: gh release and cargo publish live in release.yml\n    steps:\n      - name: Verify docker push is disabled\n        id: no-docker-push\n        uses: actions/checkout@v4\n        with:\n          ref: ghcr.io/noetl/server:latest\n      - name: gcloud builds submit is not used here\n        run: cargo test\n";
+    let g = workflow_graph(labels);
+    assert!(!publishes_anything(&g["t"]), "code: {:?}", g["t"].code);
+    let v = workflow_policy_violations(
+        &[f("t.yml", labels)],
+        &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+    );
+    assert!(v.is_empty(), "{v:?}");
+    // ...while a real `run:` or `uses:` publisher under the same labels is.
+    for (from, to) in [
+        (
+            "        run: cargo test\n",
+            "        run: docker push ghcr.io/noetl/server:1\n",
+        ),
+        (
+            "        run: cargo test\n",
+            "        run: cargo publish -p noetl-orchestrate-core\n",
+        ),
+        (
+            "        uses: actions/checkout@v4\n",
+            "        uses: docker/build-push-action@v5\n",
+        ),
+        (
+            "        uses: actions/checkout@v4\n",
+            "        uses: softprops/action-gh-release@v2\n",
+        ),
+    ] {
+        let real = labels.replace(from, to);
+        assert_ne!(real, labels, "fixture replace did not apply: {to}");
+        assert!(publishes_anything(&workflow_graph(&real)["t"]), "{to}");
+        let v = workflow_policy_violations(
+            &[f("t.yml", &real)],
+            &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+        );
+        assert!(
+            v.iter().any(|m| m.contains("classified NotPublishing")),
+            "{to}: {v:?}"
+        );
+    }
+    // A reusable workflow called via job-level `uses:` is code too.
+    let reusable = "jobs:\n  t:\n    name: no release here\n    uses: cycjimmy/semantic-release-action/.github/workflows/x.yml@v4\n";
+    assert!(publishes_anything(&workflow_graph(reusable)["t"]));
     // Exemptions need a reason and must still be true.
     let v = workflow_policy_violations(
         &[f("t.yml", prose)],
