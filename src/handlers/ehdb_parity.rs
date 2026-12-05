@@ -2634,15 +2634,27 @@ mod tests {
     /// noetl/ehdb#444 — an event the mirror still holds is pending, not missing.
     #[test]
     fn the_inflight_floor_narrows_the_clock_horizon() {
-        assert_eq!(combine_horizon(None, None), None, "no limit from either side");
+        assert_eq!(
+            combine_horizon(None, None),
+            None,
+            "no limit from either side"
+        );
         assert_eq!(combine_horizon(Some(100), None), Some(100));
         assert_eq!(
             combine_horizon(None, Some(50)),
             Some(49),
             "tolerance 0 (no clock horizon) must still hold back an in-flight event"
         );
-        assert_eq!(combine_horizon(Some(100), Some(50)), Some(49), "stricter wins");
-        assert_eq!(combine_horizon(Some(40), Some(50)), Some(40), "stricter wins");
+        assert_eq!(
+            combine_horizon(Some(100), Some(50)),
+            Some(49),
+            "stricter wins"
+        );
+        assert_eq!(
+            combine_horizon(Some(40), Some(50)),
+            Some(40),
+            "stricter wins"
+        );
     }
 
     /// The real comparator: an in-flight event older than the clock window is
@@ -2661,7 +2673,8 @@ mod tests {
             r.kinds()
         );
         // Once settled (no floor), the same gap is a real divergence.
-        let r = compare_cross_store_with_horizon(1, &auth, &tier, combine_horizon(Some(9_003), None));
+        let r =
+            compare_cross_store_with_horizon(1, &auth, &tier, combine_horizon(Some(9_003), None));
         assert!(r.kinds().contains(DivergenceKind::MissingEvent.as_str()));
     }
 
