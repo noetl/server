@@ -4,14 +4,31 @@
 //! workflows that no other test could reach. Every failure mode they cover is
 //! SILENT: nothing errors, nothing fails a build, and the wrong thing ships.
 
-/// Split release.yml into top-level jobs: a line at exactly 2 spaces of indent
-/// ending in `:` starts one. Returns `(job name, body)` pairs.
+/// Split release.yml into top-level jobs (see `jobs_of`).
 fn release_jobs() -> Vec<(String, String)> {
-    let wf = include_str!("../.github/workflows/release.yml");
+    let jobs = jobs_of(include_str!("../.github/workflows/release.yml"));
+    assert!(
+        jobs.len() >= 4,
+        "job extraction broke — found {} jobs, so these guards are not \
+         inspecting what they claim to",
+        jobs.len()
+    );
+    jobs
+}
+
+/// Split a workflow into top-level jobs: after the `jobs:` line, a line at
+/// exactly 2 spaces of indent ending in `:` starts one. Returns `(job name,
+/// body)` pairs.
+fn jobs_of(wf: &str) -> Vec<(String, String)> {
     let mut jobs: Vec<(String, String)> = Vec::new();
     let mut name = String::new();
     let mut body = String::new();
+    let mut in_jobs = false;
     for line in wf.lines() {
+        if !in_jobs {
+            in_jobs = line.trim_end() == "jobs:";
+            continue;
+        }
         let is_header = line.starts_with("  ")
             && !line.starts_with("   ")
             && line.trim_end().ends_with(':')
@@ -29,12 +46,6 @@ fn release_jobs() -> Vec<(String, String)> {
     if !name.is_empty() {
         jobs.push((name, body));
     }
-    assert!(
-        jobs.len() >= 4,
-        "job extraction broke — found {} jobs, so these guards are not \
-         inspecting what they claim to",
-        jobs.len()
-    );
     jobs
 }
 
@@ -1410,6 +1421,7 @@ fn verify_published_core_script_shape() {
         include_str!("../.github/workflows/release.yml"),
         include_str!("../.github/workflows/test.yml"),
         include_str!("../.github/workflows/semantic-release.yml"),
+        include_str!("../.github/workflows/assemble-multiarch-manifest.yml"),
     ] {
         for seam in [
             "NOETL_CRATES_INDEX_URL",
@@ -1824,6 +1836,29 @@ struct GraphJob {
     cond: Option<String>,
     /// The job re-serialized without comments, for publication detection.
     text: String,
+    /// The job's EXECUTABLE fields as CODE, one logical line each: every step's
+    /// `run:` (`code_lines`: shell comments and pure `echo`s dropped) and the
+    /// job's / steps' `uses:`. Labels (`name:`, `id:`), `env:`, `with:` and
+    /// `if:` are not code, so prose there never classifies a job.
+    code: String,
+}
+
+/// Collect the code of a job: job-level `uses:` (reusable workflow) plus each
+/// step's `uses:` and `run:`. Nothing else in a job executes.
+fn value_code(job: &serde_yaml::Value, out: &mut Vec<String>) {
+    let uses = |v: &serde_yaml::Value, out: &mut Vec<String>| {
+        if let Some(u) = v.get("uses").and_then(serde_yaml::Value::as_str) {
+            out.push(u.to_string());
+        }
+    };
+    uses(job, out);
+    let steps = job.get("steps").and_then(serde_yaml::Value::as_sequence);
+    for step in steps.into_iter().flatten() {
+        uses(step, out);
+        if let Some(r) = step.get("run").and_then(serde_yaml::Value::as_str) {
+            out.extend(code_lines(r));
+        }
+    }
 }
 
 /// Parse a workflow into its jobs (name -> needs / if / text).
@@ -1855,16 +1890,28 @@ fn workflow_graph(wf: &str) -> Graph {
             other => panic!("job `{name}` has an unsupported `if`: {other:?}"),
         });
         let text = serde_yaml::to_string(job).expect("re-serialize job");
-        out.insert(name, GraphJob { needs, cond, text });
+        let mut code = Vec::new();
+        value_code(job, &mut code);
+        let code = code.join("\n");
+        out.insert(
+            name,
+            GraphJob {
+                needs,
+                cond,
+                text,
+                code,
+            },
+        );
     }
     out
 }
 
 /// Does this job push a server image, a manifest / `latest` tag, or an Artifact
 /// Registry artifact? Detected from what it DOES, not from its name, so a new
-/// or renamed publishing job is covered without editing a list.
+/// or renamed publishing job is covered without editing a list. Judged on CODE
+/// only (comments and pure `echo`s dropped), like `PUBLISH_MARKERS`.
 fn publishes_server_artifact(job: &GraphJob) -> bool {
-    let t = &job.text;
+    let t = &job.code;
     [
         "docker/build-push-action",
         "imagetools create",
@@ -2179,4 +2226,699 @@ fn publication_gate_mutation_fixtures() {
     assert_eq!(r["d"], "skipped");
     let r = simulate(&g, &[("a", "success")], &[]);
     assert_eq!((r["b"].as_str(), r["d"].as_str()), ("success", "success"));
+}
+
+// ---------------------------------------------------------------------------
+// EVERY workflow under .github/workflows/ (noetl/server#620, option C).
+//
+// The graph guards above read release.yml only, and other workflows published
+// without the core gate (assemble-multiarch-manifest.yml moved <version> and
+// `latest` after only checking the arch tags exist). Every workflow file is
+// now classified in WORKFLOW_POLICY: a publishing workflow names its core-gate
+// job and each of its publishing jobs must wait for it; a non-publishing one
+// is checked to publish nothing; a knowingly ungated publisher is exempted
+// with a reason. A new or renamed workflow file that is not classified FAILS,
+// so the next publishing workflow cannot be added without a decision.
+// ---------------------------------------------------------------------------
+
+enum WorkflowPolicy {
+    /// Publishes; every publishing job must (transitively AND directly) need
+    /// `gate`, require its success in `if:`, and not run when it did not
+    /// succeed. The gate job runs ci/check-core-version.sh and
+    /// ci/verify-published-core.sh.
+    Gated { gate: &'static str },
+    /// Must publish nothing (asserted, so the classification cannot go stale).
+    NotPublishing { reason: &'static str },
+    /// Publishes WITHOUT the core gate, knowingly. Asserted to still publish,
+    /// so a stale exemption is noticed.
+    Exempt { reason: &'static str },
+}
+
+const WORKFLOW_POLICY: &[(&str, WorkflowPolicy)] = &[
+    (
+        "release.yml",
+        WorkflowPolicy::Gated {
+            gate: "publish-crate",
+        },
+    ),
+    (
+        "assemble-multiarch-manifest.yml",
+        WorkflowPolicy::Gated {
+            gate: "verify-core",
+        },
+    ),
+    (
+        "test.yml",
+        WorkflowPolicy::NotPublishing {
+            reason: "PR / main checks only: core-version check, build, test, clippy",
+        },
+    ),
+    (
+        "semantic-release.yml",
+        WorkflowPolicy::Exempt {
+            reason: "@semantic-release/github creates the public GitHub Release (and tag) \
+                     BEFORE it dispatches release.yml, so it cannot wait for publish-crate. \
+                     Moving that behind the gate (draft release published by release.yml's \
+                     github-release) is option A of noetl/server#620, an owner decision.",
+        },
+    ),
+];
+
+/// Publication markers judged on CODE only (comments and pure `echo`s
+/// dropped), on top of the server-artifact markers of
+/// `publishes_server_artifact`.
+const PUBLISH_MARKERS: [&str; 6] = [
+    "cargo publish",
+    "gh release",
+    "softprops/action-gh-release",
+    "semantic-release-action",
+    "npx semantic-release",
+    "docker manifest push",
+];
+
+/// Does this job publish anything: an image / manifest / tag / AR artifact, a
+/// crate, or a GitHub Release?
+fn publishes_anything(job: &GraphJob) -> bool {
+    publishes_server_artifact(job) || PUBLISH_MARKERS.iter().any(|m| job.code.contains(m))
+}
+
+/// Every job `job` needs, directly or transitively.
+fn transitive_needs(graph: &Graph, job: &str) -> std::collections::BTreeSet<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![job.to_string()];
+    while let Some(j) = stack.pop() {
+        for n in graph.get(&j).map(|g| g.needs.clone()).unwrap_or_default() {
+            if seen.insert(n.clone()) {
+                stack.push(n);
+            }
+        }
+    }
+    seen
+}
+
+/// What is wrong with a gated workflow (empty = OK): the gate job exists, runs
+/// both core checks, cannot be skipped or soft-failed; every OTHER publishing
+/// job needs it directly, requires `needs.<gate>.result == 'success'`, and does
+/// not run in a simulated run where the gate failed / was skipped / cancelled;
+/// and with the gate green every publishing job can run (the gate is not
+/// "never").
+fn gated_workflow_violations(wf: &str, gate: &str) -> Vec<String> {
+    let graph = workflow_graph(wf);
+    let Some(g) = graph.get(gate) else {
+        return vec![format!("no `{gate}` core-gate job")];
+    };
+    let mut v = Vec::new();
+    for script in ["ci/check-core-version.sh", "ci/verify-published-core.sh"] {
+        if !g.code.contains(script) {
+            v.push(format!("the gate job `{gate}` does not run {script}"));
+        }
+    }
+    if let Some(c) = &g.cond {
+        v.push(format!(
+            "the gate job `{gate}` has a job-level `if:` (`{c}`)"
+        ));
+    }
+    if g.text.contains("continue-on-error") {
+        v.push(format!("the gate job `{gate}` uses continue-on-error"));
+    }
+    let pubs: Vec<String> = graph
+        .iter()
+        .filter(|(n, j)| n.as_str() != gate && publishes_anything(j))
+        .map(|(n, _)| n.clone())
+        .collect();
+    if pubs.is_empty() {
+        v.push("no publishing job found; classify the workflow NotPublishing".to_string());
+    }
+    let result_check = format!("needs.{gate}.result == 'success'");
+    for p in &pubs {
+        if !transitive_needs(&graph, p).contains(gate) {
+            v.push(format!(
+                "`{p}` publishes but does not (transitively) need {gate}"
+            ));
+        }
+        let job = &graph[p];
+        if !job.needs.iter().any(|n| n == gate) {
+            v.push(format!("`{p}` does not list {gate} in its own `needs`"));
+        }
+        if !job.cond.as_deref().unwrap_or("").contains(&result_check) {
+            v.push(format!("`{p}`'s `if:` lacks `{result_check}`"));
+        }
+    }
+    let mut ran_somewhere = std::collections::BTreeSet::new();
+    for src in AR_SOURCES {
+        for gate_r in ["failure", "skipped", "cancelled"] {
+            let ran = simulate(&graph, &[(gate, gate_r)], &publish_ctx(src));
+            for p in &pubs {
+                if ran[p] == "success" {
+                    v.push(format!(
+                        "`{p}` publishes although {gate} is {gate_r} (SERVER_AR_SOURCE='{src}')"
+                    ));
+                }
+            }
+        }
+        let ran = simulate(&graph, &[(gate, "success")], &publish_ctx(src));
+        ran_somewhere.extend(pubs.iter().filter(|p| ran[*p] == "success").cloned());
+    }
+    for p in &pubs {
+        if !ran_somewhere.contains(p) {
+            v.push(format!("`{p}` never runs even with {gate} green"));
+        }
+    }
+    v
+}
+
+/// Classify every workflow file against `policy`. Empty = every file is
+/// classified, every entry names an existing file, and each file satisfies its
+/// classification.
+fn workflow_policy_violations(
+    files: &[(String, String)],
+    policy: &[(&str, WorkflowPolicy)],
+) -> Vec<String> {
+    let mut v = Vec::new();
+    for (name, _) in policy {
+        if !files.iter().any(|(f, _)| f == name) {
+            v.push(format!(
+                "WORKFLOW_POLICY lists `{name}`, which is not in .github/workflows/"
+            ));
+        }
+    }
+    for (file, wf) in files {
+        let Some((_, p)) = policy.iter().find(|(n, _)| n == file) else {
+            v.push(format!(
+                "`{file}` is not classified in WORKFLOW_POLICY: name its core-gate job, \
+                 or classify it NotPublishing / Exempt with a reason"
+            ));
+            continue;
+        };
+        let pubs: Vec<String> = workflow_graph(wf)
+            .iter()
+            .filter(|(_, j)| publishes_anything(j))
+            .map(|(n, _)| n.clone())
+            .collect();
+        match p {
+            WorkflowPolicy::Gated { gate } => v.extend(
+                gated_workflow_violations(wf, gate)
+                    .into_iter()
+                    .map(|m| format!("{file}: {m}")),
+            ),
+            WorkflowPolicy::NotPublishing { reason } => {
+                if reason.trim().is_empty() {
+                    v.push(format!("{file}: NotPublishing without a reason"));
+                }
+                if !pubs.is_empty() {
+                    v.push(format!(
+                        "{file}: classified NotPublishing but these jobs publish: {pubs:?}"
+                    ));
+                }
+            }
+            WorkflowPolicy::Exempt { reason } => {
+                if reason.trim().is_empty() {
+                    v.push(format!("{file}: Exempt without a reason"));
+                }
+                if pubs.is_empty() {
+                    v.push(format!(
+                        "{file}: Exempt but publishes nothing any more; reclassify it NotPublishing"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// The workflow files on disk, `(file name, content)`, sorted.
+fn workflow_files() -> Vec<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut files: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .expect("read .github/workflows")
+        .map(|e| e.expect("workflow dir entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "yml" || x == "yaml"))
+        .map(|p| {
+            let name = p
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .to_string();
+            let content = std::fs::read_to_string(&p).expect("read workflow");
+            (name, content)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// ⚠ #620 (C), on the REAL workflows: every file under .github/workflows/ is
+/// classified, and every publication in a gated workflow waits for its core
+/// gate.
+#[test]
+fn every_workflow_is_classified_and_publications_wait_for_the_core_gate() {
+    let files = workflow_files();
+    for want in [
+        "release.yml",
+        "assemble-multiarch-manifest.yml",
+        "test.yml",
+        "semantic-release.yml",
+    ] {
+        assert!(
+            files.iter().any(|(f, _)| f == want),
+            "`{want}` not found in .github/workflows/ (found {:?}); the guard is not \
+             reading what it claims to",
+            files.iter().map(|(f, _)| f).collect::<Vec<_>>()
+        );
+    }
+    let bad = workflow_policy_violations(&files, WORKFLOW_POLICY);
+    assert!(
+        bad.is_empty(),
+        "a workflow publishes without the core gate, or is unclassified: {bad:?}"
+    );
+
+    // The detector sees exactly the known publication jobs (not vacuous, not
+    // too broad: verify-version / test / the read-only gate are not publishers).
+    let pubs_of = |f: &str| -> Vec<String> {
+        let wf = &files.iter().find(|(n, _)| n == f).expect("workflow").1;
+        workflow_graph(wf)
+            .iter()
+            .filter(|(_, j)| publishes_anything(j))
+            .map(|(n, _)| n.clone())
+            .collect()
+    };
+    assert_eq!(
+        pubs_of("release.yml"),
+        [
+            "github-release",
+            "publish-ar",
+            "publish-ar-cloudbuild",
+            "publish-crate",
+            "publish-image",
+            "publish-manifest"
+        ]
+    );
+    assert_eq!(pubs_of("assemble-multiarch-manifest.yml"), ["assemble"]);
+    assert_eq!(pubs_of("semantic-release.yml"), ["release"]);
+    assert!(pubs_of("test.yml").is_empty());
+}
+
+/// Negative fixtures: synthetic workflows that publish without the gate, and
+/// classification mistakes, are caught; prose is not mistaken for publishing.
+#[test]
+fn workflow_policy_fixtures() {
+    const GATE: &str = "  verify-core:\n    runs-on: x\n    steps:\n      - run: bash ci/check-core-version.sh\n      - run: bash ci/verify-published-core.sh \"${VER}\"\n";
+    let wf = |jobs: &str| format!("on: workflow_dispatch\njobs:\n{GATE}{jobs}");
+    let expect = |label: &str, w: &str, needle: &str| {
+        let v = gated_workflow_violations(w, "verify-core");
+        assert!(
+            v.iter().any(|m| m.contains(needle)),
+            "`{label}` not caught (want `{needle}`); got {v:?}"
+        );
+    };
+
+    let good = wf("  push:\n    needs: [verify-core]\n    if: ${{ needs.verify-core.result == 'success' }}\n    runs-on: x\n    steps:\n      - run: docker push ghcr.io/noetl/server:1\n");
+    assert!(
+        gated_workflow_violations(&good, "verify-core").is_empty(),
+        "{:?}",
+        gated_workflow_violations(&good, "verify-core")
+    );
+
+    // 1. Publishes with no edge to the gate at all (the pre-#620 manifest shape).
+    let ungated = wf("  push:\n    runs-on: x\n    steps:\n      - run: docker buildx imagetools create -t ghcr.io/noetl/server:latest a b\n");
+    expect(
+        "ungated",
+        &ungated,
+        "`push` publishes but does not (transitively) need verify-core",
+    );
+    expect(
+        "ungated",
+        &ungated,
+        "`push` publishes although verify-core is failure",
+    );
+
+    // 2. A GitHub Release under always() with no result check.
+    let always = wf("  rel:\n    needs: verify-core\n    if: ${{ always() }}\n    runs-on: x\n    steps:\n      - run: gh release create v1\n");
+    expect(
+        "always()",
+        &always,
+        "`rel`'s `if:` lacks `needs.verify-core.result == 'success'`",
+    );
+    expect(
+        "always()",
+        &always,
+        "`rel` publishes although verify-core is skipped",
+    );
+
+    // 3. Only a transitive edge: one always() upstream would open it.
+    let transitive = wf("  mid:\n    needs: verify-core\n    runs-on: x\n    steps:\n      - run: true\n  pub:\n    needs: mid\n    if: ${{ needs.verify-core.result == 'success' }}\n    runs-on: x\n    steps:\n      - run: cargo publish -p noetl-orchestrate-core\n");
+    expect(
+        "transitive",
+        &transitive,
+        "`pub` does not list verify-core in its own `needs`",
+    );
+
+    // 4. The gate itself weakened: missing, no content check, skippable, soft.
+    let publisher = "  push:\n    needs: [verify-core]\n    if: ${{ needs.verify-core.result == 'success' }}\n    runs-on: x\n    steps:\n      - uses: softprops/action-gh-release@v2\n";
+    expect(
+        "no gate",
+        &format!("jobs:\n{publisher}"),
+        "no `verify-core` core-gate job",
+    );
+    let no_verify = wf(publisher).replace(
+        "      - run: bash ci/verify-published-core.sh \"${VER}\"\n",
+        "      - run: echo \"ci/verify-published-core.sh skipped\"\n",
+    );
+    expect(
+        "echoed verify",
+        &no_verify,
+        "does not run ci/verify-published-core.sh",
+    );
+    let gated_gate = wf(publisher).replace(
+        "  verify-core:\n    runs-on: x\n",
+        "  verify-core:\n    if: ${{ vars.CORE_GATE != 'off' }}\n    runs-on: x\n",
+    );
+    expect("gate with if", &gated_gate, "has a job-level `if:`");
+    let soft = wf(publisher).replace(
+        "      - run: bash ci/verify-published-core.sh",
+        "      - continue-on-error: true\n        run: bash ci/verify-published-core.sh",
+    );
+    expect("soft gate", &soft, "uses continue-on-error");
+
+    // 5. A publisher that can never run is caught by the positive control.
+    let never = wf("  push:\n    needs: [verify-core]\n    if: ${{ needs.verify-core.result == 'success' && vars.NEVER == 'x' }}\n    runs-on: x\n    steps:\n      - run: docker push ghcr.io/noetl/server:1\n");
+    expect(
+        "never",
+        &never,
+        "`push` never runs even with verify-core green",
+    );
+
+    // Classification.
+    let f = |n: &str, c: &str| (n.to_string(), c.to_string());
+    let v = workflow_policy_violations(&[f("new.yml", &good)], &[]);
+    assert!(
+        v.iter().any(|m| m.contains("`new.yml` is not classified")),
+        "{v:?}"
+    );
+    let v = workflow_policy_violations(
+        &[],
+        &[(
+            "gone.yml",
+            WorkflowPolicy::Gated {
+                gate: "verify-core",
+            },
+        )],
+    );
+    assert!(v.iter().any(|m| m.contains("`gone.yml`")), "{v:?}");
+    let v = workflow_policy_violations(
+        &[f("x.yml", &ungated)],
+        &[(
+            "x.yml",
+            WorkflowPolicy::Gated {
+                gate: "verify-core",
+            },
+        )],
+    );
+    assert!(
+        v.iter().any(|m| m.starts_with("x.yml: `push` publishes")),
+        "{v:?}"
+    );
+    // A "checks only" workflow that grows a release step.
+    let sneaky = "jobs:\n  t:\n    runs-on: x\n    steps:\n      - run: cargo test\n      - uses: softprops/action-gh-release@v2\n";
+    let v = workflow_policy_violations(
+        &[f("t.yml", sneaky)],
+        &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+    );
+    assert!(
+        v.iter().any(|m| m.contains("classified NotPublishing")),
+        "{v:?}"
+    );
+    // Prose is not publishing: an echo and a shell comment that mention it.
+    let prose = "jobs:\n  t:\n    runs-on: x\n    steps:\n      - run: echo \"gh release comes from release.yml\"\n      - run: |\n          # cargo publish is release.yml's job\n          cargo test\n";
+    let v = workflow_policy_violations(
+        &[f("t.yml", prose)],
+        &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+    );
+    assert!(v.is_empty(), "{v:?}");
+    // Same for a server-artifact marker: an echoed `docker push` is prose...
+    let echoed_push = "jobs:\n  t:\n    runs-on: x\n    steps:\n      - run: echo \"docker push ghcr.io/noetl/server:1 happens in release.yml\"\n";
+    let v = workflow_policy_violations(
+        &[f("t.yml", echoed_push)],
+        &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+    );
+    assert!(v.is_empty(), "{v:?}");
+    // ...while a real `docker push` in a run: step still publishes.
+    let real_push = echoed_push.replace(
+        "      - run: echo \"docker push ghcr.io/noetl/server:1 happens in release.yml\"\n",
+        "      - run: docker push ghcr.io/noetl/server:1\n",
+    );
+    assert_ne!(real_push, echoed_push, "fixture replace did not apply");
+    let v = workflow_policy_violations(
+        &[f("t.yml", &real_push)],
+        &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+    );
+    assert!(
+        v.iter().any(|m| m.contains("classified NotPublishing")),
+        "{v:?}"
+    );
+    // Labels and config are not code: markers in job/step `name:`, `id:`,
+    // `env:` and `with:` values do not make a job a publisher...
+    let labels = "jobs:\n  t:\n    name: Verify docker push is disabled\n    runs-on: x\n    env:\n      NOTE: gh release and cargo publish live in release.yml\n    steps:\n      - name: Verify docker push is disabled\n        id: no-docker-push\n        uses: actions/checkout@v4\n        with:\n          ref: ghcr.io/noetl/server:latest\n      - name: gcloud builds submit is not used here\n        run: cargo test\n";
+    let g = workflow_graph(labels);
+    assert!(!publishes_anything(&g["t"]), "code: {:?}", g["t"].code);
+    let v = workflow_policy_violations(
+        &[f("t.yml", labels)],
+        &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+    );
+    assert!(v.is_empty(), "{v:?}");
+    // ...while a real `run:` or `uses:` publisher under the same labels is.
+    for (from, to) in [
+        (
+            "        run: cargo test\n",
+            "        run: docker push ghcr.io/noetl/server:1\n",
+        ),
+        (
+            "        run: cargo test\n",
+            "        run: cargo publish -p noetl-orchestrate-core\n",
+        ),
+        (
+            "        uses: actions/checkout@v4\n",
+            "        uses: docker/build-push-action@v5\n",
+        ),
+        (
+            "        uses: actions/checkout@v4\n",
+            "        uses: softprops/action-gh-release@v2\n",
+        ),
+    ] {
+        let real = labels.replace(from, to);
+        assert_ne!(real, labels, "fixture replace did not apply: {to}");
+        assert!(publishes_anything(&workflow_graph(&real)["t"]), "{to}");
+        let v = workflow_policy_violations(
+            &[f("t.yml", &real)],
+            &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+        );
+        assert!(
+            v.iter().any(|m| m.contains("classified NotPublishing")),
+            "{to}: {v:?}"
+        );
+    }
+    // A reusable workflow called via job-level `uses:` is code too.
+    let reusable = "jobs:\n  t:\n    name: no release here\n    uses: cycjimmy/semantic-release-action/.github/workflows/x.yml@v4\n";
+    assert!(publishes_anything(&workflow_graph(reusable)["t"]));
+    // Exemptions need a reason and must still be true.
+    let v = workflow_policy_violations(
+        &[f("t.yml", prose)],
+        &[("t.yml", WorkflowPolicy::Exempt { reason: " " })],
+    );
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+/// What is wrong with assemble-multiarch-manifest.yml's core gate (empty =
+/// OK): `verify-core` checks out the RELEASE TAG with full history, runs
+/// ci/check-core-version.sh, looks the core version up (yanked or absent =>
+/// fail), then runs ci/verify-published-core.sh on that exact version, all
+/// from the tag's tree, ungated, never soft-failed, with no secrets; and
+/// `assemble` publishes the version the gate verified.
+fn assemble_gate_violations(wf: &str) -> Vec<String> {
+    let jobs = jobs_of(wf);
+    let job = |n: &str| jobs.iter().find(|(j, _)| j == n).map(|(_, b)| b.clone());
+    let (Some(gate), Some(asm)) = (job("verify-core"), job("assemble")) else {
+        return vec!["no `verify-core` / `assemble` job".to_string()];
+    };
+    let mut v = Vec::new();
+    let steps = steps_of(&gate);
+    let in_tag = |s: &str| {
+        s.lines()
+            .any(|l| l.trim() == "working-directory: release-src")
+    };
+    let checkout = steps.iter().position(|s| {
+        let l: Vec<&str> = s.lines().map(str::trim).collect();
+        l.contains(&"uses: actions/checkout@v4")
+            && l.contains(&"ref: refs/tags/${{ steps.v.outputs.tag }}")
+            && l.contains(&"path: release-src")
+            && l.contains(&"fetch-depth: 0")
+    });
+    let check = steps.iter().position(|s| {
+        in_tag(s)
+            && code_lines(s)
+                .iter()
+                .any(|l| l == r#"run: bash "${GITHUB_WORKSPACE}/gate/ci/check-core-version.sh""#)
+    });
+    let lookup = steps.iter().position(|s| has_id(s, "core") && in_tag(s));
+    let verify = steps.iter().position(|s| {
+        in_tag(s)
+            && s.contains("VER: ${{ steps.core.outputs.version }}")
+            && code_lines(s).iter().any(|l| {
+                l == r#"run: bash "${GITHUB_WORKSPACE}/gate/ci/verify-published-core.sh" "${VER}""#
+            })
+    });
+    match (checkout, check, lookup, verify) {
+        (Some(a), Some(b), Some(c), Some(d)) if a < b && b < c && c < d => {}
+        other => v.push(format!(
+            "verify-core must checkout the release tag, then run check-core-version, \
+             then the `id: core` lookup, then verify-published-core on that version, \
+             all in release-src (positions {other:?})"
+        )),
+    }
+    for i in [check, lookup, verify].into_iter().flatten() {
+        if let Some(c) = step_if(steps[i]) {
+            v.push(format!("a verify-core check is gated: `{c}`"));
+        }
+    }
+    if let Some(i) = lookup {
+        v.extend(index_read_violations(steps[i]));
+        // Absent must FAIL: this workflow never publishes the core.
+        let raw: Vec<&str> = steps[i]
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let absent_fails = raw
+            .iter()
+            .position(|l| *l == r#"if [[ "${STATE}" == "live" ]]; then"#)
+            .and_then(|s| {
+                let branch: Vec<&str> = raw[s + 1..]
+                    .iter()
+                    .copied()
+                    .take_while(|l| *l != "fi")
+                    .collect();
+                let e = branch.iter().position(|l| *l == "else")?;
+                Some(
+                    branch[e + 1..].contains(&"exit 1")
+                        && !branch.iter().any(|l| l.contains("exit 0")),
+                )
+            })
+            .unwrap_or(false);
+        if !absent_fails {
+            v.push("the lookup does not fail when the core version is not live".to_string());
+        }
+    }
+    if gate.contains("continue-on-error") {
+        v.push("verify-core uses continue-on-error".to_string());
+    }
+    if gate.contains("secrets.") {
+        v.push("verify-core reads a secret".to_string());
+    }
+    if !gate.contains("version: ${{ steps.v.outputs.version }}")
+        || !asm.contains("VERSION: ${{ needs.verify-core.outputs.version }}")
+        || asm.contains("inputs.version")
+    {
+        v.push("assemble does not publish the version verify-core checked".to_string());
+    }
+    v
+}
+
+/// ⚠ #620 (B): the manifest publish proves the release tag's core is on
+/// crates.io and matches, the same way release.yml's publish-crate does.
+#[test]
+fn assemble_manifest_waits_for_a_verified_core() {
+    let wf = include_str!("../.github/workflows/assemble-multiarch-manifest.yml");
+    let bad = assemble_gate_violations(wf);
+    assert!(bad.is_empty(), "assemble-multiarch-manifest.yml: {bad:?}");
+    let bad = gated_workflow_violations(wf, "verify-core");
+    assert!(bad.is_empty(), "assemble-multiarch-manifest.yml: {bad:?}");
+    // The workflow_dispatch inputs keep working.
+    for want in [
+        "      version:\n",
+        "      move_latest:\n",
+        "MOVE_LATEST: ${{ inputs.move_latest }}",
+    ] {
+        assert!(wf.contains(want), "lost `{want}`");
+    }
+
+    let mutate = |from: &str, to: &str| -> String {
+        assert_eq!(
+            wf.matches(from).count(),
+            1,
+            "fixture anchor drifted: `{from}`"
+        );
+        wf.replace(from, to)
+    };
+    let caught_gate = |label: &str, m: &str| {
+        assert!(
+            !assemble_gate_violations(m).is_empty(),
+            "assemble mutation `{label}` not caught"
+        );
+    };
+    let caught_graph = |label: &str, m: &str, needle: &str| {
+        let v = gated_workflow_violations(m, "verify-core");
+        assert!(
+            v.iter().any(|x| x.contains(needle)),
+            "assemble mutation `{label}` not caught (want `{needle}`): {v:?}"
+        );
+    };
+    // The pre-#620 shape: assemble needs nothing.
+    let m = mutate(
+        "    needs: [verify-core]\n    if: ${{ needs.verify-core.result == 'success' }}\n",
+        "",
+    );
+    caught_graph(
+        "ungated",
+        &m,
+        "`assemble` publishes but does not (transitively) need verify-core",
+    );
+    // always() without the result check.
+    let m = mutate(
+        "    if: ${{ needs.verify-core.result == 'success' }}\n",
+        "    if: ${{ always() }}\n",
+    );
+    caught_graph(
+        "always()",
+        &m,
+        "`assemble` publishes although verify-core is failure",
+    );
+    // Content check swallowed, or replaced by a presence-only echo.
+    let verify_run = r#"run: bash "${GITHUB_WORKSPACE}/gate/ci/verify-published-core.sh" "${VER}""#;
+    caught_gate(
+        "|| true",
+        &mutate(verify_run, &format!("{verify_run} || true")),
+    );
+    caught_gate(
+        "echo",
+        &mutate(verify_run, r#"run: echo "already on crates.io""#),
+    );
+    // Checks run against the workflow ref instead of the release tag.
+    caught_gate(
+        "no tag ref",
+        &mutate("          ref: refs/tags/${{ steps.v.outputs.tag }}\n", ""),
+    );
+    // An absent core accepted.
+    caught_gate(
+        "absent ok",
+        &mutate(
+            "          else\n            echo \"::error::noetl-orchestrate-core ${VER} is not on crates.io. Run release.yml for this version (its publish-crate job publishes the core) before assembling the manifest.\"\n            exit 1\n",
+            "",
+        ),
+    );
+    // Publishing the raw input rather than the verified version.
+    caught_gate(
+        "raw input",
+        &mutate(
+            "VERSION: ${{ needs.verify-core.outputs.version }}",
+            "VERSION: ${{ inputs.version }}",
+        ),
+    );
+    // A soft-failing core check.
+    caught_gate(
+        "continue-on-error",
+        &mutate(
+            "      - name: Verify the published noetl-orchestrate-core is the release tag's source\n",
+            "      - name: Verify the published noetl-orchestrate-core is the release tag's source\n        continue-on-error: true\n",
+        ),
+    );
 }
