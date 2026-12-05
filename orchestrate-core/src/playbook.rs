@@ -212,16 +212,37 @@ where
     check_gate(kind, effective_gates()).map_err(serde::de::Error::custom)
 }
 
-#[cfg(test)]
 thread_local! {
-    /// Test-only per-thread override of the process gates, so the deserialisation path
-    /// can be exercised with a gate open without touching the process environment.
-    static TEST_GATES: std::cell::Cell<Option<ToolKindGates>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override of the process gates, set only for the duration of a
+    /// [`GateScope`]. This is how [`crate::parse::parse_playbook_with`] applies
+    /// caller-chosen gates (the CLI opens `mcp`/`agent` for local runs) without
+    /// touching the process environment or the server's process-wide gates.
+    static GATE_OVERRIDE: std::cell::Cell<Option<ToolKindGates>> = const { std::cell::Cell::new(None) };
 }
 
-fn effective_gates() -> ToolKindGates {
-    #[cfg(test)]
-    if let Some(g) = TEST_GATES.with(|c| c.get()) {
+/// RAII guard: while alive, `tool.kind` deserialisation on this thread uses the
+/// given gates instead of [`ToolKindGates::current`]. Restores the previous
+/// override on drop (so scopes nest, and a panic inside the scope cannot leak an
+/// open gate into the next parse on the same thread).
+pub(crate) struct GateScope {
+    previous: Option<ToolKindGates>,
+}
+
+impl GateScope {
+    pub(crate) fn enter(gates: ToolKindGates) -> Self {
+        let previous = GATE_OVERRIDE.with(|c| c.replace(Some(gates)));
+        GateScope { previous }
+    }
+}
+
+impl Drop for GateScope {
+    fn drop(&mut self) {
+        GATE_OVERRIDE.with(|c| c.set(self.previous));
+    }
+}
+
+pub(crate) fn effective_gates() -> ToolKindGates {
+    if let Some(g) = GATE_OVERRIDE.with(|c| c.get()) {
         return g;
     }
     ToolKindGates::current()
@@ -2424,10 +2445,8 @@ mod tool_kind_tests {
 
     /// Run `f` with this thread's gates overridden.
     fn with_gates<T>(g: ToolKindGates, f: impl FnOnce() -> T) -> T {
-        TEST_GATES.with(|c| c.set(Some(g)));
-        let out = f();
-        TEST_GATES.with(|c| c.set(None));
-        out
+        let _scope = GateScope::enter(g);
+        f()
     }
 
     /// With the `mcp` gate open, the MCP step shape used by the live ops agent

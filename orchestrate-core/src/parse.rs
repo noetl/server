@@ -1,0 +1,1866 @@
+//! The playbook parser and validator: the single source of truth for "is this
+//! a valid `noetl.io/v2` playbook?".
+//!
+//! Moved here from the server's `src/playbook/parser.rs` so the server, the CLI
+//! (`noetl dsl validate`, local runs) and the wasm32 plug-ins all accept the
+//! same language from one implementation. The server keeps a thin wrapper that
+//! maps [`ParseError`] onto its `AppError`, with identical messages.
+//!
+//! Pure: no filesystem, no environment reads beyond the process-wide tool-kind
+//! gates (which callers can override per parse with [`ParseOptions::with_gates`]),
+//! so it builds for `wasm32-unknown-unknown`.
+//!
+//! What [`parse_playbook_with`] does, in order:
+//!
+//! 1. YAML syntax check.
+//! 2. Rejects step-level `case:` blocks (the canonical format uses `step.when` and
+//!    `next[].when`/`next.arcs[].when`).
+//! 3. Collects **warnings** (only when [`ParseOptions::collect_warnings`] is
+//!    set; [`parse_playbook`], the server's execute path, never walks for them) for keys the grammar does not know (every closed
+//!    authoring struct, including `tool.eval` entries) and for fields it parses
+//!    but no runtime reads (step `vars`, router-arc `args`, list-form
+//!    `next[].set`, top-level `vars`, `step.spec.timeout`/`on_error`,
+//!    `loop.spec.max_in_flight`, the advisory `loop.spec.frame` fields,
+//!    `workbook[].sink`, `tool.eval`). Warnings never fail a parse.
+//! 4. Deserialises into [`Playbook`] under the effective tool-kind gates.
+//! 5. Resolves `tool.kind: workbook` references into inline tool specs.
+//! 6. Runs [`validate_playbook`] (apiVersion, kind, `start` step, unique names,
+//!    tool/eval/loop/next checks).
+
+use std::collections::{HashMap, HashSet};
+
+use serde::Serialize;
+
+use crate::playbook::{
+    EvalEntry, GateScope, Loop, LoopMode, NextSpec, PipelineItem, Playbook, ToolDefinition,
+    ToolKind, ToolKindGates, ToolSpec,
+};
+
+/// Why a playbook was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParseError {
+    /// The document is not YAML, or does not deserialise into the grammar.
+    #[error("Parse error: {0}")]
+    Parse(String),
+    /// The document deserialises but breaks a semantic rule.
+    #[error("Validation error: {0}")]
+    Validation(String),
+}
+
+impl ParseError {
+    /// The message without the `Parse error:` / `Validation error:` prefix.
+    pub fn message(&self) -> &str {
+        match self {
+            ParseError::Parse(m) | ParseError::Validation(m) => m,
+        }
+    }
+}
+
+/// Result alias for this module.
+pub type ParseResult<T> = Result<T, ParseError>;
+
+/// Options for [`parse_playbook_with`].
+///
+/// `#[non_exhaustive]`: build it with [`ParseOptions::default`] and the `with_*`
+/// methods so new options do not break callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParseOptions {
+    /// Tool-kind gates for this parse. `None` = the process-wide gates
+    /// ([`ToolKindGates::current`]), which is what the server uses.
+    pub gates: Option<ToolKindGates>,
+    /// Walk the document for [`ParseWarning`]s. Default `true`. With `false`,
+    /// [`ParsedPlaybook::warnings`] is empty and no warning work is done.
+    pub collect_warnings: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        ParseOptions {
+            gates: None,
+            collect_warnings: true,
+        }
+    }
+}
+
+impl ParseOptions {
+    /// Skip the warning walk (the result's `warnings` is empty).
+    pub fn without_warnings(mut self) -> Self {
+        self.collect_warnings = false;
+        self
+    }
+
+    /// Parse under these gates instead of the process-wide ones. Scoped to the
+    /// parse call on the current thread; nothing global changes.
+    pub fn with_gates(mut self, gates: ToolKindGates) -> Self {
+        self.gates = Some(gates);
+        self
+    }
+}
+
+/// A non-fatal finding: the playbook parses, but something in it has no effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ParseWarning {
+    /// Stable rule id: [`RULE_UNKNOWN_KEY`] or [`RULE_IGNORED_FIELD`].
+    pub rule: &'static str,
+    /// Human-readable explanation, including what to write instead when known.
+    pub message: String,
+    /// The step the finding is on, when it is inside `workflow:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// Dotted path to the key, e.g. `workflow[2].next.arcs[0].args`.
+    pub path: String,
+}
+
+/// A key the grammar does not define. It is dropped by the parser.
+pub const RULE_UNKNOWN_KEY: &str = "unknown_key";
+/// A key the grammar accepts but the engine does not act on.
+pub const RULE_IGNORED_FIELD: &str = "ignored_field";
+
+/// A successfully parsed playbook plus its warnings.
+#[derive(Debug, Clone)]
+pub struct ParsedPlaybook {
+    pub playbook: Playbook,
+    pub warnings: Vec<ParseWarning>,
+}
+
+/// Parse and validate a playbook under the process-wide gates. This is exactly
+/// what the server runs at execute time, so it does no warning work at all (no
+/// walk, no allocation); use [`parse_playbook_with`] to get warnings.
+pub fn parse_playbook(yaml_content: &str) -> ParseResult<Playbook> {
+    parse_inner(yaml_content, None, false).map(|p| p.playbook)
+}
+
+/// Parse and validate a playbook with explicit options. Warnings are collected
+/// unless [`ParseOptions::without_warnings`] was set.
+pub fn parse_playbook_with(yaml_content: &str, opts: &ParseOptions) -> ParseResult<ParsedPlaybook> {
+    parse_inner(yaml_content, opts.gates, opts.collect_warnings)
+}
+
+fn parse_inner(
+    yaml_content: &str,
+    gates: Option<ToolKindGates>,
+    collect_warnings: bool,
+) -> ParseResult<ParsedPlaybook> {
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(yaml_content).map_err(|e| ParseError::Parse(e.to_string()))?;
+
+    validate_no_case_blocks(&value)?;
+    let warnings = if collect_warnings {
+        playbook_warnings(&value)
+    } else {
+        Vec::new()
+    };
+
+    // Deserialise from the text (not the Value) so serde errors keep their
+    // line/column, exactly as before the move.
+    let mut playbook: Playbook = {
+        let _scope = gates.map(GateScope::enter);
+        serde_yaml::from_str(yaml_content).map_err(|e| ParseError::Parse(e.to_string()))?
+    };
+
+    // Resolve `tool.kind: workbook` references before validation: any step
+    // whose tool kind is `workbook` is rewritten in place to the inline action
+    // from the top-level `workbook:` list, so validation, command building and
+    // dispatch only ever see regular tool specs (noetl/ai-meta#59).
+    resolve_workbook_references(&mut playbook)?;
+
+    validate_playbook(&playbook)?;
+
+    Ok(ParsedPlaybook { playbook, warnings })
+}
+
+/// Substitute every `tool.kind: workbook` reference with the resolved inline
+/// action from `playbook.workbook`.
+///
+/// ```yaml
+/// tool:
+///   kind: workbook
+///   name: compute_flag    # action label in playbook.workbook[]
+///   input: { ... }        # overrides the workbook task's `input:` defaults
+/// ```
+///
+/// After substitution the step's tool is the workbook task's tool spec with
+/// `input` keys merged (step input wins over workbook input defaults).
+fn resolve_workbook_references(playbook: &mut Playbook) -> ParseResult<()> {
+    let workbook_index: HashMap<String, ToolSpec> = playbook
+        .workbook
+        .as_ref()
+        .map(|tasks| {
+            tasks
+                .iter()
+                .map(|t| (t.name.clone(), t.tool.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for step in playbook.workflow.iter_mut() {
+        let ToolDefinition::Single(spec) = &mut step.tool else {
+            continue;
+        };
+        if spec.kind != ToolKind::Workbook {
+            continue;
+        }
+
+        // The action label rides the flattened `extra` map (`name:` next to
+        // `kind: workbook`); ToolSpec has no dedicated slot for it.
+        let action_name = spec
+            .extra
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                ParseError::Validation(format!(
+                    "Step '{}': tool.kind=workbook requires a 'name' field referencing a workbook action",
+                    step.step
+                ))
+            })?;
+
+        let resolved_tool = workbook_index.get(&action_name).cloned().ok_or_else(|| {
+            ParseError::Validation(format!(
+                "Step '{}': workbook action '{}' not found in playbook.workbook[] \
+                 (available: [{}])",
+                step.step,
+                action_name,
+                workbook_index
+                    .keys()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?;
+
+        // Merge the step's input (aliased into `args`) over the workbook
+        // task's defaults; if either side is not an object, the step input
+        // replaces wholesale.
+        let merged_args = match (&resolved_tool.args, &spec.args) {
+            (Some(serde_json::Value::Object(base)), Some(serde_json::Value::Object(over))) => {
+                let mut merged = base.clone();
+                for (k, v) in over {
+                    merged.insert(k.clone(), v.clone());
+                }
+                Some(serde_json::Value::Object(merged))
+            }
+            (_, Some(step_input)) => Some(step_input.clone()),
+            (base, None) => base.clone(),
+        };
+
+        let mut substituted = resolved_tool;
+        substituted.args = merged_args;
+        step.tool = ToolDefinition::Single(Box::new(substituted));
+    }
+
+    Ok(())
+}
+
+/// Reject step-level `case:` blocks.
+fn validate_no_case_blocks(value: &serde_yaml::Value) -> ParseResult<()> {
+    if let Some(workflow) = value.get("workflow").and_then(|w| w.as_sequence()) {
+        for (idx, step) in workflow.iter().enumerate() {
+            if step.get("case").is_some() {
+                let fallback = format!("workflow[{}]", idx);
+                let step_name = step
+                    .get("step")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or(&fallback);
+
+                return Err(ParseError::Validation(format!(
+                    "Step '{}': 'case' blocks are not allowed in canonical format. \
+                     Use 'step.when' for enable guards and 'next[].when' for conditional routing. \
+                     For pipelines, use 'tool: [- label: {{kind: ...}}]' directly on the step.",
+                    step_name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a parsed playbook (semantic rules only).
+pub fn validate_playbook(playbook: &Playbook) -> ParseResult<()> {
+    if playbook.api_version != crate::dsl::API_VERSION {
+        return Err(ParseError::Validation(format!(
+            "Unsupported API version: {}. Expected {}",
+            playbook.api_version,
+            crate::dsl::API_VERSION
+        )));
+    }
+
+    if playbook.kind != crate::dsl::PLAYBOOK_KIND {
+        return Err(ParseError::Validation(format!(
+            "Invalid kind: {}. Expected {}",
+            playbook.kind,
+            crate::dsl::PLAYBOOK_KIND
+        )));
+    }
+
+    if !playbook.has_start_step() {
+        return Err(ParseError::Validation(
+            "Workflow must have a step named 'start'".to_string(),
+        ));
+    }
+
+    let mut seen_steps = HashSet::new();
+    for step in &playbook.workflow {
+        if !seen_steps.insert(&step.step) {
+            return Err(ParseError::Validation(format!(
+                "Duplicate step name: {}",
+                step.step
+            )));
+        }
+    }
+
+    let step_names: HashSet<&str> = playbook.workflow.iter().map(|s| s.step.as_str()).collect();
+
+    for step in &playbook.workflow {
+        validate_tool_definition(&step.tool, &step.step)?;
+
+        if let Some(ref loop_config) = step.r#loop {
+            validate_loop_config(loop_config, &step.step)?;
+        }
+
+        if let Some(ref when) = step.when {
+            if !is_valid_jinja_expression(when) {
+                return Err(ParseError::Validation(format!(
+                    "Step '{}': invalid 'when' expression: {}",
+                    step.step, when
+                )));
+            }
+        }
+
+        if let Some(ref next) = step.next {
+            validate_next_refs(next, &step_names, &step.step)?;
+        }
+    }
+
+    Ok(())
+}
+
+const VALID_EVAL_ACTIONS: [&str; 5] = ["continue", "retry", "break", "jump", "fail"];
+
+/// Validate a tool definition (single or pipeline).
+fn validate_tool_definition(tool: &ToolDefinition, step_name: &str) -> ParseResult<()> {
+    match tool {
+        ToolDefinition::Single(spec) => {
+            if let Some(ref eval) = spec.eval {
+                validate_eval_conditions(eval, step_name, None)?;
+            }
+        }
+        ToolDefinition::Pipeline(tasks) => {
+            if tasks.is_empty() {
+                return Err(ParseError::Validation(format!(
+                    "Step '{}': tool pipeline must have at least one task",
+                    step_name
+                )));
+            }
+
+            for (idx, task) in tasks.iter().enumerate() {
+                // Flat form labels by the spec's `name`; nested form by its
+                // single map key.
+                let entries: Vec<(String, &ToolSpec)> = match task {
+                    PipelineItem::Flat(spec) => {
+                        let label = spec
+                            .extra
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        vec![(label, spec)]
+                    }
+                    PipelineItem::Nested(map) => {
+                        if map.len() != 1 {
+                            return Err(ParseError::Validation(format!(
+                                "Step '{}': pipeline task[{}] must have exactly one labeled entry (got {})",
+                                step_name,
+                                idx,
+                                map.len()
+                            )));
+                        }
+                        map.iter().map(|(k, v)| (k.clone(), v)).collect()
+                    }
+                };
+
+                for (label, spec) in entries {
+                    if let Some(ref eval) = spec.eval {
+                        validate_eval_conditions(eval, step_name, Some(&label))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate an eval list; `task_label` is set for pipeline tasks and changes
+/// the location prefix in messages (`eval[i]` vs `tool[].<label>.eval[i]`).
+fn validate_eval_conditions(
+    eval: &[EvalEntry],
+    step_name: &str,
+    task_label: Option<&str>,
+) -> ParseResult<()> {
+    let at = |idx: usize| match task_label {
+        Some(label) => format!("tool[].{}.eval[{}]", label, idx),
+        None => format!("eval[{}]", idx),
+    };
+    for (idx, entry) in eval.iter().enumerate() {
+        match entry {
+            EvalEntry::Condition(cond) => {
+                if let Some(ref expr) = cond.expr {
+                    if !is_valid_jinja_expression(expr) {
+                        return Err(ParseError::Validation(format!(
+                            "Step '{}': {} has invalid expression: {}",
+                            step_name,
+                            at(idx),
+                            expr
+                        )));
+                    }
+                }
+                if !VALID_EVAL_ACTIONS.contains(&cond.action.as_str()) {
+                    return Err(ParseError::Validation(format!(
+                        "Step '{}': {} has invalid action '{}'. Valid: {:?}",
+                        step_name,
+                        at(idx),
+                        cond.action,
+                        VALID_EVAL_ACTIONS
+                    )));
+                }
+            }
+            EvalEntry::Else { r#else } => {
+                if !VALID_EVAL_ACTIONS.contains(&r#else.action.as_str()) {
+                    return Err(ParseError::Validation(format!(
+                        "Step '{}': {} else has invalid action '{}'. Valid: {:?}",
+                        step_name,
+                        at(idx),
+                        r#else.action,
+                        VALID_EVAL_ACTIONS
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a loop block.
+fn validate_loop_config(loop_config: &Loop, step_name: &str) -> ParseResult<()> {
+    // `in:` is absent for cursor loops.
+    if let Some(in_expr) = loop_config.in_expr.as_deref() {
+        if !is_valid_jinja_expression(in_expr) {
+            return Err(ParseError::Validation(format!(
+                "Step '{}': loop.in has invalid expression: {}",
+                step_name, in_expr
+            )));
+        }
+    }
+
+    if loop_config.iterator.is_empty() {
+        return Err(ParseError::Validation(format!(
+            "Step '{}': loop.iterator must not be empty",
+            step_name
+        )));
+    }
+
+    // cursor: requires `loop.cursor`; sequential / parallel: require `in:`.
+    if loop_config.mode() == LoopMode::Cursor {
+        if loop_config.cursor.is_none() {
+            return Err(ParseError::Validation(format!(
+                "Step '{}': loop.spec.mode=cursor requires a loop.cursor block with a claim query",
+                step_name
+            )));
+        }
+    } else if loop_config
+        .in_expr
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
+        return Err(ParseError::Validation(format!(
+            "Step '{}': loop requires `in:` (the collection expression) for mode={:?}",
+            step_name,
+            loop_config.mode()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Basic check that a string looks like a Jinja expression (no Jinja parser).
+fn is_valid_jinja_expression(expr: &str) -> bool {
+    !expr.is_empty() && (expr.contains("{{") || !expr.contains('{'))
+}
+
+/// Validate `next` targets.
+fn validate_next_refs(
+    next: &NextSpec,
+    valid_steps: &HashSet<&str>,
+    current_step: &str,
+) -> ParseResult<()> {
+    let unknown = |name: &str, where_: &str| {
+        ParseError::Validation(format!(
+            "Step '{}' references unknown step '{}' in {}",
+            current_step, name, where_
+        ))
+    };
+    match next {
+        NextSpec::Single(name) => {
+            if !valid_steps.contains(name.as_str()) {
+                return Err(unknown(name, "next"));
+            }
+        }
+        NextSpec::List(names) => {
+            for name in names {
+                if !valid_steps.contains(name.as_str()) {
+                    return Err(unknown(name, "next"));
+                }
+            }
+        }
+        NextSpec::Router(router) => {
+            for arc in &router.arcs {
+                if !valid_steps.contains(arc.step.as_str()) {
+                    return Err(unknown(&arc.step, "next.arcs"));
+                }
+                if let Some(ref when) = arc.when {
+                    if !is_valid_jinja_expression(when) {
+                        return Err(ParseError::Validation(format!(
+                            "Step '{}': next.arcs[].when has invalid expression: {}",
+                            current_step, when
+                        )));
+                    }
+                }
+            }
+        }
+        NextSpec::Targets(targets) => {
+            for target in targets {
+                if !valid_steps.contains(target.step.as_str()) {
+                    return Err(unknown(&target.step, "next"));
+                }
+                if let Some(ref when) = target.when {
+                    if !is_valid_jinja_expression(when) {
+                        return Err(ParseError::Validation(format!(
+                            "Step '{}': next[].when has invalid expression: {}",
+                            current_step, when
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Warnings: unknown keys and ignored fields
+// ============================================================================
+
+// Field names of the authoring structs in `crate::playbook`, as YAML keys.
+// Structs that flatten an `extra` map (Metadata, ToolSpec, KeychainDef) are not
+// listed: any key is legal there. Kept honest by
+// `known_key_lists_match_the_schema` (it compares each list to the schemars
+// schema derived from the same types).
+pub(crate) const PLAYBOOK_KEYS: &[&str] = &[
+    "apiVersion",
+    "kind",
+    "metadata",
+    "workload",
+    "vars",
+    "keychain",
+    "workbook",
+    "workflow",
+];
+pub(crate) const STEP_KEYS: &[&str] = &[
+    "step", "desc", "spec", "when", "args", "vars", "set", "loop", "tool", "next",
+];
+pub(crate) const STEP_SPEC_KEYS: &[&str] = &["next_mode", "timeout", "on_error"];
+pub(crate) const LOOP_KEYS: &[&str] = &["in", "cursor", "iterator", "spec"];
+pub(crate) const LOOP_SPEC_KEYS: &[&str] = &["mode", "max_in_flight", "frame"];
+pub(crate) const FRAME_KEYS: &[&str] = &[
+    "max_rows",
+    "max_seconds",
+    "max_bytes",
+    "lease_seconds",
+    "heartbeat_seconds",
+    "row_concurrency",
+    "process",
+];
+pub(crate) const CURSOR_KEYS: &[&str] = &["kind", "auth", "claim"];
+pub(crate) const ROUTER_KEYS: &[&str] = &["spec", "arcs"];
+pub(crate) const ROUTER_SPEC_KEYS: &[&str] = &["mode"];
+pub(crate) const ARC_KEYS: &[&str] = &["step", "when", "set"];
+pub(crate) const TARGET_KEYS: &[&str] = &["step", "when", "args"];
+pub(crate) const WORKBOOK_TASK_KEYS: &[&str] = &["name", "tool", "sink"];
+pub(crate) const EVAL_CONDITION_KEYS: &[&str] = &[
+    "expr", "do", "attempts", "backoff", "delay", "set_vars", "target",
+];
+/// The `- else: { ... }` wrapper entry of a `tool.eval` list.
+pub(crate) const EVAL_ELSE_ENTRY_KEYS: &[&str] = &["else"];
+pub(crate) const EVAL_ELSE_KEYS: &[&str] = &["do", "set_vars"];
+
+// Fields the grammar accepts but no runtime reads: not the server, not
+// orchestrate-core (the drive), not the worker, not noetl-tools. Each is
+// warned as `ignored_field`. Before adding a reader for one, delete its entry
+// here; before adding an entry, check all four (step/loop specs never reach the
+// worker: `Command.spec` carries only `next_mode`).
+const UNREAD_PLAYBOOK_VARS: &str = "no runtime reads it. Put inputs in 'workload:', \
+     or write variables from a step result with step-level 'set:'.";
+const UNREAD_WORKBOOK_SINK: &str =
+    "a 'tool.kind: workbook' reference copies only the task's 'tool:' block, so 'sink' is dropped.";
+const UNREAD_STEP_SPEC: &[(&str, &str)] = &[
+    (
+        "timeout",
+        "no runtime enforces a step timeout. Use the tool's own timeout setting where its kind has one.",
+    ),
+    (
+        "on_error",
+        "no runtime reads it, so it does not change what happens when the step fails.",
+    ),
+];
+const UNREAD_LOOP_SPEC: &[(&str, &str)] = &[(
+    "max_in_flight",
+    "it does not bound fan-out: a parallel loop dispatches every item at once. \
+     For cursor loops, 'loop.spec.frame.row_concurrency' bounds rows per frame.",
+)];
+const FRAME_ADVISORY: &str = "advisory only. Of the frame fields, only 'max_rows' and \
+     'row_concurrency' are read; stale-row reclaim is up to the claim SQL.";
+const UNREAD_FRAME: &[(&str, &str)] = &[
+    ("max_seconds", FRAME_ADVISORY),
+    ("max_bytes", FRAME_ADVISORY),
+    ("lease_seconds", FRAME_ADVISORY),
+    ("heartbeat_seconds", FRAME_ADVISORY),
+    ("process", FRAME_ADVISORY),
+];
+const UNREAD_EVAL: &str = "the server validates it, but no runtime evaluates it, so its \
+     conditions, retries, jumps and set_vars have no effect. Inside a tool pipeline, the \
+     worker's task_sequence acts on a task's 'spec.policy.rules' instead.";
+
+/// Warnings for a playbook document: keys the grammar does not define, and
+/// fields it parses but the engine ignores. Never fails; works on any YAML
+/// value (a document that will not parse still gets its warnings).
+pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
+    #[cfg(test)]
+    tests::WARNING_WALKS.with(|c| c.set(c.get() + 1));
+    let mut w = Warnings::default();
+    let Some(root) = value.as_mapping() else {
+        return w.0;
+    };
+    w.unknown_keys(root, PLAYBOOK_KEYS, "", None);
+    if value.get("vars").is_some() {
+        w.ignored(
+            None,
+            "vars".into(),
+            "top-level 'vars'",
+            UNREAD_PLAYBOOK_VARS,
+        );
+    }
+
+    if let Some(tasks) = value.get("workbook").and_then(|v| v.as_sequence()) {
+        for (i, task) in tasks.iter().enumerate() {
+            if let Some(m) = task.as_mapping() {
+                let path = format!("workbook[{i}]");
+                w.unknown_keys(m, WORKBOOK_TASK_KEYS, &path, None);
+                if task.get("sink").is_some() {
+                    w.ignored(
+                        None,
+                        format!("{path}.sink"),
+                        &format!("{path}.sink"),
+                        UNREAD_WORKBOOK_SINK,
+                    );
+                }
+                if let Some(tool) = task.get("tool") {
+                    w.tool_warnings(tool, &format!("{path}.tool"), None);
+                }
+            }
+        }
+    }
+
+    if let Some(steps) = value.get("workflow").and_then(|v| v.as_sequence()) {
+        for (i, step) in steps.iter().enumerate() {
+            let Some(m) = step.as_mapping() else { continue };
+            let path = format!("workflow[{i}]");
+            let name = step
+                .get("step")
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+            let label = name.clone().unwrap_or_else(|| path.clone());
+            // `case` is a hard error (validate_no_case_blocks), not an unknown key.
+            w.unknown_keys_except(m, STEP_KEYS, &["case"], &path, name.as_deref());
+
+            if step.get("vars").is_some() {
+                w.push(
+                    RULE_IGNORED_FIELD,
+                    format!(
+                        "Step '{label}': 'vars' is parsed but ignored. Use step-level 'set:' \
+                         to write variables from the step result (e.g. set: {{ ctx.total: \"{{{{ result.total }}}}\" }})."
+                    ),
+                    name.as_deref(),
+                    format!("{path}.vars"),
+                );
+            }
+            if let Some(spec) = step.get("spec").and_then(|v| v.as_mapping()) {
+                w.unknown_keys(
+                    spec,
+                    STEP_SPEC_KEYS,
+                    &format!("{path}.spec"),
+                    name.as_deref(),
+                );
+                w.unread_keys(
+                    spec,
+                    UNREAD_STEP_SPEC,
+                    &format!("{path}.spec"),
+                    "spec",
+                    name.as_deref(),
+                );
+            }
+            if let Some(lp) = step.get("loop").and_then(|v| v.as_mapping()) {
+                let lpath = format!("{path}.loop");
+                w.unknown_keys(lp, LOOP_KEYS, &lpath, name.as_deref());
+                if let Some(c) = step["loop"].get("cursor").and_then(|v| v.as_mapping()) {
+                    w.unknown_keys(c, CURSOR_KEYS, &format!("{lpath}.cursor"), name.as_deref());
+                }
+                if let Some(s) = step["loop"].get("spec") {
+                    if let Some(sm) = s.as_mapping() {
+                        w.unknown_keys(
+                            sm,
+                            LOOP_SPEC_KEYS,
+                            &format!("{lpath}.spec"),
+                            name.as_deref(),
+                        );
+                        w.unread_keys(
+                            sm,
+                            UNREAD_LOOP_SPEC,
+                            &format!("{lpath}.spec"),
+                            "loop.spec",
+                            name.as_deref(),
+                        );
+                    }
+                    if let Some(f) = s.get("frame").and_then(|v| v.as_mapping()) {
+                        w.unknown_keys(
+                            f,
+                            FRAME_KEYS,
+                            &format!("{lpath}.spec.frame"),
+                            name.as_deref(),
+                        );
+                        w.unread_keys(
+                            f,
+                            UNREAD_FRAME,
+                            &format!("{lpath}.spec.frame"),
+                            "loop.spec.frame",
+                            name.as_deref(),
+                        );
+                    }
+                }
+            }
+            if let Some(tool) = step.get("tool") {
+                w.tool_warnings(tool, &format!("{path}.tool"), name.as_deref());
+            }
+            if let Some(next) = step.get("next") {
+                w.next_warnings(next, &format!("{path}.next"), name.as_deref(), &label);
+            }
+        }
+    }
+    w.0
+}
+
+/// Which `PipelineItem` variant serde picks for this item. Asks serde itself
+/// (the untagged enum tries `Flat(ToolSpec)` first), so the walker cannot
+/// disagree with the parser: `{ kind: { kind: noop } }` is a nested task labeled
+/// `kind`, not a flat one. Decoded with every gate open because only the shape
+/// matters here (with a gate closed neither variant decodes and the parse fails
+/// anyway). Only runs on the warning path.
+fn pipeline_item_is_flat(item: &serde_yaml::Value) -> bool {
+    let _open = GateScope::enter(ToolKindGates::ALL_ON);
+    match serde_yaml::from_value::<PipelineItem>(item.clone()) {
+        Ok(PipelineItem::Flat(_)) => true,
+        Ok(PipelineItem::Nested(_)) => false,
+        // Neither shape decodes, so the parse fails; best effort for the
+        // warnings: flat when `kind` is a scalar string, as only then could it be.
+        Err(_) => item.get("kind").is_some_and(|k| k.is_string()),
+    }
+}
+
+/// Which `EvalEntry` variant serde picks (`Condition` is tried first and needs
+/// a string `do`; otherwise the `- else: {...}` wrapper). Same reasoning as
+/// [`pipeline_item_is_flat`].
+fn eval_entry_is_else(entry: &serde_yaml::Value) -> bool {
+    match serde_yaml::from_value::<EvalEntry>(entry.clone()) {
+        Ok(EvalEntry::Else { .. }) => true,
+        Ok(EvalEntry::Condition(_)) => false,
+        Err(_) => entry.get("else").is_some() && entry.get("do").is_none(),
+    }
+}
+
+#[derive(Default)]
+struct Warnings(Vec<ParseWarning>);
+
+impl Warnings {
+    fn push(&mut self, rule: &'static str, message: String, step: Option<&str>, path: String) {
+        self.0.push(ParseWarning {
+            rule,
+            message,
+            step: step.map(str::to_string),
+            path,
+        });
+    }
+
+    /// An `ignored_field` warning: `what` parses but no runtime reads it.
+    fn ignored(&mut self, step: Option<&str>, path: String, what: &str, why: &str) {
+        let at = match step {
+            Some(s) => format!("Step '{s}': "),
+            None => String::new(),
+        };
+        self.push(
+            RULE_IGNORED_FIELD,
+            format!("{at}'{what}' is parsed but ignored: {why}"),
+            step,
+            path,
+        );
+    }
+
+    /// `ignored_field` for each key of `m` listed in `unread`.
+    fn unread_keys(
+        &mut self,
+        m: &serde_yaml::Mapping,
+        unread: &[(&str, &str)],
+        path: &str,
+        display: &str,
+        step: Option<&str>,
+    ) {
+        for (key, why) in unread {
+            if m.contains_key(*key) {
+                self.ignored(
+                    step,
+                    format!("{path}.{key}"),
+                    &format!("{display}.{key}"),
+                    why,
+                );
+            }
+        }
+    }
+
+    fn unknown_keys(
+        &mut self,
+        m: &serde_yaml::Mapping,
+        known: &[&str],
+        path: &str,
+        step: Option<&str>,
+    ) {
+        self.unknown_keys_except(m, known, &[], path, step);
+    }
+
+    fn unknown_keys_except(
+        &mut self,
+        m: &serde_yaml::Mapping,
+        known: &[&str],
+        skip: &[&str],
+        path: &str,
+        step: Option<&str>,
+    ) {
+        for key in m.keys() {
+            let k = match key.as_str() {
+                Some(s) => s.to_string(),
+                None => serde_yaml::to_string(key)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+            };
+            if known.contains(&k.as_str()) || skip.contains(&k.as_str()) {
+                continue;
+            }
+            let full = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            let at = match step {
+                Some(s) => format!("Step '{s}': "),
+                None => String::new(),
+            };
+            self.push(
+                RULE_UNKNOWN_KEY,
+                format!(
+                    "{at}unknown key '{full}' is ignored (not part of the {} grammar). Known keys here: {}",
+                    crate::dsl::API_VERSION,
+                    known.join(", ")
+                ),
+                step,
+                full,
+            );
+        }
+    }
+
+    /// `tool:` itself is open (ToolSpec flattens `extra`), but its `eval` list is
+    /// made of closed structs: a typo there (`exrp:`) silently changes control
+    /// flow. Walks a single tool, both pipeline shapes, and workbook task tools.
+    fn tool_warnings(&mut self, tool: &serde_yaml::Value, path: &str, step: Option<&str>) {
+        match tool {
+            serde_yaml::Value::Mapping(_) => {
+                if let Some(eval) = tool.get("eval") {
+                    self.eval_warnings(eval, &format!("{path}.eval"), step);
+                }
+            }
+            serde_yaml::Value::Sequence(items) => {
+                for (j, item) in items.iter().enumerate() {
+                    let Some(m) = item.as_mapping() else { continue };
+                    // Flat item `{ name, kind, ... }` or nested `{ <label>: { kind, ... } }`,
+                    // decided the way serde decides (a nested label may be `kind`).
+                    if pipeline_item_is_flat(item) {
+                        if let Some(eval) = item.get("eval") {
+                            self.eval_warnings(eval, &format!("{path}[{j}].eval"), step);
+                        }
+                    } else {
+                        for (label, spec) in m {
+                            let label = label.as_str().unwrap_or("?");
+                            if let Some(eval) = spec.get("eval") {
+                                self.eval_warnings(
+                                    eval,
+                                    &format!("{path}[{j}].{label}.eval"),
+                                    step,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_warnings(&mut self, eval: &serde_yaml::Value, path: &str, step: Option<&str>) {
+        self.ignored(step, path.to_string(), path, UNREAD_EVAL);
+        let Some(entries) = eval.as_sequence() else {
+            return;
+        };
+        for (k, entry) in entries.iter().enumerate() {
+            let Some(em) = entry.as_mapping() else {
+                continue;
+            };
+            let epath = format!("{path}[{k}]");
+            if eval_entry_is_else(entry) {
+                self.unknown_keys(em, EVAL_ELSE_ENTRY_KEYS, &epath, step);
+                if let Some(e) = entry.get("else").and_then(|v| v.as_mapping()) {
+                    self.unknown_keys(e, EVAL_ELSE_KEYS, &format!("{epath}.else"), step);
+                }
+            } else {
+                self.unknown_keys(em, EVAL_CONDITION_KEYS, &epath, step);
+            }
+        }
+    }
+
+    fn next_warnings(
+        &mut self,
+        next: &serde_yaml::Value,
+        path: &str,
+        step: Option<&str>,
+        label: &str,
+    ) {
+        match next {
+            // Router form: { spec: { mode }, arcs: [ { step, when, set } ] }
+            serde_yaml::Value::Mapping(m) => {
+                self.unknown_keys(m, ROUTER_KEYS, path, step);
+                if let Some(s) = next.get("spec").and_then(|v| v.as_mapping()) {
+                    self.unknown_keys(s, ROUTER_SPEC_KEYS, &format!("{path}.spec"), step);
+                }
+                if let Some(arcs) = next.get("arcs").and_then(|v| v.as_sequence()) {
+                    for (j, arc) in arcs.iter().enumerate() {
+                        let Some(am) = arc.as_mapping() else { continue };
+                        let apath = format!("{path}.arcs[{j}]");
+                        self.unknown_keys_except(am, ARC_KEYS, &["args"], &apath, step);
+                        if arc.get("args").is_some() {
+                            self.push(
+                                RULE_IGNORED_FIELD,
+                                format!(
+                                    "Step '{label}': next.arcs[{j}].args is ignored. Use 'set:' on the arc \
+                                     to write variables when it fires."
+                                ),
+                                step,
+                                format!("{apath}.args"),
+                            );
+                        }
+                    }
+                }
+            }
+            // List form: [ "name" | { step, when, args } ]
+            serde_yaml::Value::Sequence(items) => {
+                for (j, item) in items.iter().enumerate() {
+                    let Some(im) = item.as_mapping() else {
+                        continue;
+                    };
+                    let ipath = format!("{path}[{j}]");
+                    self.unknown_keys_except(im, TARGET_KEYS, &["set"], &ipath, step);
+                    if item.get("set").is_some() {
+                        self.push(
+                            RULE_IGNORED_FIELD,
+                            format!(
+                                "Step '{label}': 'set' on a next list entry (next[{j}].set) is ignored. \
+                                 Use the router form: next: {{ arcs: [ {{ step, when, set }} ] }}."
+                            ),
+                            step,
+                            format!("{ipath}.set"),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        /// How many times `playbook_warnings` ran on this thread.
+        pub(super) static WARNING_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn walks() -> usize {
+        WARNING_WALKS.with(|c| c.get())
+    }
+
+    /// Every closed authoring struct and its key list. Checked against the
+    /// schema by `known_key_lists_match_the_schema` and against the walker by
+    /// `every_closed_struct_location_reports_unknown_keys`.
+    const KEY_TABLE: &[(&str, &[&str])] = &[
+        ("Playbook", PLAYBOOK_KEYS),
+        ("Step", STEP_KEYS),
+        ("StepSpec", STEP_SPEC_KEYS),
+        ("Loop", LOOP_KEYS),
+        ("LoopSpec", LOOP_SPEC_KEYS),
+        ("FrameSpec", FRAME_KEYS),
+        ("CursorClaim", CURSOR_KEYS),
+        ("NextRouter", ROUTER_KEYS),
+        ("NextRouterSpec", ROUTER_SPEC_KEYS),
+        ("NextArc", ARC_KEYS),
+        ("CanonicalNextTarget", TARGET_KEYS),
+        ("WorkbookTask", WORKBOOK_TASK_KEYS),
+        ("EvalCondition", EVAL_CONDITION_KEYS),
+        ("EvalElse", EVAL_ELSE_KEYS),
+        ("EvalEntry::{else}", EVAL_ELSE_ENTRY_KEYS),
+    ];
+
+    const HEADER: &str = "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: test\n";
+
+    fn doc(body: &str) -> String {
+        format!("{HEADER}{body}")
+    }
+
+    #[test]
+    fn workbook_reference_resolves_to_inline_action() {
+        // noetl/ai-meta#59: `tool.kind: workbook` with a `name:` must rewrite the
+        // step's tool to the inline action, merging the step's input over the
+        // workbook's defaults.
+        let yaml = doc(r#"workload:
+  temperature_c: 30
+workbook:
+  - name: compute_flag
+    tool:
+      kind: python
+      input:
+        temperature_c: null
+      code: "result = {'is_hot': float(temperature_c) >= 25.0}"
+workflow:
+  - step: start
+    tool:
+      kind: workbook
+      name: compute_flag
+      input:
+        temperature_c: "{{ temperature_c }}"
+"#);
+        let playbook = parse_playbook(&yaml).expect("workbook ref must parse");
+        let start = playbook.get_step("start").expect("start step present");
+        match &start.tool {
+            ToolDefinition::Single(spec) => {
+                assert_eq!(spec.kind, ToolKind::Python);
+                assert_eq!(
+                    spec.code.as_deref(),
+                    Some("result = {'is_hot': float(temperature_c) >= 25.0}")
+                );
+                let args = spec.args.as_ref().expect("merged input present");
+                assert_eq!(
+                    args.get("temperature_c").and_then(|v| v.as_str()),
+                    Some("{{ temperature_c }}"),
+                    "step's input overrides workbook's default"
+                );
+            }
+            other => panic!("expected ToolDefinition::Single, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn workbook_reference_unknown_action_errors() {
+        let yaml = doc(r#"workbook:
+  - name: compute_flag
+    tool:
+      kind: python
+      code: "result = {}"
+workflow:
+  - step: start
+    tool:
+      kind: workbook
+      name: missing_action
+"#);
+        let err = parse_playbook(&yaml).unwrap_err();
+        assert!(matches!(err, ParseError::Validation(_)));
+        assert!(err.message().contains("missing_action"), "{err}");
+        assert!(err.message().contains("compute_flag"), "{err}");
+    }
+
+    #[test]
+    fn workbook_reference_missing_name_errors() {
+        let yaml = doc(r#"workbook:
+  - name: x
+    tool:
+      kind: python
+      code: "result = {}"
+workflow:
+  - step: start
+    tool:
+      kind: workbook
+"#);
+        let err = parse_playbook(&yaml).unwrap_err();
+        assert!(err.message().contains("requires a 'name'"), "{err}");
+    }
+
+    #[test]
+    fn yaml_and_shape_errors_are_parse_errors() {
+        assert!(matches!(
+            parse_playbook("a: [unclosed").unwrap_err(),
+            ParseError::Parse(_)
+        ));
+        // Missing `tool:` on a step: does not deserialise.
+        let err = parse_playbook(&doc("workflow:\n  - step: start\n")).unwrap_err();
+        assert!(matches!(err, ParseError::Parse(_)), "{err:?}");
+    }
+
+    #[test]
+    fn semantic_rules_are_validation_errors_with_the_server_messages() {
+        let cases = [
+            (
+                "apiVersion: noetl.io/v1\nkind: Playbook\nmetadata:\n  name: t\nworkflow:\n  - step: start\n    tool: { kind: noop }\n".to_string(),
+                "Unsupported API version: noetl.io/v1. Expected noetl.io/v2",
+            ),
+            (
+                "apiVersion: noetl.io/v2\nkind: Workflow\nmetadata:\n  name: t\nworkflow:\n  - step: start\n    tool: { kind: noop }\n".to_string(),
+                "Invalid kind: Workflow. Expected Playbook",
+            ),
+            (
+                doc("workflow:\n  - step: begin\n    tool: { kind: noop }\n"),
+                "Workflow must have a step named 'start'",
+            ),
+            (
+                doc("workflow:\n  - step: start\n    tool: { kind: noop }\n  - step: start\n    tool: { kind: noop }\n"),
+                "Duplicate step name: start",
+            ),
+            (
+                doc("workflow:\n  - step: start\n    tool: { kind: noop }\n    next:\n      - step: nonexistent\n"),
+                "Step 'start' references unknown step 'nonexistent' in next",
+            ),
+            (
+                doc("workflow:\n  - step: start\n    tool: { kind: noop }\n    next:\n      arcs:\n        - step: nowhere\n"),
+                "Step 'start' references unknown step 'nowhere' in next.arcs",
+            ),
+            (
+                doc("workflow:\n  - step: start\n    tool: []\n"),
+                "Step 'start': tool pipeline must have at least one task",
+            ),
+            (
+                doc("workflow:\n  - step: start\n    tool:\n      kind: noop\n      eval:\n        - expr: \"{{ x }}\"\n          do: explode\n"),
+                "Step 'start': eval[0] has invalid action 'explode'. Valid: [\"continue\", \"retry\", \"break\", \"jump\", \"fail\"]",
+            ),
+            (
+                doc("workflow:\n  - step: start\n    tool:\n      - a:\n          kind: noop\n          eval:\n            - else:\n                do: explode\n"),
+                "Step 'start': tool[].a.eval[0] else has invalid action 'explode'. Valid: [\"continue\", \"retry\", \"break\", \"jump\", \"fail\"]",
+            ),
+            (
+                doc("workflow:\n  - step: start\n    loop:\n      iterator: item\n    tool: { kind: noop }\n"),
+                "Step 'start': loop requires `in:` (the collection expression) for mode=Sequential",
+            ),
+            (
+                doc("workflow:\n  - step: start\n    loop:\n      iterator: item\n      spec: { mode: cursor }\n    tool: { kind: noop }\n"),
+                "Step 'start': loop.spec.mode=cursor requires a loop.cursor block with a claim query",
+            ),
+        ];
+        for (yaml, want) in cases {
+            match parse_playbook(&yaml) {
+                Err(ParseError::Validation(m)) => assert_eq!(m, want),
+                other => panic!("expected Validation({want:?}), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn case_blocks_are_rejected() {
+        let yaml = doc(r#"workflow:
+  - step: start
+    tool:
+      kind: python
+      code: return {}
+    case:
+      - when: "{{ result.value > 5 }}"
+        then:
+          - next:
+              step: high
+"#);
+        let err = parse_playbook(&yaml).unwrap_err();
+        assert!(matches!(err, ParseError::Validation(_)));
+        assert!(err
+            .message()
+            .starts_with("Step 'start': 'case' blocks are not allowed"));
+    }
+
+    #[test]
+    fn canonical_shapes_parse_cleanly_without_warnings() {
+        let yaml = doc(r#"workload:
+  items: [1, 2]
+workflow:
+  - step: start
+    desc: entry
+    when: "{{ workload.enabled }}"
+    spec: { next_mode: exclusive }
+    loop:
+      in: "{{ workload.items }}"
+      iterator: item
+      spec: { mode: parallel }
+    tool:
+      - fetch:
+          kind: http
+          url: "https://api.example.com"
+          method: GET
+      - transform:
+          kind: python
+          code: "result = {}"
+    set:
+      ctx.seen: "{{ result }}"
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: high
+          when: "{{ start.value > 5 }}"
+          set: { flag: true }
+        - step: low
+  - step: high
+    tool: { kind: noop }
+    next:
+      - step: low
+        when: "{{ true }}"
+        args: { a: 1 }
+  - step: low
+    tool: { kind: noop }
+"#);
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
+        assert!(parsed.warnings.is_empty(), "{:#?}", parsed.warnings);
+    }
+
+    #[test]
+    fn unknown_keys_warn_but_do_not_fail() {
+        let yaml = doc(r#"descripton: typo at top
+workflow:
+  - step: start
+    tool: { kind: noop }
+    retries: 3
+    loop:
+      in: "{{ [1] }}"
+      iterator: i
+      spec: { mode: sequential, concurrency: 2 }
+    next:
+      arcs:
+        - step: start
+          condition: "{{ true }}"
+"#);
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
+        let paths: Vec<&str> = parsed.warnings.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "descripton",
+                "workflow[0].retries",
+                "workflow[0].loop.spec.concurrency",
+                "workflow[0].next.arcs[0].condition",
+            ]
+        );
+        assert!(parsed.warnings.iter().all(|w| w.rule == RULE_UNKNOWN_KEY));
+        assert_eq!(parsed.warnings[0].step, None);
+        assert_eq!(parsed.warnings[1].step.as_deref(), Some("start"));
+        assert!(parsed.warnings[1].message.contains("Known keys here:"));
+    }
+
+    #[test]
+    fn ignored_fields_warn_with_the_replacement() {
+        let yaml = doc(r#"workflow:
+  - step: start
+    tool: { kind: noop }
+    vars:
+      total: "{{ result.total }}"
+    next:
+      arcs:
+        - step: second
+          args: { x: 1 }
+  - step: second
+    tool: { kind: noop }
+    next:
+      - step: third
+        set: { y: 2 }
+  - step: third
+    tool: { kind: noop }
+"#);
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
+        let got: Vec<(&str, &str)> = parsed
+            .warnings
+            .iter()
+            .map(|w| (w.rule, w.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (RULE_IGNORED_FIELD, "workflow[0].vars"),
+                (RULE_IGNORED_FIELD, "workflow[0].next.arcs[0].args"),
+                (RULE_IGNORED_FIELD, "workflow[1].next[0].set"),
+            ]
+        );
+        assert!(parsed.warnings[0].message.contains("set:"));
+
+        // The warnings describe what the typed model really does: list-form
+        // `set` decodes as a legacy target with no place for it.
+        let second = parsed.playbook.get_step("second").unwrap();
+        assert!(matches!(second.next, Some(NextSpec::Targets(_))));
+    }
+
+    #[test]
+    fn warnings_are_available_for_documents_that_fail() {
+        let v: serde_yaml::Value =
+            serde_yaml::from_str("apiVersion: noetl.io/v2\nbogus: 1\nworkflow: []\n").unwrap();
+        let w = playbook_warnings(&v);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].path, "bogus");
+        assert!(playbook_warnings(&serde_yaml::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn unknown_eval_keys_warn_everywhere_a_tool_can_appear() {
+        let yaml = doc(r#"workbook:
+  - name: wb
+    tool:
+      kind: noop
+      eval:
+        - exrp: "{{ true }}"
+          do: continue
+workflow:
+  - step: start
+    tool:
+      kind: noop
+      eval:
+        - expr: "{{ outcome.status == 'error' }}"
+          exrp: "{{ typo }}"
+          do: retry
+          attempts: 3
+          backoff: linear
+          delay: 1
+          set_vars: { a: 1 }
+          target: second
+        - else:
+            do: continue
+            set: { b: 2 }
+          extra: 1
+    next: second
+  - step: second
+    tool:
+      - name: flat
+        kind: noop
+        eval:
+          - do: continue
+            when: "{{ x }}"
+      - nested:
+          kind: noop
+          eval:
+            - else: { do: break, sett: 1 }
+"#);
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
+        let of = |rule: &str| -> Vec<&ParseWarning> {
+            parsed.warnings.iter().filter(|w| w.rule == rule).collect()
+        };
+        let unknown = of(RULE_UNKNOWN_KEY);
+        let paths: Vec<&str> = unknown.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "workbook[0].tool.eval[0].exrp",
+                "workflow[0].tool.eval[0].exrp",
+                "workflow[0].tool.eval[1].extra",
+                "workflow[0].tool.eval[1].else.set",
+                "workflow[1].tool[0].eval[0].when",
+                "workflow[1].tool[1].nested.eval[0].else.sett",
+            ]
+        );
+        assert_eq!(unknown[0].step, None);
+        assert_eq!(unknown[1].step.as_deref(), Some("start"));
+        assert!(unknown[1].message.contains("expr, do, attempts"));
+
+        // No runtime evaluates `eval`: one ignored_field per eval block.
+        let ignored: Vec<&str> = of(RULE_IGNORED_FIELD)
+            .iter()
+            .map(|w| w.path.as_str())
+            .collect();
+        assert_eq!(
+            ignored,
+            vec![
+                "workbook[0].tool.eval",
+                "workflow[0].tool.eval",
+                "workflow[1].tool[0].eval",
+                "workflow[1].tool[1].nested.eval",
+            ]
+        );
+    }
+
+    #[test]
+    fn unread_fields_warn_without_changing_the_parse() {
+        let yaml = doc(r#"vars: { region: us }
+workbook:
+  - name: wb
+    tool: { kind: noop }
+    sink: { kind: postgres }
+workflow:
+  - step: start
+    spec: { next_mode: inclusive, timeout: 30s, on_error: continue }
+    loop:
+      in: "{{ [1, 2] }}"
+      iterator: i
+      spec: { mode: parallel, max_in_flight: 5 }
+    tool: { kind: noop }
+    next: cursor
+  - step: cursor
+    loop:
+      iterator: row
+      cursor: { claim: "select 1" }
+      spec:
+        mode: cursor
+        frame:
+          max_rows: 10
+          row_concurrency: 2
+          max_seconds: 5
+          max_bytes: 100
+          lease_seconds: 60
+          heartbeat_seconds: 10
+          process: row
+    tool: { kind: noop }
+"#);
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
+        let got: Vec<(&str, &str)> = parsed
+            .warnings
+            .iter()
+            .map(|w| (w.rule, w.path.as_str()))
+            .collect();
+        let ig = RULE_IGNORED_FIELD;
+        assert_eq!(
+            got,
+            vec![
+                (ig, "vars"),
+                (ig, "workbook[0].sink"),
+                (ig, "workflow[0].spec.timeout"),
+                (ig, "workflow[0].spec.on_error"),
+                (ig, "workflow[0].loop.spec.max_in_flight"),
+                (ig, "workflow[1].loop.spec.frame.max_seconds"),
+                (ig, "workflow[1].loop.spec.frame.max_bytes"),
+                (ig, "workflow[1].loop.spec.frame.lease_seconds"),
+                (ig, "workflow[1].loop.spec.frame.heartbeat_seconds"),
+                (ig, "workflow[1].loop.spec.frame.process"),
+            ],
+            "next_mode, loop mode, max_rows and row_concurrency have readers"
+        );
+        let mif = &parsed.warnings[4];
+        assert_eq!(mif.step.as_deref(), Some("start"));
+        assert!(
+            mif.message
+                .starts_with("Step 'start': 'loop.spec.max_in_flight' is parsed but ignored"),
+            "{}",
+            mif.message
+        );
+        // Still in the grammar: the typed model keeps the values.
+        let start = parsed.playbook.get_step("start").unwrap();
+        let spec = start.r#loop.as_ref().unwrap().spec.as_ref().unwrap();
+        assert_eq!(spec.max_in_flight, Some(5));
+        assert_eq!(start.spec.as_ref().unwrap().timeout.as_deref(), Some("30s"));
+    }
+
+    /// Review r2: the server's execute path (`parse_playbook`, run on every
+    /// uncached drive) must not pay for warnings it throws away.
+    #[test]
+    fn parse_playbook_never_walks_for_warnings() {
+        let noisy = doc(r#"bogus: 1
+vars: { a: 1 }
+workflow:
+  - step: start
+    tool: { kind: noop, eval: [ { exrp: x, do: continue } ] }
+    vars: { b: 2 }
+"#);
+        let before = walks();
+        parse_playbook(&noisy).expect("parses");
+        assert!(parse_playbook("a: [unclosed").is_err());
+        assert!(parse_playbook(&doc("workflow:\n  - step: start\n")).is_err());
+        assert_eq!(walks(), before, "parse_playbook walked for warnings");
+
+        let quiet = parse_playbook_with(&noisy, &ParseOptions::default().without_warnings())
+            .expect("parses");
+        assert!(quiet.warnings.is_empty());
+        assert_eq!(walks(), before, "without_warnings() walked for warnings");
+
+        let loud = parse_playbook_with(&noisy, &ParseOptions::default()).expect("parses");
+        assert!(!loud.warnings.is_empty());
+        assert_eq!(walks(), before + 1, "the default walks exactly once");
+    }
+
+    /// Review r2: a nested pipeline task may be labeled `kind`; serde decodes it
+    /// as `Nested`, so its eval must be walked as nested.
+    #[test]
+    fn nested_task_labeled_kind_is_walked_as_nested() {
+        let yaml = doc(r#"workflow:
+  - step: start
+    tool:
+      - kind:
+          kind: noop
+          eval:
+            - exrp: "{{ true }}"
+              do: continue
+"#);
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default()).expect("parses");
+        let start = parsed.playbook.get_step("start").unwrap();
+        match &start.tool {
+            ToolDefinition::Pipeline(items) => {
+                assert!(matches!(&items[0], PipelineItem::Nested(m) if m.contains_key("kind")))
+            }
+            other => panic!("expected a pipeline, got {other:?}"),
+        }
+        let got: Vec<(&str, &str)> = parsed
+            .warnings
+            .iter()
+            .map(|w| (w.rule, w.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (RULE_IGNORED_FIELD, "workflow[0].tool[0].kind.eval"),
+                (RULE_UNKNOWN_KEY, "workflow[0].tool[0].kind.eval[0].exrp"),
+            ]
+        );
+    }
+
+    /// A document that uses every accepted shape for every closed struct: a
+    /// single tool, a workbook task tool, a flat pipeline item, a nested one, a
+    /// nested one labeled `kind`; both `next` forms; step and cursor loops.
+    fn all_shapes() -> serde_json::Value {
+        let eval = || {
+            serde_json::json!([
+                { "expr": "{{ x }}", "do": "continue" },
+                { "else": { "do": "continue" } }
+            ])
+        };
+        serde_json::json!({
+            "apiVersion": "noetl.io/v2",
+            "kind": "Playbook",
+            "metadata": { "name": "t" },
+            "workbook": [ { "name": "wb", "tool": { "kind": "noop", "eval": eval() } } ],
+            "workflow": [
+                {
+                    "step": "start",
+                    "spec": { "next_mode": "exclusive" },
+                    "loop": {
+                        "in": "{{ [1] }}",
+                        "iterator": "i",
+                        "spec": { "mode": "sequential", "frame": { "max_rows": 1 } }
+                    },
+                    "tool": { "kind": "noop", "eval": eval() },
+                    "next": { "spec": { "mode": "exclusive" }, "arcs": [ { "step": "flat" } ] }
+                },
+                {
+                    "step": "flat",
+                    "tool": [ { "name": "a", "kind": "noop", "eval": eval() } ],
+                    "next": [ { "step": "nested" } ]
+                },
+                {
+                    "step": "nested",
+                    "tool": [ { "lbl": { "kind": "noop", "eval": eval() } } ],
+                    "next": [ { "step": "kind_label" } ]
+                },
+                {
+                    "step": "kind_label",
+                    "tool": [ { "kind": { "kind": "noop", "eval": eval() } } ],
+                    "next": "cursor"
+                },
+                {
+                    "step": "cursor",
+                    "loop": {
+                        "iterator": "r",
+                        "cursor": { "claim": "select 1" },
+                        "spec": { "mode": "cursor" }
+                    },
+                    "tool": { "kind": "noop" }
+                }
+            ]
+        })
+    }
+
+    /// Traversal coverage, not just key-list freshness: for every closed struct
+    /// at every place it can appear, inject an unknown key into an otherwise
+    /// clean, valid document and require exactly one `unknown_key` warning at
+    /// that path. Every `KEY_TABLE` entry must have at least one location here,
+    /// so a struct added to the table (which the schema test forces) also needs
+    /// a walk that reaches it.
+    #[test]
+    fn every_closed_struct_location_reports_unknown_keys() {
+        let mut cases: Vec<(&str, String, String)> = vec![
+            ("Playbook", "".into(), "".into()),
+            ("Step", "/workflow/0".into(), "workflow[0]".into()),
+            (
+                "StepSpec",
+                "/workflow/0/spec".into(),
+                "workflow[0].spec".into(),
+            ),
+            ("Loop", "/workflow/0/loop".into(), "workflow[0].loop".into()),
+            (
+                "LoopSpec",
+                "/workflow/0/loop/spec".into(),
+                "workflow[0].loop.spec".into(),
+            ),
+            (
+                "FrameSpec",
+                "/workflow/0/loop/spec/frame".into(),
+                "workflow[0].loop.spec.frame".into(),
+            ),
+            (
+                "CursorClaim",
+                "/workflow/4/loop/cursor".into(),
+                "workflow[4].loop.cursor".into(),
+            ),
+            (
+                "NextRouter",
+                "/workflow/0/next".into(),
+                "workflow[0].next".into(),
+            ),
+            (
+                "NextRouterSpec",
+                "/workflow/0/next/spec".into(),
+                "workflow[0].next.spec".into(),
+            ),
+            (
+                "NextArc",
+                "/workflow/0/next/arcs/0".into(),
+                "workflow[0].next.arcs[0]".into(),
+            ),
+            (
+                "CanonicalNextTarget",
+                "/workflow/1/next/0".into(),
+                "workflow[1].next[0]".into(),
+            ),
+            (
+                "CanonicalNextTarget",
+                "/workflow/2/next/0".into(),
+                "workflow[2].next[0]".into(),
+            ),
+            ("WorkbookTask", "/workbook/0".into(), "workbook[0]".into()),
+        ];
+        let tool_sites = [
+            ("/workbook/0/tool", "workbook[0].tool"),
+            ("/workflow/0/tool", "workflow[0].tool"),
+            ("/workflow/1/tool/0", "workflow[1].tool[0]"),
+            ("/workflow/2/tool/0/lbl", "workflow[2].tool[0].lbl"),
+            ("/workflow/3/tool/0/kind", "workflow[3].tool[0].kind"),
+        ];
+        for (ptr, path) in tool_sites {
+            cases.push((
+                "EvalCondition",
+                format!("{ptr}/eval/0"),
+                format!("{path}.eval[0]"),
+            ));
+            cases.push((
+                "EvalEntry::{else}",
+                format!("{ptr}/eval/1"),
+                format!("{path}.eval[1]"),
+            ));
+            cases.push((
+                "EvalElse",
+                format!("{ptr}/eval/1/else"),
+                format!("{path}.eval[1].else"),
+            ));
+        }
+
+        let unknown_paths = |v: &serde_json::Value| -> Vec<String> {
+            let yaml = serde_json::to_string(v).unwrap();
+            let parsed = parse_playbook_with(&yaml, &ParseOptions::default())
+                .unwrap_or_else(|e| panic!("every shape must be accepted: {e}\n{yaml}"));
+            parsed
+                .warnings
+                .into_iter()
+                .filter(|w| w.rule == RULE_UNKNOWN_KEY)
+                .map(|w| w.path)
+                .collect()
+        };
+        assert!(
+            unknown_paths(&all_shapes()).is_empty(),
+            "base document is clean"
+        );
+
+        for (name, ptr, path) in &cases {
+            let mut v = all_shapes();
+            v.pointer_mut(ptr)
+                .and_then(|o| o.as_object_mut())
+                .unwrap_or_else(|| panic!("{name}: no object at {ptr}"))
+                .insert("zz_unknown".into(), serde_json::json!(1));
+            let want = if path.is_empty() {
+                "zz_unknown".to_string()
+            } else {
+                format!("{path}.zz_unknown")
+            };
+            assert_eq!(unknown_paths(&v), vec![want], "{name} at {ptr}");
+        }
+
+        let covered: HashSet<&str> = cases.iter().map(|(n, _, _)| *n).collect();
+        for (name, _) in KEY_TABLE {
+            assert!(
+                covered.contains(name),
+                "{name} has a key list but no traversal case"
+            );
+        }
+    }
+
+    const MCP_DOC: &str =
+        "workflow:\n  - step: start\n    tool:\n      kind: mcp\n      endpoint: http://x\n";
+
+    fn parses_mcp(opts: &ParseOptions) -> bool {
+        parse_playbook_with(&doc(MCP_DOC), opts).is_ok()
+    }
+
+    /// Each direction is checked with an outer scope whose gates differ from the
+    /// override, and the follow-up parse uses NO override, so a leaked override
+    /// changes its outcome and cannot be masked.
+    #[test]
+    fn gate_override_does_not_outlive_a_successful_parse() {
+        let none = ParseOptions::default();
+        {
+            let _outer = GateScope::enter(ToolKindGates::OFF);
+            assert!(!parses_mcp(&none), "outer OFF scope refuses mcp");
+            assert!(parses_mcp(&none.with_gates(ToolKindGates::ALL_ON)));
+            assert!(!parses_mcp(&none), "ALL_ON override leaked");
+            assert_eq!(crate::playbook::effective_gates(), ToolKindGates::OFF);
+        }
+        {
+            let _outer = GateScope::enter(ToolKindGates::ALL_ON);
+            assert!(parses_mcp(&none), "outer ALL_ON scope admits mcp");
+            assert!(!parses_mcp(&none.with_gates(ToolKindGates::OFF)));
+            assert!(parses_mcp(&none), "OFF override leaked");
+            assert_eq!(crate::playbook::effective_gates(), ToolKindGates::ALL_ON);
+        }
+        assert_eq!(
+            crate::playbook::effective_gates(),
+            ToolKindGates::current(),
+            "no override left once every scope is gone"
+        );
+    }
+
+    #[test]
+    fn gate_override_does_not_outlive_a_failed_parse() {
+        let none = ParseOptions::default();
+        // Fails after the tool decoded (second step has no `tool:`), i.e. while
+        // the override was active.
+        let failing = doc(&format!("{MCP_DOC}  - step: other\n"));
+        {
+            let _outer = GateScope::enter(ToolKindGates::OFF);
+            let err =
+                parse_playbook_with(&failing, &none.with_gates(ToolKindGates::ALL_ON)).unwrap_err();
+            assert!(matches!(err, ParseError::Parse(_)), "{err:?}");
+            assert!(
+                !parses_mcp(&none),
+                "ALL_ON override leaked past a failed parse"
+            );
+            assert_eq!(crate::playbook::effective_gates(), ToolKindGates::OFF);
+        }
+        {
+            let _outer = GateScope::enter(ToolKindGates::ALL_ON);
+            assert!(parse_playbook_with(&failing, &none.with_gates(ToolKindGates::OFF)).is_err());
+            assert!(parses_mcp(&none), "OFF override leaked past a failed parse");
+        }
+        assert_eq!(crate::playbook::effective_gates(), ToolKindGates::current());
+    }
+
+    #[test]
+    fn gate_scope_is_restored_when_the_scope_unwinds() {
+        let _outer = GateScope::enter(ToolKindGates::OFF);
+        let unwound = std::panic::catch_unwind(|| {
+            let _inner = GateScope::enter(ToolKindGates::ALL_ON);
+            assert_eq!(crate::playbook::effective_gates(), ToolKindGates::ALL_ON);
+            panic!("boom inside the scope");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(crate::playbook::effective_gates(), ToolKindGates::OFF);
+        assert!(!parses_mcp(&ParseOptions::default()));
+    }
+
+    /// Every closed object type in the schema (properties, no
+    /// `additionalProperties: true`), including object variants inlined in a
+    /// `$def`'s `anyOf`/`oneOf`, must have a hand-written key list here, and each
+    /// list must equal the property set schemars derives from the same struct.
+    ///
+    /// The enumeration comes from the schema, not from this table: a new closed
+    /// struct fails the test until the walk in `playbook_warnings` covers it, and
+    /// a new field cannot start producing false "unknown key" warnings.
+    #[cfg(feature = "json-schema")]
+    #[test]
+    fn known_key_lists_match_the_schema() {
+        use std::collections::BTreeMap;
+
+        let schema = crate::dsl::playbook_schema(ToolKindGates::ALL_ON);
+        let sorted_keys = |v: &serde_json::Value| -> Vec<String> {
+            let mut k: Vec<String> = v["properties"]
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            k.sort();
+            k
+        };
+        let sorted = |l: &[&str]| {
+            let mut v: Vec<String> = l.iter().map(|s| s.to_string()).collect();
+            v.sort();
+            v
+        };
+        let is_closed = |v: &serde_json::Value| {
+            v.get("properties").is_some()
+                && v.get("additionalProperties") != Some(&serde_json::Value::Bool(true))
+        };
+
+        // Every closed object in the schema, by name. Inline variants are named
+        // `<Def>::{<their keys>}` (e.g. EvalEntry's `- else: {...}` wrapper).
+        let mut closed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        assert!(is_closed(&schema), "Playbook root must be closed");
+        closed.insert("Playbook".into(), sorted_keys(&schema));
+        for (name, def) in schema["$defs"].as_object().expect("$defs") {
+            if is_closed(def) {
+                closed.insert(name.clone(), sorted_keys(def));
+            }
+            for alt in ["anyOf", "oneOf"] {
+                for variant in def
+                    .get(alt)
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    if is_closed(variant) {
+                        let keys = sorted_keys(variant);
+                        closed.insert(format!("{name}::{{{}}}", keys.join(",")), keys);
+                    }
+                }
+            }
+        }
+
+        let table: BTreeMap<String, Vec<String>> = KEY_TABLE
+            .iter()
+            .map(|(n, l)| (n.to_string(), sorted(l)))
+            .collect();
+
+        assert_eq!(
+            closed.keys().collect::<Vec<_>>(),
+            table.keys().collect::<Vec<_>>(),
+            "every closed schema object needs a key list (and a walk in playbook_warnings)"
+        );
+        for (name, keys) in &closed {
+            assert_eq!(keys, &table[name], "{name}");
+        }
+    }
+}
