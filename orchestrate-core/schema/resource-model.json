@@ -463,7 +463,7 @@
     ],
     "worker_prometheus_source": "noetl/worker@d1c9584 src/metrics.rs, served on WORKER_METRICS_BIND, else 0.0.0.0:$PORT, else 0.0.0.0:9090"
   },
-  "model_version": 1,
+  "model_version": 2,
   "not_yet_measured": [
     "per-step latency of http, duckdb, postgres and mcp steps on prod",
     "latency of a hosted LLM call inside a real playbook step",

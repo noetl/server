@@ -36,7 +36,7 @@ use crate::dsl::{
 };
 
 /// Bumped when the shape (not the figures) changes.
-pub const RESOURCE_MODEL_VERSION: u32 = 1;
+pub const RESOURCE_MODEL_VERSION: u32 = 2;
 /// The date the non-code figures (measurements, cluster reads) were collected.
 pub const RESOURCE_MODEL_AS_OF: &str = "2026-11-11";
 
@@ -109,7 +109,7 @@ fn step_kinds() -> Value {
             "source": TOOL_RETRY_SRC
         },
         // Deprecated alias of `tool_retry`, kept so a reader of the old key still
-        // finds it (the shape is unchanged, so RESOURCE_MODEL_VERSION is not bumped).
+        // finds it (`tool_retry` is a new property, so RESOURCE_MODEL_VERSION is 2; the deprecated alias keeps version-1 readers working).
         // The old text said retry was inert; it no longer is.
         "retry_config_inert": {
             "label": "DEFAULT",

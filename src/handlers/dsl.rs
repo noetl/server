@@ -605,6 +605,28 @@ mod tests {
         assert!(f.iter().any(|x| x["rule"] == "retry_count_conflict"), "{r}");
     }
 
+    /// The shared parser's warnings and the tool-retry advice are both listed
+    /// (a shadowed binding once dropped the retry advice).
+    #[test]
+    fn retry_advice_and_parser_warnings_coexist() {
+        let doc = GOOD
+            .replace(
+                "    kind: python\n    code: \"result = 1\"\n",
+                "    kind: transfer\n    retry:\n      max_attempts: 2\n",
+            )
+            .replace("  next: end\n", "  vars: { total: 1 }\n  next: end\n");
+        let r = validate_document(kb(ToolKindGates::OFF), &doc);
+        let rules: Vec<&str> = r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["rule"].as_str().unwrap())
+            .collect();
+        assert!(rules.contains(&"retry_on_append_transfer"), "{r}");
+        assert!(rules.contains(&"ignored_field"), "{r}");
+        assert_eq!(r["valid"], true, "{r}");
+    }
+
     /// `retry:` on an append transfer is advice, not a rejection.
     #[test]
     fn retry_on_append_transfer_is_a_warning() {
