@@ -178,6 +178,11 @@
                   "description": "A Jinja template rendered at run time to a number.",
                   "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
                   "type": "string"
+                },
+                {
+                  "description": "A decimal with leading zeros (`01`), read as a number.",
+                  "pattern": "^[+-]?0[0-9]+$",
+                  "type": "string"
                 }
               ]
             },
@@ -198,6 +203,11 @@
                 {
                   "description": "A Jinja template rendered at run time to a number.",
                   "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                },
+                {
+                  "description": "A decimal with leading zeros (`01`), read as a number.",
+                  "pattern": "^[+-]?0[0-9]+$",
                   "type": "string"
                 }
               ]
@@ -262,6 +272,11 @@
                 {
                   "description": "A Jinja template rendered at run time to a number.",
                   "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}",
+                  "type": "string"
+                },
+                {
+                  "description": "A decimal with leading zeros (`01`), read as a number.",
+                  "pattern": "^[+-]?0[0-9]+$",
                   "type": "string"
                 }
               ]

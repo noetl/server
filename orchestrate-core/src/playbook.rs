@@ -850,14 +850,38 @@ pub trait TemplatedNumber: Copy + Sized {
     /// A plain scalar with leading zeros (`01`, `-007`), which serde_yaml
     /// reports as a string.
     fn from_leading_zero_digits(s: &str) -> Option<Self>;
+    /// The JSON Schema `pattern` of the non-template strings
+    /// [`Self::from_leading_zero_digits`] accepts, so the published schema
+    /// admits exactly the strings the parser does (review r3). `None` = no
+    /// non-template string is accepted.
+    const LEADING_ZERO_PATTERN: Option<&'static str>;
 }
 
 /// `[+-]0` followed by digits: a string under YAML 1.2, but a number to a
-/// plain `f64` field (serde_yaml's `digits_but_not_number`).
+/// plain `f64` field (serde_yaml's `digits_but_not_number`). The same set as
+/// [`LEADING_ZERO_DIGITS_PATTERN`].
 fn leading_zero_digits(s: &str) -> bool {
     let s = s.strip_prefix(['-', '+']).unwrap_or(s);
     s.len() > 1 && s.starts_with('0') && s[1..].bytes().all(|b| b.is_ascii_digit())
 }
+
+/// [`leading_zero_digits`] as a JSON Schema pattern.
+const LEADING_ZERO_DIGITS_PATTERN: &str = "^[+-]?0[0-9]+$";
+
+/// A string that a [`NumberOrTemplate`] reads as a template: `{{` followed
+/// later by `}}`, or `{%` followed later by `%}`. Exactly the schema's
+/// [`TEMPLATE_PATTERN`] (an unanchored search), so the parser and the schema
+/// accept the same strings (review r3); the looser
+/// `crate::template::contains_template_syntax` also takes `"}} {{"`.
+fn is_template_string(s: &str) -> bool {
+    let opens_then_closes =
+        |open: &str, close: &str| s.find(open).is_some_and(|at| s[at + 2..].contains(close));
+    opens_then_closes("{{", "}}") || opens_then_closes("{%", "%}")
+}
+
+/// [`is_template_string`] as a JSON Schema pattern.
+#[cfg_attr(not(feature = "json-schema"), allow(dead_code))]
+const TEMPLATE_PATTERN: &str = "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}";
 
 macro_rules! integer_literal_parity {
     () => {
@@ -874,6 +898,7 @@ macro_rules! integer_literal_parity {
         fn from_leading_zero_digits(_: &str) -> Option<Self> {
             None
         }
+        const LEADING_ZERO_PATTERN: Option<&'static str> = None;
     };
 }
 
@@ -960,11 +985,14 @@ impl TemplatedNumber for f64 {
     fn negative_zero() -> Self {
         -0.0
     }
+    /// Finite only, as serde_yaml's `parse_f64` (the plain field) required.
     fn from_leading_zero_digits(s: &str) -> Option<Self> {
         leading_zero_digits(s)
             .then(|| s.strip_prefix('+').unwrap_or(s).parse().ok())
             .flatten()
+            .filter(|f: &f64| f.is_finite())
     }
+    const LEADING_ZERO_PATTERN: Option<&'static str> = Some(LEADING_ZERO_DIGITS_PATTERN);
 }
 
 impl<T: TemplatedNumber> NumberOrTemplate<T> {
@@ -1003,11 +1031,21 @@ impl<T: TemplatedNumber> NumberOrTemplate<T> {
 /// `deserialize_any` classifies a plain scalar itself, which differs from what
 /// a plain `T` field parsed in a few lexical forms; the [`TemplatedNumber`]
 /// hooks map those back, so every scalar a plain `T` field read is read as the
-/// same value (`01` -> 1.0, `-0` -> -0.0 and 2^64 -> 1.8e19 for `f64`). What
-/// cannot be told apart through serde's data model: an `f64` field now also
-/// takes a hex/octal/binary integer (`0x10`), which arrives as the same
-/// integer as `16`, and a quoted leading-zero decimal (`"01"`), which arrives
-/// as the same string as the plain `01`.
+/// same value (`01` -> 1.0, `-0` -> -0.0 and 2^64 -> 1.8e19 for `f64`).
+///
+/// What cannot be told apart through serde's data model, so is a widening
+/// over the plain field: an `f64` field also takes a hex/octal/binary integer
+/// (`0x10`), which arrives as the same integer as `16`, and a quoted
+/// leading-zero decimal (`"01"`), which arrives as the same string as the
+/// plain `01` (serde_yaml reports no scalar style through `deserialize_any`).
+/// Refusing `"01"` would refuse the plain `01` the old field read.
+///
+/// Parser and published schema accept the same strings (review r3): a
+/// template ([`is_template_string`] = the schema's template pattern) on every
+/// field, plus, on an `f64` field only, a leading-zero decimal (the schema's
+/// [`TemplatedNumber::LEADING_ZERO_PATTERN`]; plain `01` is that same string
+/// in YAML's JSON data model). Every other string, `"5"` and `"abc"`
+/// included, is refused by both.
 impl<'de, T: Deserialize<'de> + TemplatedNumber> Deserialize<'de> for NumberOrTemplate<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         d.deserialize_any(number_or_template::NotVisitor(std::marker::PhantomData))
@@ -1066,7 +1104,7 @@ mod number_or_template {
             Self::number(v)
         }
         fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
-            if crate::template::contains_template_syntax(s) {
+            if super::is_template_string(s) {
                 Ok(NumberOrTemplate::Template(s.to_owned()))
             } else {
                 self.hooked(T::from_leading_zero_digits(s), de::Unexpected::Str(s))
@@ -1082,7 +1120,7 @@ mod number_or_template {
 }
 
 #[cfg(feature = "json-schema")]
-impl<T: schemars::JsonSchema> schemars::JsonSchema for NumberOrTemplate<T> {
+impl<T: schemars::JsonSchema + TemplatedNumber> schemars::JsonSchema for NumberOrTemplate<T> {
     fn inline_schema() -> bool {
         true
     }
@@ -1090,17 +1128,22 @@ impl<T: schemars::JsonSchema> schemars::JsonSchema for NumberOrTemplate<T> {
         format!("NumberOrTemplate_{}", T::schema_name()).into()
     }
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let number = generator.subschema_for::<T>();
-        schemars::json_schema!({
-            "anyOf": [
-                number,
-                {
-                    "type": "string",
-                    "description": "A Jinja template rendered at run time to a number.",
-                    "pattern": "\\{\\{[\\s\\S]*\\}\\}|\\{%[\\s\\S]*%\\}"
-                }
-            ]
-        })
+        let mut any_of = vec![
+            serde_json::to_value(generator.subschema_for::<T>()).expect("schema is JSON"),
+            serde_json::json!({
+                "type": "string",
+                "description": "A Jinja template rendered at run time to a number.",
+                "pattern": TEMPLATE_PATTERN
+            }),
+        ];
+        if let Some(pattern) = T::LEADING_ZERO_PATTERN {
+            any_of.push(serde_json::json!({
+                "type": "string",
+                "description": "A decimal with leading zeros (`01`), read as a number.",
+                "pattern": pattern
+            }));
+        }
+        schemars::json_schema!({ "anyOf": any_of })
     }
 }
 
@@ -2427,11 +2470,57 @@ mod tests {
         assert_eq!(both::<f64>("01").1, "Some(Some(1.0))");
         assert_eq!(both::<f64>("-0").1, "Some(Some(-0.0))");
         assert_eq!(both::<i64>("0x10").1, "Some(Some(16))");
+        // Review r3: a quoted leading-zero decimal reaches the visitor as the
+        // same string as the plain `01`, so an `f64` field must take it to keep
+        // reading the plain `01`; the published schema accepts that same
+        // string on `f64` fields (tests/schema_parity.rs), and nothing else
+        // that is not a template. Integer fields refuse it, as before.
         let quoted = both::<f64>("\"01\"");
         assert_eq!(
             (quoted.0.as_str(), quoted.1.as_str()),
             ("None", "Some(Some(1.0))")
         );
+        for s in ["\"01\"", "'01'", "\"abc\"", "\"5\"", "\"1.5\""] {
+            assert_eq!(both::<i64>(s), ("None".into(), "None".into()), "i64: {s}");
+            assert_eq!(both::<i32>(s), ("None".into(), "None".into()), "i32: {s}");
+        }
+        for s in ["\"abc\"", "\"5\"", "\"1.5\"", "\"0x10\"", "\" 01\""] {
+            assert_eq!(both::<f64>(s), ("None".into(), "None".into()), "f64: {s}");
+        }
+        // Finite only, as the plain field: `0` then 400 digits overflows.
+        let huge = format!("0{}", "9".repeat(400));
+        assert_eq!(both::<f64>(&huge), ("None".into(), "None".into()));
+    }
+
+    /// Review r3: a string is a template exactly when the schema's template
+    /// pattern (an unanchored `{{ ... }}` / `{% ... %}` search) matches it.
+    #[test]
+    fn number_or_template_strings_follow_the_schema_template_pattern() {
+        let read = |s: &str| serde_yaml::from_str::<NumberOrTemplate<i64>>(s).ok();
+        for s in [
+            "'{{ x }}'",
+            "'{{}}'",
+            "'a {{ x }} b'",
+            "'{% if a %}1{% endif %}'",
+            "'{%%}'",
+            "'{{ a }} }} {{'",
+        ] {
+            assert!(
+                matches!(read(s), Some(NumberOrTemplate::Template(_))),
+                "{s}"
+            );
+        }
+        for s in [
+            "'}} {{'",
+            "'%} {%'",
+            "'{{'",
+            "'{{}'",
+            "'{%}'",
+            "'{ { x } }'",
+            "'x'",
+        ] {
+            assert_eq!(read(s), None, "{s}");
+        }
     }
 
     #[test]

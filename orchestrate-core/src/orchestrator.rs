@@ -2421,6 +2421,75 @@ workflow:
         }
     }
 
+    /// noetl/server#617 review r3: a templated-limit cursor execution refolds
+    /// from its WAL to the same canonical digest as the live state (and a
+    /// serialised snapshot of it), the refold rebuilds the entry-resolved
+    /// limits, and the rendered limits do not enter the digest at all.
+    #[test]
+    fn templated_frame_limits_refold_from_the_wal_to_the_live_digest() {
+        use crate::state::{canonical_state_digest, WorkflowState};
+        let playbook = templated_cursor_playbook();
+        let mut events = started_then_start_done(serde_json::json!({
+            "batch": 7, "conc": 2, "lease": 30
+        }));
+        let entry = WorkflowOrchestrator::new()
+            .evaluate(&events, &playbook, Some("command.completed"))
+            .expect("evaluate ok");
+        let enter_ctx = entry
+            .events_to_emit
+            .iter()
+            .find(|e| e.event_type == "step.enter" && e.node_name.as_deref() == Some("cur"))
+            .and_then(|e| e.context.clone())
+            .expect("cursor step.enter emitted");
+        let mut enter = make_event("step.enter", Some("cur"));
+        enter.event_id = 5;
+        enter.result = Some(serde_json::json!({ "status": "ok", "context": enter_ctx }));
+        let mut claim = make_event("command.issued", Some("cur"));
+        claim.event_id = 6;
+        claim.meta =
+            Some(serde_json::json!({"command_id": "c0", "cursor": {"phase": "claim", "frame": 0}}));
+        events.extend([enter, claim]);
+
+        let live = WorkflowState::from_events(&events).expect("live fold");
+        assert_eq!(live.steps["cur"].cursor_frame_limits, Some((7, 2)));
+
+        // The WAL as persisted (JSON rows), refolded.
+        let wal = serde_json::to_string(&events).unwrap();
+        let replayed: Vec<Event> = serde_json::from_str(&wal).unwrap();
+        let refold = WorkflowState::from_events(&replayed).expect("refold");
+        assert_eq!(refold.steps["cur"].cursor_frame_limits, Some((7, 2)));
+        assert_eq!(
+            canonical_state_digest(&refold),
+            canonical_state_digest(&live)
+        );
+
+        // A serialised snapshot of the live state hashes the same.
+        let snapshot: WorkflowState =
+            serde_json::from_str(&serde_json::to_string(&live).unwrap()).unwrap();
+        assert_eq!(
+            canonical_state_digest(&snapshot),
+            canonical_state_digest(&live)
+        );
+
+        // The rendered limits are not part of the digest: the same WAL without
+        // the `__frame_*` keys (a pre-#617 writer) hashes identically.
+        let mut stripped = events.clone();
+        let ctx = stripped[4]
+            .result
+            .as_mut()
+            .and_then(|r| r.get_mut("context"))
+            .and_then(|c| c.as_object_mut())
+            .expect("step.enter context");
+        assert!(
+            ctx.remove("__frame_max_rows").is_some(),
+            "fixture lacks key"
+        );
+        assert!(ctx.remove("__frame_row_concurrency").is_some());
+        let old = WorkflowState::from_events(&stripped).expect("fold");
+        assert_eq!(old.steps["cur"].cursor_frame_limits, None);
+        assert_eq!(canonical_state_digest(&old), canonical_state_digest(&live));
+    }
+
     #[test]
     fn templated_frame_limit_that_is_not_a_number_fails_the_step() {
         let playbook = templated_cursor_playbook();

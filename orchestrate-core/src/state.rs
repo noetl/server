@@ -265,7 +265,15 @@ pub struct StepInfo {
     /// they rendered to against the entry context (transition `args`, arc
     /// `set`) on every later drive pass (noetl/server#617). `None` for a
     /// `step.enter` written before these keys existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// ⚠ `#[serde(skip)]` for the same reason as
+    /// [`Self::counted_iteration_commands`]: a serialised field would move
+    /// `canonical_state_digest` for every cursor execution and flip cross-store
+    /// parity to divergent across a rolling release. It is derived purely from
+    /// the `step.enter` event, and `apply_event` only runs from a full
+    /// [`WorkflowState::from_events`] replay, so every fold rebuilds it.
+    /// `cursor_frame_limits_never_move_the_digest` pins this.
+    #[serde(skip)]
     pub cursor_frame_limits: Option<(i64, usize)>,
 }
 
@@ -3028,5 +3036,49 @@ mod digest_invariance_tests {
             d1 == d2
         );
         assert_eq!(d1, d2, "duplicated replay changed the canonical digest");
+    }
+
+    /// A literal-limit cursor loop's WAL: `step.enter` (with or without the
+    /// noetl/server#617 `__frame_*` keys) then the frame-0 claim.
+    fn cursor_wal(with_frame_keys: bool) -> Vec<Event> {
+        let mut enter_ctx = serde_json::json!({ "__cursor_loop": true });
+        if with_frame_keys {
+            enter_ctx["__frame_max_rows"] = serde_json::json!(5);
+            enter_ctx["__frame_row_concurrency"] = serde_json::json!(2);
+        }
+        let mut enter = ev("step.enter", "cur", "e0", 2);
+        enter.result = Some(serde_json::json!({ "status": "ok", "context": enter_ctx }));
+        let mut claim = ev("command.issued", "cur", "c0", 3);
+        claim.meta = Some(serde_json::json!({
+            "command_id": "c0", "cursor": { "phase": "claim", "frame": 0 }
+        }));
+        vec![ev("playbook_started", "start", "s0", 1), enter, claim]
+    }
+
+    /// noetl/server#617 review r3: `cursor_frame_limits` must not move the
+    /// canonical digest. The pinned digest is what origin/main (before the
+    /// field and the `__frame_*` step.enter keys existed) computes for the
+    /// same cursor execution; this branch's WAL now carries the keys, and the
+    /// fold must still hash byte-identically.
+    #[test]
+    fn cursor_frame_limits_never_move_the_digest() {
+        // Computed on origin/main 5d1cd6fd by folding `cursor_wal(false)`.
+        const MAIN_DIGEST: &str =
+            "2f4cb7b82a6b516bc19d60bf364869786ffb2ef4327c7879361f0a50f4a79753";
+        const MAIN_STEP_JSON: &str = r#"{"name":"cur","state":"command_issued","entered_at":"1970-01-01T00:00:00Z","attempt":0,"is_cursor":true,"cursor_issued":{"c0":["claim",0]},"cursor_frames":{"0":{"claim_completed":false,"claim_rows":[],"body_issued":0,"body_completed":0}}}"#;
+        let old = WorkflowState::from_events(&cursor_wal(false)).expect("fold");
+        let new = WorkflowState::from_events(&cursor_wal(true)).expect("fold");
+        // Non-vacuous: the new WAL really populates the field.
+        assert_eq!(new.steps["cur"].cursor_frame_limits, Some((5, 2)));
+        assert!(new.steps["cur"].is_cursor);
+        for (which, s) in [("old WAL", &old), ("new WAL", &new)] {
+            assert_eq!(
+                serde_json::to_string(&s.steps["cur"]).unwrap(),
+                MAIN_STEP_JSON,
+                "{which}: StepInfo JSON moved"
+            );
+        }
+        assert_eq!(canonical_state_digest(&old), MAIN_DIGEST);
+        assert_eq!(canonical_state_digest(&new), MAIN_DIGEST);
     }
 }
