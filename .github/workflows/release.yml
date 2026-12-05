@@ -89,11 +89,23 @@ jobs:
   publish-crate:
     runs-on: ubuntu-latest
     needs: verify-version
-    env:
-      CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+    # ⚠ No job-level env with the crates.io token. The secret is read in exactly
+    # two steps: `id: token` (which only records whether it is set, as a
+    # boolean output, and never prints it) and the publish step itself. Checkout,
+    # the toolchain action and the lookup never see the credential.
     outputs:
       core_version: ${{ steps.core.outputs.version }}
     steps:
+      - name: Is CRATES_IO_TOKEN set? (boolean only, never printed)
+        id: token
+        env:
+          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          if [[ -n "${CRATES_IO_TOKEN:-}" ]]; then
+            echo "has_token=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_token=false" >> "${GITHUB_OUTPUT}"
+          fi
       # ⚠ NO root version stamp in this job, on purpose. The only crate it
       # publishes is `noetl-orchestrate-core`, which is versioned independently
       # in orchestrate-core/Cargo.toml (the noetl-server crate is intentionally
@@ -113,7 +125,8 @@ jobs:
       #   1. look the version up on the public sparse index (no auth needed);
       #   2. already there  -> nothing to do (re-runs, or a release that did not
       #      bump the core, which moves far less often than the server);
-      #   3. absent + token -> publish it;
+      #   3. absent + token -> publish it; if cargo publish fails for ANY reason,
+      #      succeed only if the exact version is on the index afterwards;
       #   4. absent, no token -> FAIL. Skipping here is what let a release go out
       #      with the crate missing; github-release requires this job to succeed.
       # Guarded by tests/release_pipeline_guards.rs.
@@ -148,20 +161,33 @@ jobs:
         if: ${{ steps.core.outputs.published == 'true' }}
         run: echo "noetl-orchestrate-core ${{ steps.core.outputs.version }} is already on crates.io; skipping publish."
       - name: Publish noetl-orchestrate-core
-        if: ${{ env.CRATES_IO_TOKEN != '' && steps.core.outputs.published != 'true' }}
+        if: ${{ steps.token.outputs.has_token == 'true' && steps.core.outputs.published != 'true' }}
         env:
-          CARGO_REGISTRY_TOKEN: ${{ env.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          VER: ${{ steps.core.outputs.version }}
         run: |
           set -euo pipefail
           # cargo publish waits for the version to appear in the index itself.
-          # "already exists" covers a concurrent run winning the race.
-          OUTPUT="$(cargo publish -p noetl-orchestrate-core 2>&1)" || {
-            echo "$OUTPUT"
-            echo "$OUTPUT" | grep -q "already exists" && echo "already published; continuing." || exit 1
-          }
-          echo "$OUTPUT"
+          if cargo publish -p noetl-orchestrate-core; then exit 0; fi
+          # ANY publish failure: succeed only if the exact version is now on the
+          # sparse index (a concurrent run won the race). Never trust the error
+          # text. Retries cover the index CDN lag (about a minute).
+          echo "::warning::cargo publish failed; re-checking the crates.io sparse index for noetl-orchestrate-core ${VER}"
+          INDEX="${RUNNER_TEMP}/noetl-orchestrate-core.recheck"
+          for attempt in 1 2 3 4 5 6 7 8 9; do
+            CODE="$(curl -sS -A 'noetl-release-ci' -o "${INDEX}" -w '%{http_code}' \
+              https://index.crates.io/no/et/noetl-orchestrate-core || true)"
+            if [[ "${CODE}" == "200" ]] && jq -r '.vers' "${INDEX}" | grep -Fxq "${VER}"; then
+              echo "noetl-orchestrate-core ${VER} is on crates.io (published by another run); continuing."
+              exit 0
+            fi
+            echo "attempt ${attempt}: ${VER} not on the index yet (HTTP ${CODE:-none})"
+            sleep 10
+          done
+          echo "::error::cargo publish failed and noetl-orchestrate-core ${VER} is not on the crates.io sparse index; not creating a release without it."
+          exit 1
       - name: Fail — core version not on crates.io and no CRATES_IO_TOKEN
-        if: ${{ env.CRATES_IO_TOKEN == '' && steps.core.outputs.published != 'true' }}
+        if: ${{ steps.token.outputs.has_token != 'true' && steps.core.outputs.published != 'true' }}
         env:
           VER: ${{ steps.core.outputs.version }}
         run: |

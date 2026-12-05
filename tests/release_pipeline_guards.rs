@@ -580,7 +580,7 @@ fn publish_detection_fixtures() {
     );
 
     // Workflow expressions are not split on their && / ||.
-    let gate = "if: ${{ env.CRATES_IO_TOKEN != '' && steps.core.outputs.published != 'true' }}\n";
+    let gate = "if: ${{ steps.token.outputs.has_token == 'true' && steps.core.outputs.published != 'true' }}\n";
     assert_eq!(code_lines(gate), [gate.trim()]);
 }
 
@@ -656,12 +656,14 @@ fn github_release_waits_for_the_core_publish() {
             .find(|l| l.starts_with("if:"))
             .map(str::to_string)
     };
+    // The step's own `id:` line, not a comment that mentions it.
+    let has_id = |s: &str, id: &str| s.lines().any(|l| l.trim() == format!("id: {id}"));
 
     // 1. The lookup: exact version from orchestrate-core/Cargo.toml against the
     //    public sparse index, not gated on the token (it must always run).
     let lookup = steps
         .iter()
-        .find(|s| s.contains("id: core"))
+        .find(|s| has_id(s, "core"))
         .expect("publish-crate has no `id: core` version-lookup step");
     let lookup_code = code_lines(lookup).join("\n");
     for needle in [
@@ -680,7 +682,9 @@ fn github_release_waits_for_the_core_publish() {
         "the core lookup step must always run"
     );
 
-    // 2. Every publish is gated on the token AND on the version being absent.
+    // 2. Every publish is gated on the token AND on the version being absent,
+    //    and any publish failure re-checks the exact version on the index
+    //    instead of trusting the error text.
     let publish_steps: Vec<&&str> = steps
         .iter()
         .filter(|s| !cargo_publishes(s).is_empty())
@@ -692,17 +696,130 @@ fn github_release_waits_for_the_core_publish() {
     for s in &publish_steps {
         let cond = step_if(s).unwrap_or_default();
         assert!(
-            cond.contains("env.CRATES_IO_TOKEN != ''")
+            cond.contains("steps.token.outputs.has_token == 'true'")
                 && cond.contains("steps.core.outputs.published != 'true'"),
             "a publish-crate step runs cargo publish without the token + \
              not-yet-published gate: `{cond}`"
         );
+        let code = code_lines(s).join("\n");
+        assert!(
+            !code.contains("already exists"),
+            "the publish step trusts cargo's error text again; re-check the index"
+        );
+        assert!(
+            code.contains("https://index.crates.io/no/et/noetl-orchestrate-core")
+                && code.contains("grep -Fxq \"${VER}\"")
+                && s.contains("VER: ${{ steps.core.outputs.version }}"),
+            "after a failed cargo publish the step must re-query the sparse \
+             index for the exact core version"
+        );
+        // ...and nothing exits 0 on the failure path before the index match:
+        // the only `exit 0`s are the successful publish itself and the branch
+        // that found the exact version. The step ends in `exit 1`.
+        let raw: Vec<&str> = s
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let matched = raw
+            .iter()
+            .position(|l| l.contains("grep -Fxq \"${VER}\""))
+            .unwrap_or(usize::MAX);
+        for (i, l) in raw.iter().enumerate() {
+            if l.contains("exit 0") {
+                assert!(
+                    (l.starts_with("if cargo publish ") && l.ends_with("then exit 0; fi"))
+                        || i > matched,
+                    "the publish step can exit 0 after a failed cargo publish \
+                     without the index re-check: `{l}`"
+                );
+            }
+        }
+        assert_eq!(
+            raw.last().copied(),
+            Some("exit 1"),
+            "the publish step must end in `exit 1` (version not found after a failed publish)"
+        );
     }
 
-    // 3. No token and the version absent => the job FAILS.
+    // 3. The crates.io token is step-scoped: never in a job- or workflow-level
+    //    env, and read only by the boolean `id: token` step and the publish
+    //    step(s). The `id: token` step runs no action and prints nothing.
+    for (j, b) in &jobs {
+        let job_env = b
+            .split("\n    steps:")
+            .next()
+            .unwrap_or_default()
+            .contains("secrets.CRATES_IO_TOKEN");
+        assert!(
+            !job_env,
+            "job `{j}` exposes secrets.CRATES_IO_TOKEN job-wide; scope it to the publish step"
+        );
+        if j != "publish-crate" {
+            assert!(
+                !b.contains("secrets.CRATES_IO_TOKEN"),
+                "job `{j}` reads secrets.CRATES_IO_TOKEN"
+            );
+        }
+    }
+    assert!(
+        !include_str!("../.github/workflows/release.yml")
+            .split("\njobs:")
+            .next()
+            .unwrap_or_default()
+            .contains("CRATES_IO_TOKEN"),
+        "CRATES_IO_TOKEN is set at workflow level"
+    );
+    let token_step = steps
+        .iter()
+        .find(|s| has_id(s, "token"))
+        .expect("publish-crate has no `id: token` has-token step");
+    assert!(
+        step_if(token_step).is_none() && !token_step.contains("uses:"),
+        "the has-token step must always run and must not run an action"
+    );
+    // Raw (non-comment) lines: code_lines() drops pure echos, which is exactly
+    // what writes the output and what could leak the token.
+    let token_lines: Vec<&str> = token_step
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    for want in [
+        "echo \"has_token=true\" >> \"${GITHUB_OUTPUT}\"",
+        "echo \"has_token=false\" >> \"${GITHUB_OUTPUT}\"",
+    ] {
+        assert!(
+            token_lines.contains(&want),
+            "the has-token step must write has_token=true/false (`{want}`)"
+        );
+    }
+    assert!(
+        !token_lines.iter().any(|l| l.contains("CRATES_IO_TOKEN")
+            && !l.contains("[[ -n \"${CRATES_IO_TOKEN:-}\" ]]")
+            && !l.starts_with("CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}")
+            && !l.starts_with("- name:")
+            && !l.starts_with("name:")),
+        "the has-token step may only test the token for emptiness, never print or reuse it"
+    );
+    for s in &steps {
+        if s.contains("secrets.CRATES_IO_TOKEN") {
+            assert!(
+                has_id(s, "token") || !cargo_publishes(s).is_empty(),
+                "a publish-crate step that neither checks for nor publishes with \
+                 the token reads secrets.CRATES_IO_TOKEN:\n{s}"
+            );
+        }
+        assert!(
+            !s.contains("env.CRATES_IO_TOKEN"),
+            "a publish-crate step still reads a job-level env.CRATES_IO_TOKEN"
+        );
+    }
+
+    // 4. No token and the version absent => the job FAILS.
     let fails = steps.iter().any(|s| {
         let cond = step_if(s).unwrap_or_default();
-        cond.contains("env.CRATES_IO_TOKEN == ''")
+        cond.contains("steps.token.outputs.has_token != 'true'")
             && cond.contains("steps.core.outputs.published != 'true'")
             && code_lines(s)
                 .iter()
@@ -715,9 +832,9 @@ fn github_release_waits_for_the_core_publish() {
     );
     // ...and nothing merely skips on a missing token any more.
     assert!(
-        !steps
-            .iter()
-            .any(|s| step_if(s).is_some_and(|c| c == "if: ${{ env.CRATES_IO_TOKEN == '' }}")),
+        !steps.iter().any(|s| step_if(s).is_some_and(|c| {
+            c.contains("has_token") && !c.contains("steps.core.outputs.published != 'true'")
+        })),
         "a token-only skip step is back in publish-crate"
     );
 }
