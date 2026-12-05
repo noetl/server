@@ -106,4 +106,3 @@ jobs:
       # fixed or scoped. An unexplained `-A` is how a gate quietly stops gating.
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
