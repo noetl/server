@@ -1980,7 +1980,7 @@ checksum = "fcdc9657471e917de19608a327a65eafb0d4bef5df5271c991c85982a5ccdf07"
 
 [[package]]
 name = "noetl-orchestrate-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2000,7 +2000,8 @@ dependencies = [
 [[package]]
 name = "noetl-rhai-pure"
 version = "0.1.0"
-source = "git+https://github.com/noetl/tools?rev=faf8a33f5be4848730ffb6eb4dc32fc42a222cf7#faf8a33f5be4848730ffb6eb4dc32fc42a222cf7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb99a2de326885e318f85c049ee710b43be68e53d39c80a19051c06a0a90d68f"
 
 [[package]]
 name = "noetl-server"

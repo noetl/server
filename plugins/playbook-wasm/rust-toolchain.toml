@@ -1,0 +1,11 @@
+# Same pin as the repo root (see ../../rust-toolchain.toml), plus the wasm32
+# target this crate compiles playbooks to. Lives here, not at the root, so only
+# plugins/playbook-wasm (the `playbook-wasm` CI job and ci/hot_reload.sh, both
+# run from this directory) provisions the target. rustup's closest-file lookup
+# means this file REPLACES the root one here, so keep the channel in sync when
+# the root pin is bumped.
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

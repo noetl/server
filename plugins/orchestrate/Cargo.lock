@@ -701,12 +701,13 @@ dependencies = [
 
 [[package]]
 name = "noetl-orchestrate-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "hex",
  "minijinja",
+ "noetl-rhai-pure",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -726,6 +727,12 @@ dependencies = [
  "serde_yaml",
  "wasmtime",
 ]
+
+[[package]]
+name = "noetl-rhai-pure"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb99a2de326885e318f85c049ee710b43be68e53d39c80a19051c06a0a90d68f"
 
 [[package]]
 name = "num-traits"

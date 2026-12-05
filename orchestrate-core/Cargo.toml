@@ -1,6 +1,6 @@
 [package]
 name = "noetl-orchestrate-core"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "Pure orchestrator drive core for NoETL — compiles to the server (native) and to a wasm32 system plug-in (the system/orchestrate kernel service). noetl/ai-meta#108."
 license = "Apache-2.0"
@@ -29,9 +29,10 @@ serde_yaml = "0.9"
 
 # catalog::purity for `kind: rhai`: the host-only function list and the
 # build-time scanner, WITHOUT the rhai engine (default-features = false), so
-# the control plane carries no rhai. noetl/tools' lean member; switch to the
-# crates.io release (0.1) once noetl-tools publishes it.
-noetl-rhai-pure = { git = "https://github.com/noetl/tools", rev = "faf8a33f5be4848730ffb6eb4dc32fc42a222cf7", default-features = false }
+# the control plane carries no rhai. noetl/tools' lean member, from crates.io
+# (0.1.0, byte-identical to noetl/tools rev faf8a33). A registry dependency, so
+# `cargo publish -p noetl-orchestrate-core` accepts it.
+noetl-rhai-pure = { version = "0.1.0", default-features = false }
 
 # DSL knowledge base (ai-meta RFC `dsl-knowledge-base.md`): derive the playbook
 # JSON Schema from the authoring types below.  OPTIONAL so the wasm32
