@@ -1,4 +1,4 @@
-//! noetl/server#2 — `/api/postgres/execute` runs on ONE connection, keeps
+//! product-fix plan #2 — `/api/postgres/execute` runs on ONE connection, keeps
 //! `search_path` transaction-local, enforces read-only in the database, and
 //! applies a statement timeout and a row cap.
 //!

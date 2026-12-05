@@ -133,7 +133,7 @@ impl ExecuteLimits {
     }
 }
 
-/// Refuse request fields this endpoint does not honour (noetl/server#2).
+/// Refuse request fields this endpoint does not honour (product-fix plan #2).
 ///
 /// They used to be accepted and silently ignored, so a caller asking for a
 /// remote database got the NoETL database instead. The message names the
@@ -265,7 +265,7 @@ pub async fn execute_postgres(
         )));
     }
 
-    // noetl/server#2 — refuse fields that used to be silently ignored.
+    // product-fix plan #2 — refuse fields that used to be silently ignored.
     reject_unsupported_fields(&request)?;
 
     let sql = match query {
