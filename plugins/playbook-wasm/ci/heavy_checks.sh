@@ -25,6 +25,7 @@ if [[ "${1:-}" == "--remote" ]]; then
   REF="${3:-$(git rev-parse HEAD)}"
   # shellcheck disable=SC2029  # REF and REPO_URL are meant to expand locally.
   ssh "${AMD_HOST}" "set -euo pipefail
+    [ -f \"\$HOME/.cargo/env\" ] && . \"\$HOME/.cargo/env\"
     T=\$(mktemp -d /tmp/noetl-server-heavy.XXXXXX)
     trap 'rm -rf \"\$T\"' EXIT
     git clone --quiet --filter=blob:none '${REPO_URL}' \"\$T/server\"
@@ -34,6 +35,7 @@ if [[ "${1:-}" == "--remote" ]]; then
   exit $?
 fi
 
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 cd "$(dirname "$0")/.."
 start=$(date +%s)
 cargo test --all-targets --locked
