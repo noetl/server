@@ -1899,9 +1899,10 @@ fn workflow_graph(wf: &str) -> Graph {
 
 /// Does this job push a server image, a manifest / `latest` tag, or an Artifact
 /// Registry artifact? Detected from what it DOES, not from its name, so a new
-/// or renamed publishing job is covered without editing a list.
+/// or renamed publishing job is covered without editing a list. Judged on CODE
+/// only (comments and pure `echo`s dropped), like `PUBLISH_MARKERS`.
 fn publishes_server_artifact(job: &GraphJob) -> bool {
-    let t = &job.text;
+    let t = &job.code;
     [
         "docker/build-push-action",
         "imagetools create",
@@ -2645,6 +2646,27 @@ fn workflow_policy_fixtures() {
         &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
     );
     assert!(v.is_empty(), "{v:?}");
+    // Same for a server-artifact marker: an echoed `docker push` is prose...
+    let echoed_push = "jobs:\n  t:\n    runs-on: x\n    steps:\n      - run: echo \"docker push ghcr.io/noetl/server:1 happens in release.yml\"\n";
+    let v = workflow_policy_violations(
+        &[f("t.yml", echoed_push)],
+        &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+    );
+    assert!(v.is_empty(), "{v:?}");
+    // ...while a real `docker push` in a run: step still publishes.
+    let real_push = echoed_push.replace(
+        "      - run: echo \"docker push ghcr.io/noetl/server:1 happens in release.yml\"\n",
+        "      - run: docker push ghcr.io/noetl/server:1\n",
+    );
+    assert_ne!(real_push, echoed_push, "fixture replace did not apply");
+    let v = workflow_policy_violations(
+        &[f("t.yml", &real_push)],
+        &[("t.yml", WorkflowPolicy::NotPublishing { reason: "checks" })],
+    );
+    assert!(
+        v.iter().any(|m| m.contains("classified NotPublishing")),
+        "{v:?}"
+    );
     // Exemptions need a reason and must still be true.
     let v = workflow_policy_violations(
         &[f("t.yml", prose)],
