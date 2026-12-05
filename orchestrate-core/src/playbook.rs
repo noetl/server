@@ -935,61 +935,308 @@ pub enum NextSpec {
 // Anything else, or a shape whose variants all fail, gets the error text the
 // untagged derive produced. `Serialize` and the JSON Schema stay untagged (the
 // attribute above), so the wire and schema forms are unchanged.
+//
+// The shape buffer is lossless (review r4). `serde_json::Value` maps a
+// non-finite float to `null`, so buffering YAML `.nan`/`.inf`/`-.inf` straight
+// into it made `when: .nan` decode as "no condition" (an unconditional
+// transition) and `args`/`set`/`spec: .nan` silently vanish. The buffer is now
+// filled through `finite_guard::Guard`, which turns any non-finite float at any
+// depth of `next` into a type error at the visitor, before `serde_json` sees
+// it. Every other event (including how map keys are read) passes through
+// untouched, so every value the buffer does hold is exactly the input, and all
+// previously accepted finite inputs decode as before.
 impl<'de> Deserialize<'de> for NextSpec {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::Error;
-        use serde_json::Value;
+        let value = serde_json::Value::deserialize(finite_guard::Guard(deserializer))?;
+        decode_next_value::<D::Error>(value)
+    }
+}
 
-        /// The sequence-shaped forms, tried in the old variant order.
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum SeqForm {
-            Targets(Vec<CanonicalNextTarget>),
-            List(Vec<String>),
+/// A transparent `Deserializer` adapter that rejects non-finite floats (YAML
+/// `.nan`, `.inf`, `-.inf`), which JSON values cannot represent, instead of
+/// letting `serde_json::Value` coerce them to `null`. It wraps every nested
+/// deserializer (sequence elements, map keys and values, `Some`, newtypes), so
+/// the check holds at any depth; all other events are forwarded unchanged.
+mod finite_guard {
+    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    const NON_FINITE: &str = "invalid type: non-finite float (.nan/.inf/-.inf); \
+         `next` values must be JSON-representable";
+
+    pub(super) struct Guard<D>(pub D);
+    struct GuardVisitor<V>(V);
+    struct GuardSeed<T>(T);
+    struct GuardSeq<A>(A);
+    struct GuardMap<A>(A);
+
+    macro_rules! forward {
+        ($($method:ident),* $(,)?) => {$(
+            fn $method<V: Visitor<'de>>(self, v: V) -> Result<V::Value, D::Error> {
+                self.0.$method(GuardVisitor(v))
+            }
+        )*};
+    }
+
+    impl<'de, D: Deserializer<'de>> Deserializer<'de> for Guard<D> {
+        type Error = D::Error;
+
+        forward!(
+            deserialize_any,
+            deserialize_bool,
+            deserialize_i8,
+            deserialize_i16,
+            deserialize_i32,
+            deserialize_i64,
+            deserialize_i128,
+            deserialize_u8,
+            deserialize_u16,
+            deserialize_u32,
+            deserialize_u64,
+            deserialize_u128,
+            deserialize_f32,
+            deserialize_f64,
+            deserialize_char,
+            deserialize_str,
+            deserialize_string,
+            deserialize_bytes,
+            deserialize_byte_buf,
+            deserialize_option,
+            deserialize_unit,
+            deserialize_seq,
+            deserialize_map,
+            deserialize_identifier,
+            deserialize_ignored_any,
+        );
+
+        fn deserialize_unit_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            v: V,
+        ) -> Result<V::Value, D::Error> {
+            self.0.deserialize_unit_struct(name, GuardVisitor(v))
         }
 
-        // Same text the untagged derive emitted, so error messages for
-        // malformed `next` values keep their established wording.
-        let no_match =
-            || D::Error::custom("data did not match any variant of untagged enum NextSpec");
-
-        // The same positional trap one level down: a target, arc or router
-        // spec written as a sequence (`[[end]]`, `arcs: [[end]]`,
-        // `spec: [exclusive]`) would fill the struct's fields by position.
-        // Only maps may decode into those structs.
-        let all_maps = |items: &[Value]| items.iter().all(Value::is_object);
-
-        match Value::deserialize(deserializer)? {
-            Value::String(s) => Ok(NextSpec::Single(s)),
-            Value::Array(items) => {
-                let shape_ok = all_maps(&items) || items.iter().all(Value::is_string);
-                if !shape_ok {
-                    return Err(no_match());
-                }
-                match serde_json::from_value::<SeqForm>(Value::Array(items)) {
-                    Ok(SeqForm::Targets(t)) => Ok(NextSpec::Targets(t)),
-                    Ok(SeqForm::List(l)) => Ok(NextSpec::List(l)),
-                    Err(_) => Err(no_match()),
-                }
-            }
-            Value::Object(map) => {
-                let spec_ok = !matches!(map.get("spec"), Some(Value::Array(_)));
-                let arcs_ok = match map.get("arcs") {
-                    Some(Value::Array(arcs)) => all_maps(arcs),
-                    _ => true,
-                };
-                if !(spec_ok && arcs_ok) {
-                    return Err(no_match());
-                }
-                serde_json::from_value::<NextRouter>(Value::Object(map))
-                    .map(NextSpec::Router)
-                    .map_err(|_| no_match())
-            }
-            _ => Err(no_match()),
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            v: V,
+        ) -> Result<V::Value, D::Error> {
+            self.0.deserialize_newtype_struct(name, GuardVisitor(v))
         }
+
+        fn deserialize_tuple<V: Visitor<'de>>(
+            self,
+            len: usize,
+            v: V,
+        ) -> Result<V::Value, D::Error> {
+            self.0.deserialize_tuple(len, GuardVisitor(v))
+        }
+
+        fn deserialize_tuple_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            len: usize,
+            v: V,
+        ) -> Result<V::Value, D::Error> {
+            self.0.deserialize_tuple_struct(name, len, GuardVisitor(v))
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            v: V,
+        ) -> Result<V::Value, D::Error> {
+            self.0.deserialize_struct(name, fields, GuardVisitor(v))
+        }
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            variants: &'static [&'static str],
+            v: V,
+        ) -> Result<V::Value, D::Error> {
+            self.0.deserialize_enum(name, variants, GuardVisitor(v))
+        }
+
+        fn is_human_readable(&self) -> bool {
+            self.0.is_human_readable()
+        }
+    }
+
+    impl<'de, V: Visitor<'de>> Visitor<'de> for GuardVisitor<V> {
+        type Value = V::Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            self.0.expecting(f)
+        }
+        fn visit_bool<E: de::Error>(self, x: bool) -> Result<V::Value, E> {
+            self.0.visit_bool(x)
+        }
+        fn visit_i64<E: de::Error>(self, x: i64) -> Result<V::Value, E> {
+            self.0.visit_i64(x)
+        }
+        fn visit_i128<E: de::Error>(self, x: i128) -> Result<V::Value, E> {
+            self.0.visit_i128(x)
+        }
+        fn visit_u64<E: de::Error>(self, x: u64) -> Result<V::Value, E> {
+            self.0.visit_u64(x)
+        }
+        fn visit_u128<E: de::Error>(self, x: u128) -> Result<V::Value, E> {
+            self.0.visit_u128(x)
+        }
+        fn visit_f32<E: de::Error>(self, x: f32) -> Result<V::Value, E> {
+            if !x.is_finite() {
+                return Err(E::custom(NON_FINITE));
+            }
+            self.0.visit_f32(x)
+        }
+        fn visit_f64<E: de::Error>(self, x: f64) -> Result<V::Value, E> {
+            if !x.is_finite() {
+                return Err(E::custom(NON_FINITE));
+            }
+            self.0.visit_f64(x)
+        }
+        fn visit_char<E: de::Error>(self, x: char) -> Result<V::Value, E> {
+            self.0.visit_char(x)
+        }
+        fn visit_str<E: de::Error>(self, x: &str) -> Result<V::Value, E> {
+            self.0.visit_str(x)
+        }
+        fn visit_borrowed_str<E: de::Error>(self, x: &'de str) -> Result<V::Value, E> {
+            self.0.visit_borrowed_str(x)
+        }
+        fn visit_string<E: de::Error>(self, x: String) -> Result<V::Value, E> {
+            self.0.visit_string(x)
+        }
+        fn visit_bytes<E: de::Error>(self, x: &[u8]) -> Result<V::Value, E> {
+            self.0.visit_bytes(x)
+        }
+        fn visit_borrowed_bytes<E: de::Error>(self, x: &'de [u8]) -> Result<V::Value, E> {
+            self.0.visit_borrowed_bytes(x)
+        }
+        fn visit_byte_buf<E: de::Error>(self, x: Vec<u8>) -> Result<V::Value, E> {
+            self.0.visit_byte_buf(x)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<V::Value, E> {
+            self.0.visit_none()
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<V::Value, D::Error> {
+            self.0.visit_some(Guard(d))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<V::Value, E> {
+            self.0.visit_unit()
+        }
+        fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<V::Value, D::Error> {
+            self.0.visit_newtype_struct(Guard(d))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<V::Value, A::Error> {
+            self.0.visit_seq(GuardSeq(a))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<V::Value, A::Error> {
+            self.0.visit_map(GuardMap(a))
+        }
+        // `visit_enum` is deliberately not forwarded: `serde_json::Value`
+        // (the only visitor this adapter feeds) has no enum form, so the
+        // default "invalid type: enum" rejection is what it produced before.
+    }
+
+    impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for GuardSeed<T> {
+        type Value = T::Value;
+
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<T::Value, D::Error> {
+            self.0.deserialize(Guard(d))
+        }
+    }
+
+    impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for GuardSeq<A> {
+        type Error = A::Error;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, A::Error> {
+            self.0.next_element_seed(GuardSeed(seed))
+        }
+        fn size_hint(&self) -> Option<usize> {
+            self.0.size_hint()
+        }
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for GuardMap<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, A::Error> {
+            self.0.next_key_seed(GuardSeed(seed))
+        }
+        fn next_value_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<T::Value, A::Error> {
+            self.0.next_value_seed(GuardSeed(seed))
+        }
+        fn size_hint(&self) -> Option<usize> {
+            self.0.size_hint()
+        }
+    }
+}
+
+/// The shape dispatch proper, over a JSON value that holds the input exactly.
+fn decode_next_value<E: serde::de::Error>(value: serde_json::Value) -> Result<NextSpec, E> {
+    use serde_json::Value;
+
+    /// The sequence-shaped forms, tried in the old variant order.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SeqForm {
+        Targets(Vec<CanonicalNextTarget>),
+        List(Vec<String>),
+    }
+
+    // Same text the untagged derive emitted, so error messages for
+    // malformed `next` values keep their established wording.
+    let no_match = || E::custom("data did not match any variant of untagged enum NextSpec");
+
+    // The same positional trap one level down: a target, arc or router
+    // spec written as a sequence (`[[end]]`, `arcs: [[end]]`,
+    // `spec: [exclusive]`) would fill the struct's fields by position.
+    // Only maps may decode into those structs.
+    let all_maps = |items: &[Value]| items.iter().all(Value::is_object);
+
+    match value {
+        Value::String(s) => Ok(NextSpec::Single(s)),
+        Value::Array(items) => {
+            let shape_ok = all_maps(&items) || items.iter().all(Value::is_string);
+            if !shape_ok {
+                return Err(no_match());
+            }
+            match serde_json::from_value::<SeqForm>(Value::Array(items)) {
+                Ok(SeqForm::Targets(t)) => Ok(NextSpec::Targets(t)),
+                Ok(SeqForm::List(l)) => Ok(NextSpec::List(l)),
+                Err(_) => Err(no_match()),
+            }
+        }
+        Value::Object(map) => {
+            let spec_ok = !matches!(map.get("spec"), Some(Value::Array(_)));
+            let arcs_ok = match map.get("arcs") {
+                Some(Value::Array(arcs)) => all_maps(arcs),
+                _ => true,
+            };
+            if !(spec_ok && arcs_ok) {
+                return Err(no_match());
+            }
+            serde_json::from_value::<NextRouter>(Value::Object(map))
+                .map(NextSpec::Router)
+                .map_err(|_| no_match())
+        }
+        _ => Err(no_match()),
     }
 }
 
