@@ -10,7 +10,8 @@ use sqlx::{Column, Row};
 use crate::db::DbPool;
 use crate::error::AppError;
 
-/// Request for executing PostgreSQL queries or procedures.
+/// Request for executing one PostgreSQL statement (no procedure calls, no
+/// bind parameters; see the field docs).
 #[derive(Debug, Clone, Deserialize)]
 pub struct PostgresExecuteRequest {
     /// SQL query to execute.
@@ -334,8 +335,11 @@ pub enum ExecuteError {
     TooManyRows {
         max_rows: usize,
     },
-    /// The read-only transaction refused a write (SQLSTATE 25006) that the
-    /// keyword check let through, e.g. `SELECT nextval(...)`.
+    /// The read-only transaction this request opened refused a write
+    /// (SQLSTATE 25006) that the keyword check let through, e.g.
+    /// `SELECT nextval(...)`. Only produced when `run_statement` was asked for
+    /// `read_only`; a 25006 from a role/database/session-level read-only
+    /// setting stays [`ExecuteError::Other`] with the original database error.
     ReadOnlyViolation,
     Other(AppError),
 }
@@ -371,7 +375,11 @@ impl From<ExecuteError> for AppError {
 }
 
 /// Map PostgreSQL's own refusals onto [`ExecuteError`].
-fn classify(e: sqlx::Error, limits: ExecuteLimits) -> ExecuteError {
+///
+/// SQLSTATE 25006 is attributed to the read-only policy only when this
+/// request asked for a read-only transaction (`read_only`); otherwise the
+/// read-only state comes from elsewhere and the original error is kept.
+fn classify(e: sqlx::Error, limits: ExecuteLimits, read_only: bool) -> ExecuteError {
     if let sqlx::Error::Database(ref db) = e {
         match db.code().as_deref() {
             // query_canceled — statement_timeout fired.
@@ -381,7 +389,7 @@ fn classify(e: sqlx::Error, limits: ExecuteLimits) -> ExecuteError {
                 }
             }
             // read_only_sql_transaction
-            Some("25006") => return ExecuteError::ReadOnlyViolation,
+            Some("25006") if read_only => return ExecuteError::ReadOnlyViolation,
             _ => {}
         }
     }
@@ -421,7 +429,7 @@ pub async fn run_statement(
         if transactional {
             run_in_transaction(&mut conn, sql, schema, read_only, limits).await
         } else {
-            fetch_capped(&mut conn, sql, limits).await
+            fetch_capped(&mut conn, sql, limits, false).await
         }
     };
     match tokio::time::timeout(deadline, run).await {
@@ -471,8 +479,10 @@ async fn run_in_transaction(
         .execute(&mut *tx)
         .await?;
     // On error `tx` drops and rolls back.
-    let rows = fetch_capped(&mut tx, sql, limits).await?;
-    tx.commit().await.map_err(|e| classify(e, limits))?;
+    let rows = fetch_capped(&mut tx, sql, limits, read_only).await?;
+    tx.commit()
+        .await
+        .map_err(|e| classify(e, limits, read_only))?;
     Ok(rows)
 }
 
@@ -481,13 +491,18 @@ async fn fetch_capped(
     conn: &mut sqlx::PgConnection,
     sql: &str,
     limits: ExecuteLimits,
+    read_only: bool,
 ) -> Result<Vec<serde_json::Value>, ExecuteError> {
     use futures::TryStreamExt;
 
     // Arbitrary caller SQL: do not fill the connection's statement cache.
     let mut stream = sqlx::query(sql).persistent(false).fetch(conn);
     let mut results = Vec::new();
-    while let Some(row) = stream.try_next().await.map_err(|e| classify(e, limits))? {
+    while let Some(row) = stream
+        .try_next()
+        .await
+        .map_err(|e| classify(e, limits, read_only))?
+    {
         if results.len() >= limits.max_rows {
             return Err(ExecuteError::TooManyRows {
                 max_rows: limits.max_rows,

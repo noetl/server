@@ -11,6 +11,7 @@
 //!   NOETL_TEST_DATABASE_URL=postgres://postgres:x@127.0.0.1:15443/postgres \
 //!     cargo test --test postgres_execute_hardening -- --nocapture
 
+use noetl_server::error::AppError;
 use noetl_server::handlers::database::{
     quote_schema_identifier, run_statement, ExecuteError, ExecuteLimits,
 };
@@ -137,6 +138,58 @@ async fn read_only_transaction_refuses_a_write_the_keyword_check_allows() {
         .await
         .unwrap();
     assert_eq!(rows[0]["transaction_read_only"], "off");
+}
+
+/// A 25006 the request did not cause (role/database/session-level read-only,
+/// under `open` / `gate_execute`) must keep the original database error rather
+/// than be reported as the read-only policy refusal.
+#[tokio::test]
+async fn read_only_state_not_set_by_the_request_keeps_the_database_error() {
+    let Some(setup) = pool().await else {
+        eprintln!("skipped: NOETL_TEST_DATABASE_URL not set");
+        return;
+    };
+    sqlx::query("CREATE SEQUENCE IF NOT EXISTS public.exec_hardening_seq2")
+        .execute(&setup)
+        .await
+        .unwrap();
+    setup.close().await;
+
+    // Session-level read-only stands in for an operator's role/database setting.
+    let url = std::env::var("NOETL_TEST_DATABASE_URL").unwrap();
+    let ro_session = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET default_transaction_read_only = on")
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("connect");
+
+    let sql = "SELECT nextval('public.exec_hardening_seq2')";
+    let public = quote_schema_identifier("public").unwrap();
+    for schema in [None, Some(public.as_str())] {
+        let err = run_statement(&ro_session, sql, schema, false, LIMITS)
+            .await
+            .unwrap_err();
+        match err {
+            ExecuteError::Other(AppError::Database(sqlx::Error::Database(db))) => {
+                assert_eq!(db.code().as_deref(), Some("25006"), "{db:?}")
+            }
+            other => panic!("schema={schema:?}: expected the original 25006, got {other:?}"),
+        }
+    }
+
+    // When the request asked for read-only, the same 25006 is the policy refusal.
+    let err = run_statement(&ro_session, sql, None, true, LIMITS)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecuteError::ReadOnlyViolation), "{err:?}");
 }
 
 #[tokio::test]
