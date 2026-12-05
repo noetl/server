@@ -66,6 +66,7 @@ impl CatalogService {
         // the same function, not two copies of it.
         let (yaml, path, kind) = registration_identity(&content, &request.resource_type)?;
         registration_checks(&yaml, &kind)?;
+        warn_inert_tool_eval(&path, &kind, &yaml);
         // `registration_identity` already proved `metadata` exists.
         let metadata = yaml
             .get("metadata")
@@ -627,6 +628,44 @@ fn parse_on_register(path: &str, kind: &str, content: &str) {
             );
         }
     }
+}
+
+/// Paths of every `tool.eval` block in a playbook. No runtime evaluates one: the
+/// server validates it and the worker ignores it, so its conditions, retries,
+/// jumps and `set_vars` have no effect. The working control is a task's
+/// `spec.policy.rules` inside a tool pipeline.
+///
+/// Reuses the shared parser's warning walk (`/api/dsl/validate` shows the same
+/// finding) so registration and validation cannot disagree about where an `eval`
+/// block is. Registration never rejects on it: existing playbooks that carry one
+/// must keep registering.
+pub(crate) fn inert_tool_eval_paths(yaml: &serde_yaml::Value, kind: &str) -> Vec<String> {
+    if kind != "playbook" {
+        return Vec::new();
+    }
+    noetl_orchestrate_core::parse::playbook_warnings(yaml)
+        .into_iter()
+        .filter(|w| {
+            w.rule == noetl_orchestrate_core::parse::RULE_IGNORED_FIELD
+                && (w.path.ends_with(".eval"))
+        })
+        .map(|w| w.path)
+        .collect()
+}
+
+/// Log a registration-time warning for each inert `tool.eval` (see
+/// [`inert_tool_eval_paths`]). Advice only: the registration proceeds.
+fn warn_inert_tool_eval(path: &str, kind: &str, yaml: &serde_yaml::Value) {
+    let found = inert_tool_eval_paths(yaml, kind);
+    if found.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        path,
+        count = found.len(),
+        eval_paths = %found.join(", "),
+        "catalog register: tool.eval is never evaluated by any runtime; use spec.policy.rules in a tool pipeline (registered anyway)"
+    );
 }
 
 /// Source backends a `kind: Subscription` may declare.
@@ -1417,6 +1456,26 @@ mod tool_kind_validation_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inert_tool_eval_is_found_at_every_tool_position() {
+        let doc = |body: &str| -> serde_yaml::Value {
+            serde_yaml::from_str(&format!(
+                "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata:\n  name: t\n  path: t/p\nworkflow:\n{body}"
+            ))
+            .unwrap()
+        };
+        // Single tool with an eval block.
+        let one = doc("  - step: a\n    tool:\n      kind: noop\n      eval:\n        - expr: \"true\"\n          do: continue\n");
+        assert_eq!(inert_tool_eval_paths(&one, "playbook").len(), 1);
+        // A pipeline of two tools, one with eval.
+        let two = doc("  - step: a\n    tool:\n      - name: x\n        kind: noop\n      - name: y\n        kind: noop\n        eval:\n          - expr: \"true\"\n            do: continue\n");
+        assert_eq!(inert_tool_eval_paths(&two, "playbook").len(), 1);
+        // No eval: nothing to warn about; other kinds are never scanned.
+        let none = doc("  - step: a\n    tool:\n      kind: noop\n");
+        assert!(inert_tool_eval_paths(&none, "playbook").is_empty());
+        assert!(inert_tool_eval_paths(&one, "subscription").is_empty());
+    }
+
     use super::*;
 
     fn yaml(s: &str) -> serde_yaml::Value {
