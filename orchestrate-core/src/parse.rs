@@ -1283,6 +1283,93 @@ impl Warnings {
     }
 }
 
+/// Reject JSON text in which any object has the same key twice (noetl/server#619).
+///
+/// [`parse_playbook`] reads YAML through a `serde_yaml::Value` first, which
+/// refuses duplicate keys anywhere in the document. Code that decodes a
+/// [`Playbook`] straight from JSON (the `system/orchestrate` plug-in's JSON
+/// ABI) has no such pass: `serde_json` keeps the last of two keys in a map
+/// (`set: {x: 1, x: 2}`, `args`, an unknown key) and a `serde_json::Value`
+/// cannot recover the duplicate afterwards. Run this on the same bytes before
+/// (or after) decoding them to get the canonical parser's rule on that path.
+///
+/// Only checks: it builds nothing and never rewrites keys, so key spelling is
+/// whatever the decoder reads. Two keys are duplicates when they are equal
+/// after JSON unescaping (`"a"` and its `\u`-escaped form), which is how `serde_json`
+/// matches them. JSON has no NaN or infinity literal and `serde_json` refuses
+/// an out-of-range number (`1e999`), so non-finite floats cannot reach a
+/// `next` field on this path. Malformed JSON is reported as a parse error too.
+pub fn check_json_duplicate_keys(json: &[u8]) -> ParseResult<()> {
+    use serde::de::Deserializer as _;
+    let mut de = serde_json::Deserializer::from_slice(json);
+    de.deserialize_any(json_dup::Checker)
+        .and_then(|()| de.end())
+        .map_err(|e| ParseError::Parse(e.to_string()))
+}
+
+mod json_dup {
+    use std::collections::HashSet;
+    use std::fmt;
+
+    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    /// Walks any JSON value, failing on the first object with a repeated key.
+    pub(super) struct Checker;
+
+    impl<'de> DeserializeSeed<'de> for Checker {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(Checker)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Checker {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(Checker)?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if seen.contains(&key) {
+                    return Err(de::Error::custom(format_args!(
+                        "duplicate key `{key}` in JSON object"
+                    )));
+                }
+                seen.insert(key);
+                map.next_value_seed(Checker)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2964,5 +3051,150 @@ workflow:
         for (name, keys) in &closed {
             assert_eq!(keys, &table[name], "{name}");
         }
+    }
+
+    /// The same two-step playbook as `with_next`, as JSON text.
+    fn json_with_next(next: &str) -> String {
+        format!(
+            r#"{{"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{{"name":"test"}},"workflow":[{{"step":"start","tool":{{"kind":"noop"}},"next":{next}}},{{"step":"end","tool":{{"kind":"noop"}}}}]}}"#
+        )
+    }
+
+    /// Duplicate retained `next` keys, as JSON (also valid YAML flow syntax).
+    const DUPLICATE_NEXT_KEYS: &[&str] = &[
+        r#"{"arcs":[],"arcs":[{"step":"end"}]}"#,
+        r#"{"arcs":[{"step":"end","when":"a","when":"b"}]}"#,
+        r#"{"arcs":[{"step":"end","set":{"x":1},"set":{"y":2}}]}"#,
+        r#"{"arcs":[{"step":"end","set":{"x":1,"x":2}}]}"#,
+        r#"{"spec":{"mode":"exclusive"},"spec":{"mode":"inclusive"},"arcs":[{"step":"end"}]}"#,
+        r#"{"spec":{"mode":"exclusive","mode":"inclusive"},"arcs":[{"step":"end"}]}"#,
+        r#"[{"step":"end","args":{"x":1,"x":2}}]"#,
+        r#"[{"step":"end","when":"a","when":"b"}]"#,
+    ];
+
+    /// noetl/server#619: the YAML path (`parse_playbook`, now also used for
+    /// credential playbooks) and the JSON path (`check_json_duplicate_keys`
+    /// before `serde_json`, the plug-in ABI) both reject a duplicate retained
+    /// key in `next`, including a key repeated inside an `args`/`set` map,
+    /// which a plain `serde_json` decode keeps the last of.
+    #[test]
+    fn duplicate_next_keys_are_rejected_on_yaml_and_json_paths() {
+        for bad in DUPLICATE_NEXT_KEYS {
+            assert!(parse_playbook(&with_next(bad)).is_err(), "yaml: {bad}");
+            assert!(
+                parse_playbook_with(&with_next(bad), &ParseOptions::default()).is_err(),
+                "yaml (with warnings): {bad}"
+            );
+            let json = json_with_next(bad);
+            let err = check_json_duplicate_keys(json.as_bytes()).expect_err(bad);
+            assert!(err.message().contains("duplicate key"), "{bad}: {err}");
+        }
+        // Why the JSON check is needed: serde_json alone keeps the last copy
+        // of a key repeated inside a retained map.
+        let json = json_with_next(r#"{"arcs":[{"step":"end","set":{"x":1,"x":2}}]}"#);
+        let pb: Playbook = serde_json::from_str(&json).unwrap();
+        let Some(NextSpec::Router(r)) = &pb.workflow[0].next else {
+            panic!("router")
+        };
+        assert_eq!(r.arcs[0].set_vars.as_ref().unwrap()["x"], 2);
+        // The error names the key and where it is.
+        let err = check_json_duplicate_keys(json.as_bytes()).unwrap_err();
+        assert!(err.message().contains("duplicate key `x`"), "{err}");
+        assert!(err.message().contains("line 1 column"), "{err}");
+        // Escaped spellings of the same key are the same key to serde_json.
+        let escaped = format!(r#"{{"a":1,"{}u0061":2}}"#, '\\');
+        assert!(escaped.contains("\\u0061"), "{escaped}");
+        assert!(check_json_duplicate_keys(escaped.as_bytes()).is_err());
+    }
+
+    /// Duplicate keys anywhere in the document, unknown ones included, are
+    /// refused by both paths (the YAML pre-pass already refused them).
+    #[test]
+    fn duplicate_unknown_keys_are_rejected_on_yaml_and_json_paths() {
+        for bad in [
+            r#"{"arcs":[{"step":"end"}],"ext":1,"ext":[2]}"#,
+            r#"[{"step":"end","ext":1,"ext":2}]"#,
+        ] {
+            assert!(parse_playbook(&with_next(bad)).is_err(), "yaml: {bad}");
+            assert!(
+                check_json_duplicate_keys(json_with_next(bad).as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// noetl/server#619: non-finite floats in retained `next` fields are
+    /// refused on both paths. YAML spells them `.nan`/`.inf`; JSON has no such
+    /// literal and refuses an out-of-range number, so the JSON decode and the
+    /// duplicate-key check both fail.
+    #[test]
+    fn non_finite_next_floats_are_rejected_on_yaml_and_json_paths() {
+        for bad in [
+            "{arcs: [{step: end, when: .nan}]}",
+            "{arcs: [{step: end, set: {x: .inf}}]}",
+            "{spec: {mode: -.inf}, arcs: [{step: end}]}",
+            "[{step: end, args: {x: .NaN}}]",
+        ] {
+            assert!(parse_playbook(&with_next(bad)).is_err(), "yaml: {bad}");
+        }
+        for bad in [
+            r#"{"arcs":[{"step":"end","set":{"x":NaN}}]}"#,
+            r#"{"arcs":[{"step":"end","set":{"x":1e999}}]}"#,
+            r#"{"arcs":[{"step":"end","set":{"x":-1e999}}]}"#,
+            r#"{"arcs":[{"step":"end","when":Infinity}]}"#,
+            r#"[{"step":"end","args":{"x":1e400}}]"#,
+            r#"{"spec":{"mode":1e999},"arcs":[{"step":"end"}]}"#,
+        ] {
+            let json = json_with_next(bad);
+            assert!(serde_json::from_str::<Playbook>(&json).is_err(), "{bad}");
+            assert!(check_json_duplicate_keys(json.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    /// Valid input is unchanged by the JSON check: unknown keys still only
+    /// warn (YAML) or are skipped (JSON), key spelling is kept, and a parsed
+    /// playbook round-trips through JSON.
+    #[test]
+    fn json_duplicate_check_accepts_valid_playbooks_unchanged() {
+        let next = r#"{"spec":{"mode":"inclusive"},"ext":1,"arcs":[{"step":"end","when":"{{ true }}","other":2,"set":{"True":"a","~":"b","0x1":"c"}}]}"#;
+        let parsed = parse_playbook_with(&with_next(next), &ParseOptions::default())
+            .expect("unknown keys only warn");
+        let rules: Vec<&str> = parsed.warnings.iter().map(|w| w.rule).collect();
+        assert_eq!(
+            rules,
+            vec![RULE_UNKNOWN_KEY, RULE_UNKNOWN_KEY],
+            "{:?}",
+            parsed.warnings
+        );
+
+        let json = json_with_next(next);
+        check_json_duplicate_keys(json.as_bytes()).expect("no duplicates");
+        let pb: Playbook = serde_json::from_str(&json).unwrap();
+        let Some(NextSpec::Router(r)) = &pb.workflow[0].next else {
+            panic!("router")
+        };
+        let mut keys: Vec<&str> = r.arcs[0]
+            .set_vars
+            .as_ref()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["0x1", "True", "~"]);
+
+        // A playbook the canonical parser accepted, serialised as the host
+        // does for the plug-in, passes the check and decodes to the same value.
+        let bytes = serde_json::to_vec(&parsed.playbook).unwrap();
+        check_json_duplicate_keys(&bytes).expect("serialised playbook has no duplicates");
+        let back: Playbook = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&parsed.playbook).unwrap()
+        );
+
+        // Malformed JSON is still an error, not a pass.
+        assert!(check_json_duplicate_keys(b"{\"a\":").is_err());
+        assert!(check_json_duplicate_keys(b"{} trailing").is_err());
     }
 }
