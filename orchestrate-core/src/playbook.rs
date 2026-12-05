@@ -1010,6 +1010,11 @@ impl<T: TemplatedNumber> NumberOrTemplate<T> {
     /// The value: a literal as is, a template rendered with `render` and
     /// parsed as `T`. `field` names the field in the error, e.g.
     /// `loop.spec.frame.max_rows`.
+    ///
+    /// The error names the field, the template as authored (truncated to
+    /// [`TEMPLATE_IN_ERROR_MAX_CHARS`]) and the expected type, but never the
+    /// rendered value: it comes from run-time context (workload, secrets) and
+    /// the error is logged and persisted (review r7).
     pub fn resolve<F>(&self, field: &str, render: F) -> crate::error::CoreResult<T>
     where
         F: FnOnce(&str) -> crate::error::CoreResult<String>,
@@ -1020,12 +1025,25 @@ impl<T: TemplatedNumber> NumberOrTemplate<T> {
                 let rendered = render(t)?;
                 T::from_rendered(rendered.trim()).ok_or_else(|| {
                     crate::error::CoreError::Validation(format!(
-                        "'{field}' template '{t}' rendered to '{rendered}', which is not a valid {}",
+                        "'{field}' template '{}' did not render to a valid {}",
+                        truncate_template_for_error(t),
                         T::KIND
                     ))
                 })
             }
         }
+    }
+}
+
+/// The most characters of an authored template a resolve error quotes.
+const TEMPLATE_IN_ERROR_MAX_CHARS: usize = 80;
+
+/// `t` cut to [`TEMPLATE_IN_ERROR_MAX_CHARS`] characters, with `...` marking
+/// a cut.
+fn truncate_template_for_error(t: &str) -> std::borrow::Cow<'_, str> {
+    match t.char_indices().nth(TEMPLATE_IN_ERROR_MAX_CHARS) {
+        Some((at, _)) => format!("{}...", &t[..at]).into(),
+        None => t.into(),
     }
 }
 
@@ -2333,7 +2351,8 @@ mod tests {
     use super::*;
 
     /// noetl/server#617: a rendered template is read back as the field's type,
-    /// or fails naming the field, the template and what it rendered to.
+    /// or fails naming the field, the template and the expected type (never
+    /// the rendered value, review r7).
     #[test]
     fn number_or_template_resolve() {
         fn ok(v: &str) -> impl FnOnce(&str) -> crate::error::CoreResult<String> + '_ {
@@ -2352,10 +2371,8 @@ mod tests {
             let e = t("{{ n }}").resolve("x.max_rows", ok(bad)).unwrap_err();
             assert_eq!(
                 e.to_string(),
-                format!(
-                    "Validation error: 'x.max_rows' template '{{{{ n }}}}' rendered to \
-                     '{bad}', which is not a valid 64-bit integer"
-                )
+                "Validation error: 'x.max_rows' template '{{ n }}' did not render to a \
+                 valid 64-bit integer"
             );
         }
         // Review r1: whole numbers are read from the digits, never through an
@@ -2402,10 +2419,8 @@ mod tests {
             let e = t("{{ n }}").resolve("x.max_rows", ok(bad)).unwrap_err();
             assert_eq!(
                 e.to_string(),
-                format!(
-                    "Validation error: 'x.max_rows' template '{{{{ n }}}}' rendered to \
-                     '{bad}', which is not a valid 64-bit integer"
-                ),
+                "Validation error: 'x.max_rows' template '{{ n }}' did not render to a \
+                 valid 64-bit integer",
                 "{bad}"
             );
         }
@@ -2427,6 +2442,39 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(e.to_string(), "Template error: boom");
+    }
+
+    /// Review r7: a resolve error never carries the rendered value (it may be
+    /// a secret from the workload), and quotes the authored template bounded.
+    #[test]
+    fn number_or_template_error_omits_rendered_value() {
+        let renderer = crate::template::TemplateRenderer::new();
+        let mut ctx = std::collections::HashMap::new();
+        ctx.insert(
+            "workload".to_string(),
+            serde_json::json!({ "token": "s3cr3t-value" }),
+        );
+        let e = NumberOrTemplate::<i64>::Template("{{ workload.token }}".into())
+            .resolve("loop.spec.frame.max_rows", |t| renderer.render(t, &ctx))
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("s3cr3t"), "{e}");
+        assert_eq!(
+            e,
+            "Validation error: 'loop.spec.frame.max_rows' template '{{ workload.token }}' \
+             did not render to a valid 64-bit integer"
+        );
+
+        let long = format!("{{{{ {} }}}}", "é".repeat(200));
+        let e = NumberOrTemplate::<f64>::Template(long.clone())
+            .resolve("f", |_| Ok("x".into()))
+            .unwrap_err()
+            .to_string();
+        let quoted: String = long.chars().take(80).collect();
+        assert_eq!(
+            e,
+            format!("Validation error: 'f' template '{quoted}...' did not render to a valid finite number")
+        );
     }
 
     /// Review r1: a literal reads as exactly what the plain field it replaced

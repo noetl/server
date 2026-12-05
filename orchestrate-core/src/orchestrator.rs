@@ -2825,10 +2825,10 @@ workflow:
     #[test]
     fn templated_frame_limit_that_is_not_a_number_fails_the_step() {
         let playbook = templated_cursor_playbook();
-        for (batch, shown) in [
-            (serde_json::json!("lots"), "'lots'"),
-            (serde_json::json!(2.5), "'2.5'"),
-            (serde_json::Value::Null, "''"),
+        for batch in [
+            serde_json::json!("lots"),
+            serde_json::json!(2.5),
+            serde_json::Value::Null,
         ] {
             let events = started_then_start_done(serde_json::json!({
                 "batch": batch, "conc": 1, "lease": 30
@@ -2840,8 +2840,10 @@ workflow:
             assert!(
                 msg.contains("loop step 'cur'")
                     && msg.contains("'loop.spec.frame.max_rows' template '{{ workload.batch }}'")
-                    && msg.contains(&format!("rendered to {shown}"))
-                    && msg.contains("not a valid 64-bit integer"),
+                    && msg.contains("did not render to a valid 64-bit integer")
+                    // Review r7: the rendered value is never shown.
+                    && !msg.contains("lots")
+                    && !msg.contains("2.5"),
                 "{msg}"
             );
         }
