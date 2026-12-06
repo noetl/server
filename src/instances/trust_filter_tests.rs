@@ -331,3 +331,106 @@ async fn a_peer_whose_enrolled_set_goes_stale_mid_probe_gets_no_request() {
 async fn a_peer_revoked_mid_probe_gets_no_request() {
     assert_eq!(probe_with_a_held(WhileAIsHeld::BIsRevoked).await, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Skipped peers do not consume the request budget
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Untrust {
+    EnrolledSetGoesStale,
+    Revoked,
+}
+
+/// A held enrolled peer `H` is probed first, then [`MAX_PEER_QUERIES`] enrolled peers, then
+/// the static peer `L`; all are bloom-maybe for `a/b`. While `H` is held, the eight become
+/// untrusted, so the loop skips them on its re-check. `L` must still be asked: skips send
+/// nothing and must not use up the budget of eight requests.
+async fn skipped_peers_leave_the_budget_for_a_later_one(how: Untrust) {
+    use crate::services::catalog_peer::MAX_PEER_QUERIES;
+    const H: &str = "ni-trust-filter-held-h";
+    let skipped: Vec<String> = (0..MAX_PEER_QUERIES)
+        .map(|i| format!("ni-trust-filter-skipped-{i}"))
+        .collect();
+    let f = Fixture::new(
+        gate::Trust::Allowlist([L.to_string()].into()),
+        true,
+        Some(STALE_MS),
+    );
+    for id in skipped.iter().map(String::as_str).chain([H]) {
+        f.book
+            .add(
+                &enroll::Enrolled {
+                    instance_id: id.into(),
+                    label: id.into(),
+                    enrolled_ms: f.s.now(),
+                },
+                f.s.now(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        f.s.reconcile_enrolled().await.unwrap(),
+        MAX_PEER_QUERIES + 1
+    );
+
+    // Freshest first: register L, then the skipped peers last-to-first, then H.
+    let (ep_l, hits_l, _) = peer_listener(None).await;
+    f.register_at(L, &ep_l);
+    let mut skipped_hits = Vec::new();
+    for id in skipped.iter().rev() {
+        f.advance(1);
+        let (ep, hits, _) = peer_listener(None).await;
+        f.register_at(id, &ep);
+        skipped_hits.push((id.clone(), hits));
+    }
+    f.advance(1);
+    let release_h = Arc::new(Notify::new());
+    let (ep_h, hits_h, got_h) = peer_listener(Some(release_h.clone())).await;
+    f.register_at(H, &ep_h);
+    let order: Vec<String> = [H.to_string()]
+        .into_iter()
+        .chain(skipped.iter().cloned())
+        .chain([L.to_string()])
+        .collect();
+    assert_eq!(f.candidates(), order, "H, the eight, then L");
+
+    let rt = crate::services::catalog_peer::PeerRuntime::for_test(f.s.clone());
+    let r = noetl_orchestrate_core::catalog::PlaybookRef::parse("a/b").unwrap();
+    let (res, ()) = tokio::join!(rt.probe(&r), async {
+        got_h.notified().await;
+        match how {
+            // Past the deadline with no successful reconcile; leases are still live and L
+            // is statically trusted.
+            Untrust::EnrolledSetGoesStale => f.advance(STALE_MS + 1),
+            Untrust::Revoked => {
+                for id in &skipped {
+                    assert!(f.s.gate.revoke_id(id));
+                }
+            }
+        }
+        release_h.notify_one();
+    });
+    let e = res.expect_err("no peer holds it").to_string();
+    assert_eq!(hits_h.load(Ordering::SeqCst), 1, "{how:?}: H asked once");
+    for (id, hits) in &skipped_hits {
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "{how:?}: {id} skipped");
+    }
+    assert_eq!(
+        hits_l.load(Ordering::SeqCst),
+        1,
+        "{how:?}: L asked after {MAX_PEER_QUERIES} skips: {e}"
+    );
+    assert!(e.contains("2 queried"), "{how:?}: {e}");
+}
+
+#[tokio::test]
+async fn peers_gone_stale_mid_probe_do_not_use_up_the_request_budget() {
+    skipped_peers_leave_the_budget_for_a_later_one(Untrust::EnrolledSetGoesStale).await;
+}
+
+#[tokio::test]
+async fn peers_revoked_mid_probe_do_not_use_up_the_request_budget() {
+    skipped_peers_leave_the_budget_for_a_later_one(Untrust::Revoked).await;
+}

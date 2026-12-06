@@ -676,7 +676,12 @@ impl PeerRuntime {
         };
         let mut queried = 0;
         let mut last_err = None;
-        for (id, endpoint, audience, _) in maybe.iter().take(MAX_PEER_QUERIES) {
+        for (id, endpoint, audience, _) in maybe.iter() {
+            // The budget counts requests actually sent, not candidates looked at: a skipped
+            // (revoked, stale or moved) peer must not crowd a valid later one out.
+            if queried >= MAX_PEER_QUERIES {
+                break;
+            }
             // `candidates()` checked trust when the list was built, but an earlier, slow peer
             // can hold this loop past the enrolled set's freshness deadline or a revoke. Check
             // again right before each request: an id that is no longer trusted, live, or at
