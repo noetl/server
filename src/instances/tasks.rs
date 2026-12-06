@@ -567,6 +567,29 @@ impl Board {
         self.changed.contains(task_id)
     }
 
+    /// Fail every unfinished task addressed to `instance` (its enrollment was revoked: it
+    /// may not claim them, and nobody else can run them). Returns the ones whose submitters
+    /// were acknowledged, so their callbacks can be sent; a held task's submit sees it is no
+    /// longer queued and refuses it instead.
+    pub fn fail_target(&mut self, instance: &str, why: &str, now: i64) -> Vec<Task> {
+        let mut out = Vec::new();
+        for t in self.tasks.values_mut() {
+            if t.to == instance && !t.state.is_terminal() {
+                t.state = State::Failed;
+                t.error = Some(why.to_string());
+                t.ended_ms = Some(now);
+                t.claim_id = None;
+                t.rev += 1;
+                self.changed.insert(t.task_id.clone());
+                if !t.held {
+                    out.push(t.clone());
+                }
+            }
+        }
+        self.inbox.remove(instance);
+        out
+    }
+
     /// Forget a task outright (a submit whose write failed). Recorded as a delete, written
     /// as a tombstone, so a row a write did land (an acknowledgement lost after commit) is
     /// retired with the next write, and every other process drops it too (reconcile).
