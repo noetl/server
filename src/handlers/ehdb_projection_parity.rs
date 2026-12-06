@@ -763,13 +763,7 @@ pub fn tolerable(report: &CrossStoreReport) -> bool {
 pub const PARITY_ENABLED_ENV: &str = "NOETL_EHDB_PROJECTION_PARITY_ENABLED";
 
 pub fn parity_enabled() -> bool {
-    matches!(
-        std::env::var(PARITY_ENABLED_ENV)
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    crate::env_flag::EHDB_PROJECTION_PARITY_ENABLED.enabled()
 }
 
 fn relay_client() -> &'static reqwest::Client {

@@ -308,11 +308,11 @@ pub fn parse_retention_hours(raw: &str) -> Result<u64, String> {
 
 /// Parse a boolean flag value. Public and pure for the same reason as
 /// [`parse_retention_hours`].
+/// The vocabulary is [`crate::env_flag::parse`]; only the refusal is local.
 pub fn parse_flag(var: &str, raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(format!(
+    match crate::env_flag::parse(raw) {
+        Some(b) => Ok(b),
+        None => Err(format!(
             "{var}={raw:?} is not a boolean (use true/false, 1/0, yes/no, on/off). Refused \
              rather than read as false, because a typo in a data-deleting flag must not \
              look like 'off'."
@@ -2449,14 +2449,7 @@ pub const FLOOR_EXACT_ENV: &str = "NOETL_EHDB_FLOOR_EXACT";
 
 /// Whether [`FLOOR_EXACT_ENV`] is on (`1`/`true`/`yes`/`on`).
 pub fn floor_exact_enabled() -> bool {
-    matches!(
-        std::env::var(FLOOR_EXACT_ENV)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    crate::env_flag::EHDB_FLOOR_EXACT.enabled()
 }
 
 /// Most exact reads one prune pass spends confirming the floor holder.
