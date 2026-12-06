@@ -16,7 +16,9 @@
 //! outstanding-token cap, single-use spending under concurrency, expiry, enrollments and
 //! revocation tombstones (including a bare one, and that no enrollment writes over one),
 //! GC (bounded), and two `InstanceState`s sharing the tables: reconcile, revoke through the
-//! route, and enrollments racing revocations.
+//! route, and enrollments racing revocations. Also: the cap is exact under concurrent mints,
+//! a revocation beats every token minted before it (and a second revoke moves it forward).
+//! The tests share the tables and serialize on `PG_LOCK`.
 
 use std::sync::Arc;
 
@@ -25,6 +27,14 @@ use noetl_server::instances::gate::{Gate, Trust};
 use noetl_server::instances::registry::Registry;
 use noetl_server::instances::tasks::Board;
 use noetl_server::instances::{admin_routes_for, now_ms, InstanceState};
+
+/// Every test here drops and recreates the same tables, so they hold this for their whole
+/// run: they serialize even without `--test-threads=1`. (A tokio mutex: held across
+/// awaits, and a failing test does not poison it for the others.)
+static PG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The issue time of a token minted long before any revocation in these tests.
+const OLD: i64 = 0;
 
 fn pg_url() -> Option<String> {
     std::env::var("NOETL_TEST_PG_URL")
@@ -110,6 +120,7 @@ async fn race_spend(store: &Arc<PgEnroll>, hash: &str, now: i64, n: usize) -> us
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_enroll_sql_paths() {
+    let _serial = PG_LOCK.lock().await;
     let Some(pool) = pool().await else {
         eprintln!("NOETL_TEST_PG_URL unset: skipped");
         return;
@@ -156,8 +167,8 @@ async fn pg_enroll_sql_paths() {
     );
     assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 3);
     assert_eq!(
-        capped.spend("cap-1", now).await.unwrap().as_deref(),
-        Some("c")
+        capped.spend("cap-1", now).await.unwrap().map(|t| t.label),
+        Some("c".to_string())
     );
     capped
         .save_token("cap-4", "c", now + 60_000, 1, now)
@@ -205,10 +216,10 @@ async fn pg_enroll_sql_paths() {
         .unwrap();
 
     // Enrollments.
-    assert!(store.add(&rec("ni-a", now)).await.unwrap());
-    assert!(store.add(&rec("ni-b", now + 1)).await.unwrap());
+    assert!(store.add(&rec("ni-a", now), OLD).await.unwrap());
+    assert!(store.add(&rec("ni-b", now + 1), OLD).await.unwrap());
     assert!(
-        store.add(&rec("ni-a", now + 2)).await.unwrap(),
+        store.add(&rec("ni-a", now + 2), OLD).await.unwrap(),
         "a live row may be refreshed"
     );
     assert_eq!(
@@ -224,13 +235,13 @@ async fn pg_enroll_sql_paths() {
     );
     assert!(!store.revoke("ni-a", now).await.unwrap(), "already revoked");
     assert!(
-        !store.add(&rec("ni-a", now + 3)).await.unwrap(),
+        !store.add(&rec("ni-a", now + 3), OLD).await.unwrap(),
         "tombstone"
     );
     assert!(tombstoned(&pool, "ni-a").await);
     // A bare tombstone for an id never enrolled: an enrollment in flight lands after it.
     assert!(!store.revoke("ni-unknown", now).await.unwrap());
-    assert!(!store.add(&rec("ni-unknown", now)).await.unwrap());
+    assert!(!store.add(&rec("ni-unknown", now), OLD).await.unwrap());
     assert!(tombstoned(&pool, "ni-unknown").await);
     assert_eq!(ids(&store.list().await.unwrap()), vec!["ni-old", "ni-b"]);
 
@@ -256,7 +267,7 @@ async fn pg_enroll_sql_paths() {
 
     // Old tombstones go, bounded by the limit; live rows and tokens never do.
     sqlx::query(
-        "UPDATE noetl.instance_enrolled SET deleted_at = now() - interval '2 hours' WHERE deleted_at IS NOT NULL",
+        "UPDATE noetl.instance_enrolled SET deleted_at = now() - interval '8 days' WHERE deleted_at IS NOT NULL",
     )
     .execute(&pool)
     .await
@@ -280,8 +291,8 @@ async fn pg_enroll_sql_paths() {
     assert!(store.spend("live-2", now).await.unwrap().is_some());
 
     // Collected: both ids may enroll again.
-    assert!(store.add(&rec("ni-a", now + 10)).await.unwrap());
-    assert!(store.add(&rec("ni-unknown", now + 11)).await.unwrap());
+    assert!(store.add(&rec("ni-a", now + 10), OLD).await.unwrap());
+    assert!(store.add(&rec("ni-unknown", now + 11), OLD).await.unwrap());
     assert_eq!(
         ids(&store.list().await.unwrap()),
         vec!["ni-old", "ni-b", "ni-a", "ni-unknown"]
@@ -301,6 +312,7 @@ fn state(book: Arc<PgEnroll>) -> InstanceState {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_two_servers_revoke() {
+    let _serial = PG_LOCK.lock().await;
     let Some(pool) = pool().await else {
         eprintln!("NOETL_TEST_PG_URL unset: skipped");
         return;
@@ -314,7 +326,7 @@ async fn pg_two_servers_revoke() {
 
     // Enrolled (through A's store): both servers trust it after their reconcile.
     let id = "ni-00000000000000000000000000000a01";
-    assert!(book_a.add(&rec(id, now_ms())).await.unwrap());
+    assert!(book_a.add(&rec(id, now_ms()), OLD).await.unwrap());
     assert!(!b.gate.is_enrolled(id), "not before B reads the set");
     assert_eq!(a.reconcile_enrolled().await.unwrap(), 1);
     assert_eq!(b.reconcile_enrolled().await.unwrap(), 1);
@@ -352,7 +364,8 @@ async fn pg_two_servers_revoke() {
     let mut runs = Vec::new();
     for rid in &raced {
         let (ba, bb, r1, r2) = (book_a.clone(), book_b.clone(), rid.clone(), rid.clone());
-        let add = tokio::spawn(async move { ba.add(&rec(&r1, now_ms())).await.unwrap() });
+        // A token minted long before (OLD): it must lose to a revoke that lands first.
+        let add = tokio::spawn(async move { ba.add(&rec(&r1, now_ms()), OLD).await.unwrap() });
         let revoke = tokio::spawn(async move { bb.revoke(&r2, now_ms()).await.unwrap() });
         runs.push((rid.clone(), add, revoke));
     }
@@ -376,6 +389,135 @@ async fn pg_two_servers_revoke() {
             "{rid}"
         );
     }
+
+    drop_tables(&pool).await;
+}
+
+/// The token cap is a physical bound under concurrency (advisory lock), and dead rows are
+/// cleared before the count, so a table full of expired tokens does not block minting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_token_cap_is_exact_under_concurrency() {
+    let _serial = PG_LOCK.lock().await;
+    let Some(pool) = pool().await else {
+        eprintln!("NOETL_TEST_PG_URL unset: skipped");
+        return;
+    };
+    let now = now_ms();
+    let mut capped = PgEnroll::new(pool.clone()).await.unwrap();
+    capped.max_tokens = 3;
+    let capped = Arc::new(capped);
+
+    let hs: Vec<_> = (0..10)
+        .map(|i| {
+            let s = capped.clone();
+            tokio::spawn(async move {
+                s.save_token(&format!("race-{i}"), "r", now + 60_000, 1, now)
+                    .await
+            })
+        })
+        .collect();
+    let mut ok = 0;
+    for h in hs {
+        match h.await.unwrap() {
+            Ok(()) => ok += 1,
+            Err(e) => assert_eq!(e, enroll::TOO_MANY_TOKENS),
+        }
+    }
+    assert_eq!(ok, 3, "exactly the cap");
+    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 3);
+
+    // Full of expired tokens: the mint clears them first and succeeds.
+    sqlx::query("DELETE FROM noetl.instance_enroll_tokens")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for i in 0..5 {
+        sqlx::query(
+            "INSERT INTO noetl.instance_enroll_tokens (token_sha256, label, expires_ms, uses_left) VALUES ($1, 'x', $2, 1)",
+        )
+        .bind(format!("dead-{i}"))
+        .bind(now - 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    capped
+        .save_token("fresh", "f", now + 60_000, 1, now)
+        .await
+        .expect("dead rows are cleared before the count");
+    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
+
+    drop_tables(&pool).await;
+}
+
+/// A revocation beats every token minted before it, even one still valid days later with a
+/// GC run in between; a token minted after it enrolls the id again; and a second revoke
+/// moves the tombstone forward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_revocation_beats_older_tokens() {
+    let _serial = PG_LOCK.lock().await;
+    let Some(pool) = pool().await else {
+        eprintln!("NOETL_TEST_PG_URL unset: skipped");
+        return;
+    };
+    let now = now_ms();
+    let store = PgEnroll::new(pool.clone()).await.unwrap();
+    // `created_at` and `deleted_at` come from the database clock in whole microseconds,
+    // and issue times are floored to the millisecond: keep the steps apart.
+    let tick = || tokio::time::sleep(std::time::Duration::from_millis(5));
+    let id = "ni-00000000000000000000000000000c01";
+    let far = now + 30 * 24 * 60 * 60 * 1000;
+
+    store.save_token("pre", "p", far, 5, now).await.unwrap();
+    let t = store.spend("pre", now).await.unwrap().unwrap();
+    assert!(store.add(&rec(id, now), t.issued_ms).await.unwrap());
+    tick().await;
+    assert!(
+        store.revoke(id, now).await.unwrap(),
+        "a live row was revoked"
+    );
+    let t = store.spend("pre", now).await.unwrap().unwrap();
+    assert!(!store.add(&rec(id, now), t.issued_ms).await.unwrap());
+
+    // Days later (the token still valid), with a GC whose window is not reached.
+    sqlx::query("UPDATE noetl.instance_enrolled SET deleted_at = deleted_at - interval '6 days' WHERE instance_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE noetl.instance_enroll_tokens SET created_at = created_at - interval '6 days' WHERE token_sha256 = 'pre'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap();
+    assert!(tombstoned(&pool, id).await, "a young tombstone stays");
+    let t = store.spend("pre", now).await.unwrap().unwrap();
+    assert!(!store.add(&rec(id, now), t.issued_ms).await.unwrap());
+    assert!(!ids(&store.list().await.unwrap()).contains(&id));
+
+    // A token minted after the revocation enrolls it again.
+    store.save_token("post", "p", far, 1, now).await.unwrap();
+    let t = store.spend("post", now).await.unwrap().unwrap();
+    assert!(store.add(&rec(id, now), t.issued_ms).await.unwrap());
+    assert!(!tombstoned(&pool, id).await);
+    assert_eq!(ids(&store.list().await.unwrap()), vec![id]);
+
+    // Two revokes: the second moves the tombstone forward, past a token minted between.
+    tick().await;
+    assert!(store.revoke(id, now).await.unwrap());
+    tick().await;
+    store.save_token("mid", "m", far, 1, now).await.unwrap();
+    tick().await;
+    assert!(
+        !store.revoke(id, now).await.unwrap(),
+        "already revoked: false, but dated now"
+    );
+    let t = store.spend("mid", now).await.unwrap().unwrap();
+    assert!(!store.add(&rec(id, now), t.issued_ms).await.unwrap());
+    tick().await;
+    store.save_token("last", "l", far, 1, now).await.unwrap();
+    let t = store.spend("last", now).await.unwrap().unwrap();
+    assert!(store.add(&rec(id, now), t.issued_ms).await.unwrap());
 
     drop_tables(&pool).await;
 }

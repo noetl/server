@@ -184,10 +184,25 @@ impl InstanceState {
     /// enrolled on another server become trusted here and ids revoked there stop being
     /// trusted. On success, extends how long the set is trusted
     /// ([`InstanceState::enroll_stale_ms`]). Returns how many ids are enrolled.
+    ///
+    /// An id that was in this server's set and is not any more (revoked on another server)
+    /// gets what `revoke_route` does locally: its registration is dropped and its unfinished
+    /// tasks here fail, with callbacks. The trust goes first (the set is replaced before the
+    /// board is touched, see `submit`), and the flush and callbacks run after the enroll lock
+    /// is released so a slow callback cannot hold up enrollments.
     pub async fn reconcile_enrolled(&self) -> Result<usize, String> {
         let Some(book) = self.enrollments.clone() else {
             return Ok(0);
         };
+        let (n, failed) = self.reconcile_enrolled_locked(book).await?;
+        self.finish_failed(failed).await;
+        Ok(n)
+    }
+
+    async fn reconcile_enrolled_locked(
+        &self,
+        book: Arc<dyn enroll::EnrollStore>,
+    ) -> Result<(usize, Vec<tasks::Task>), String> {
         let _serial = self.enroll_lock.lock().await;
         let pending: Vec<String> = self
             .unconfirmed_revokes
@@ -228,11 +243,46 @@ impl InstanceState {
         {
             ids.remove(id);
         }
-        self.gate.set_enrolled(ids);
+        let before = self.gate.set_enrolled(ids.clone());
         if let Some(ms) = self.enroll_stale_ms {
             self.gate.enrolled_fresh_until(read_at.saturating_add(ms));
         }
-        Ok(n)
+        let mut failed = Vec::new();
+        for id in before.difference(&ids) {
+            if self.gate.trust.admits(id) {
+                // Still trusted statically: the registration and its tasks stay.
+                continue;
+            }
+            let f = self.drop_revoked(id);
+            tracing::info!(instance_id = %id, failed_tasks = f.len(), "instance enrollment revoked elsewhere: registration dropped here");
+            failed.extend(f);
+        }
+        Ok((n, failed))
+    }
+
+    /// A revoked id (its trust already gone from the gate): drop its registration and fail
+    /// its unfinished tasks. Returns the failed tasks for [`InstanceState::finish_failed`].
+    fn drop_revoked(&self, id: &str) -> Vec<tasks::Task> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deregister(id);
+        self.board
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_target(id, &format!("instance {id} was revoked"), self.now())
+    }
+
+    /// Store the failures [`InstanceState::drop_revoked`] made and send their callbacks. Not
+    /// under the enroll lock.
+    async fn finish_failed(&self, failed: Vec<tasks::Task>) {
+        if failed.is_empty() {
+            return;
+        }
+        self.flush().await;
+        for t in failed {
+            self.send_callback(&t.task_id).await;
+        }
     }
 
     /// Collect old revocation tombstones and dead tokens (bounded). Every sweep.
@@ -799,24 +849,51 @@ async fn submit(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
         },
     };
     let token = reply.as_ref().map(|(_, t)| t.clone());
+    let untrusted = |to: &str| {
+        refused(
+            StatusCode::FORBIDDEN,
+            format!("target {to} is not trusted (revoked)"),
+        )
+    };
+    // A live registration of an id that is no longer trusted: revoked (and not yet
+    // dropped here), or the enrolled set is stale (fail closed).
+    if !s.gate.is_trusted(&to, now) {
+        return untrusted(&to);
+    }
     // Held: not claimable until its row is durable (or at once, with no store).
-    let submitted = s
-        .board
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .submit_held(
-            NewTask {
-                from: a.instance_id.clone(),
-                to: to.clone(),
-                playbook: b.playbook.clone(),
-                payload: b.payload,
-                deadline_ms: b.deadline_ms,
-                reply,
-            },
-            now,
-        );
+    //
+    // A revoke (here, or seen by `reconcile_enrolled`) first takes the id's trust away in
+    // the gate, then fails its tasks under the board lock. So the trust is checked again
+    // after the insert, under the same board lock: if the revoke's gate step came first,
+    // the check sees it and the task is discarded; if not, its `fail_target` comes after
+    // this lock and fails the task. Either way no task for a revoked target survives.
+    // (The gate takes its own lock only briefly; never the board lock inside it.)
+    let submitted = {
+        let mut board = s.board.lock().unwrap_or_else(|p| p.into_inner());
+        board
+            .submit_held(
+                NewTask {
+                    from: a.instance_id.clone(),
+                    to: to.clone(),
+                    playbook: b.playbook.clone(),
+                    payload: b.payload,
+                    deadline_ms: b.deadline_ms,
+                    reply,
+                },
+                now,
+            )
+            .map(|id| {
+                if s.gate.is_trusted(&to, s.now()) {
+                    Some(id)
+                } else {
+                    board.discard(&id);
+                    None
+                }
+            })
+    };
     let task_id = match submitted {
-        Ok(id) => id,
+        Ok(Some(id)) => id,
+        Ok(None) => return untrusted(&to),
         Err(e) => {
             return refused(
                 StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
@@ -1098,14 +1175,14 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
             "this instance was revoked; it cannot enroll again yet",
         );
     }
-    let label = match s
+    let spent = match s
         .timed(
             "spending an enrollment token",
             book.spend(&enroll::token_hash(b.token.trim()), s.now()),
         )
         .await
     {
-        Ok(Some(l)) => l,
+        Ok(Some(t)) => t,
         Ok(None) => {
             crate::metrics::record_instance("refused");
             tracing::info!(instance_id = %a.instance_id, "enrollment refused: token invalid, expired or spent");
@@ -1122,22 +1199,23 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
             );
         }
     };
+    let label = spent.label;
     let rec = enroll::Enrolled {
         instance_id: a.instance_id.clone(),
         label: label.clone(),
         enrolled_ms: s.now(),
     };
-    match s.timed("recording an enrollment", book.add(&rec)).await {
+    match s
+        .timed("recording an enrollment", book.add(&rec, spent.issued_ms))
+        .await
+    {
         Ok(true) => {}
         Ok(false) => {
             crate::metrics::record_instance("refused");
-            tracing::warn!(instance_id = %a.instance_id, "enrollment refused: the instance was revoked (tombstone); the token is spent");
+            tracing::warn!(instance_id = %a.instance_id, "enrollment refused: the instance was revoked after this token was minted (tombstone); the token use is spent");
             return error(
                 StatusCode::FORBIDDEN,
-                format!(
-                    "this instance was revoked; it can enroll again with a new token {} min after the revocation",
-                    enroll::REVOKE_GC_MS / 60_000
-                ),
+                "this instance was revoked; enroll again with a token minted after the revocation",
             );
         }
         Err(e) => {
@@ -1203,11 +1281,18 @@ async fn enrolled_route(State(s): State<InstanceState>) -> Response {
 ///
 /// This server stops trusting the id at once, before the store is asked; the tombstone
 /// then reaches every other server on its next sweep. The id's registration is dropped and
-/// the unfinished tasks addressed to it are failed (their submitters get callbacks).
+/// the unfinished tasks addressed to it are failed (their submitters get callbacks); the
+/// other servers do the same for their own registration and tasks when their sweep sees
+/// the id gone (`InstanceState::reconcile_enrolled`).
+///
+/// The tombstone is dated now, and only a token minted after it can enroll the id again:
+/// every token minted before the revocation, multi-use ones included, is refused. Revoking
+/// an already revoked id moves its tombstone forward (so tokens minted since the first
+/// revoke are refused too) and answers 404.
 ///
 /// - 200: revoked and stored.
-/// - 404: the id was not enrolled. A tombstone is written anyway, so an enrollment still
-///   in flight for it cannot land afterwards.
+/// - 404: the id was not enrolled. A tombstone is written (or moved forward) anyway, so an
+///   enrollment still in flight for it, or a token minted before now, cannot land afterwards.
 /// - 409: the id is trusted by the static allowlist (or `NOETL_INSTANCE_TRUST=open`);
 ///   revoking an enrollment would not take its trust away. Nothing is changed.
 /// - 503: revoked on this server, but the tombstone write failed. It is retried every
@@ -1246,20 +1331,9 @@ async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) ->
     if !was && stored.is_ok() {
         return error(StatusCode::NOT_FOUND, "not enrolled");
     }
-    s.registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .deregister(&id);
-    let failed = s
-        .board
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .fail_target(&id, &format!("instance {id} was revoked"), s.now());
+    let failed = s.drop_revoked(&id);
     let n_failed = failed.len();
-    s.flush().await;
-    for t in failed {
-        s.send_callback(&t.task_id).await;
-    }
+    s.finish_failed(failed).await;
     crate::metrics::record_instance("revoked");
     match stored {
         Ok(_) => {

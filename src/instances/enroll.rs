@@ -6,8 +6,10 @@
 //!
 //! 1. An operator mints a token at `POST /api/runtime/instances/enrollments` (behind the
 //!    internal-token gate): `{label, ttl_secs?, uses?}` → `{token, label, expires_ms, uses}`.
-//!    The token is shown once. The server keeps only its SHA-256. At most
-//!    [`MAX_OUTSTANDING_TOKENS`] unspent, unexpired tokens exist at a time.
+//!    The token is shown once. The server keeps only its SHA-256 and when it was issued.
+//!    At most [`MAX_OUTSTANDING_TOKENS`] token rows exist at a time (dead ones are cleared
+//!    before counting; in Postgres the check and the insert hold an advisory lock, so the
+//!    bound is exact across servers).
 //! 2. The new instance calls `POST /api/instances/enroll` with a signed envelope (purpose
 //!    `enroll`) whose body is `{token}`. Every gate check applies except trust: the signature,
 //!    audience, clock skew and nonce. So a token cannot be replayed by someone who saw the
@@ -17,13 +19,20 @@
 //!
 //! An operator revokes an id with `DELETE /api/runtime/instances/enrolled/{id}`. The
 //! handling server stops trusting it at once, drops its registration and fails the tasks
-//! waiting in its inbox. A revocation is a **tombstone** (`deleted_at`), not a delete: no
-//! enrollment can write over it, so an enroll racing a revoke never restores trust. Every
-//! server re-reads the enrolled set each sweep, so the others stop trusting the id within
-//! one sweep; a server that cannot read the set for [`ENROLL_STALE_MS`] stops trusting
-//! enrolled ids altogether (fail closed) until it can. Tombstones older than
-//! [`REVOKE_GC_MS`] are collected (bounded), after which the same key may enroll again with
-//! a new token.
+//! waiting in its inbox. A revocation is a **tombstone** (`deleted_at`), not a delete.
+//! Every server re-reads the enrolled set each sweep, so the others stop trusting the id
+//! within one sweep, and they too drop its registration and fail its tasks; a server that
+//! cannot read the set for [`ENROLL_STALE_MS`] stops trusting enrolled ids altogether (fail
+//! closed) until it can.
+//!
+//! **A revocation beats every token minted before it.** Each token carries the time it was
+//! issued, and an enrollment may write over a tombstone only with a token issued strictly
+//! after the revocation (see [`EnrollStore::add`]). So an enroll racing a revoke never
+//! restores trust, and neither does a multi-use token handed out earlier: to let the key
+//! back in, the operator mints a new token after revoking. A second revoke moves the
+//! tombstone forward, so it also beats the tokens minted between the two. Tombstones are
+//! kept for [`REVOKE_GC_MS`] (longer than any token lives), so every token that could
+//! predate one has expired before it is collected (bounded).
 //!
 //! With `NOETL_INSTANCE_STORE=postgres`, tokens (hashes) and enrolled ids live in
 //! `noetl.instance_enroll_tokens` / `noetl.instance_enrolled` and survive restarts. Spending a
@@ -47,10 +56,13 @@ pub const DEFAULT_TTL_SECS: i64 = 60 * 60;
 pub const MAX_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 pub const MAX_USES: i64 = 100;
 pub const MAX_LABEL: usize = 128;
-/// Unspent, unexpired tokens allowed at once (memory and Postgres alike).
+/// Token rows allowed at once, counted after dead (spent or expired) ones are cleared
+/// (memory and Postgres alike).
 pub const MAX_OUTSTANDING_TOKENS: i64 = 10_000;
-/// How long a revocation's tombstone is kept. While it lives, the id cannot enroll again.
-pub const REVOKE_GC_MS: i64 = 60 * 60 * 1000;
+/// How long a revocation's tombstone is kept: the longest a token lives, plus an hour of
+/// slack for clock differences between servers and the database. Every token minted before
+/// the revocation has expired by then, so collecting the tombstone cannot let one through.
+pub const REVOKE_GC_MS: i64 = MAX_TTL_SECS * 1000 + 60 * 60 * 1000;
 /// A server that has not read the enrolled set for this long stops trusting enrolled ids
 /// (fail closed) until a read succeeds. Four sweeps.
 pub const ENROLL_STALE_MS: i64 = 60_000;
@@ -85,9 +97,21 @@ pub struct Enrolled {
     pub enrolled_ms: i64,
 }
 
+/// A token use that was spent: its label, and when the token was issued (ms).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spent {
+    pub label: String,
+    /// Memory: the `now_ms` the token was saved with. Postgres: the row's `created_at` (the
+    /// database clock, the same one tombstones are dated by), rounded **down** to the
+    /// millisecond, so a token can only look older than it is, never newer than a
+    /// revocation it predates.
+    pub issued_ms: i64,
+}
+
 #[async_trait]
 pub trait EnrollStore: Send + Sync {
-    /// Store a token's hash. `Err(TOO_MANY_TOKENS)` at [`MAX_OUTSTANDING_TOKENS`].
+    /// Store a token's hash, issued at `now_ms`. `Err(TOO_MANY_TOKENS)` at the cap
+    /// ([`MAX_OUTSTANDING_TOKENS`] by default).
     async fn save_token(
         &self,
         hash: &str,
@@ -96,13 +120,17 @@ pub trait EnrollStore: Send + Sync {
         uses: i64,
         now_ms: i64,
     ) -> Result<(), String>;
-    /// Spend one use. `Ok(Some(label))` when the token was valid, unexpired and unspent.
-    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<String>, String>;
-    /// Record an enrollment. `Ok(false)` when a revocation's tombstone is in the way: a
-    /// revoke always wins, whichever of the two reached the store first.
-    async fn add(&self, e: &Enrolled) -> Result<bool, String>;
-    /// Revoke: write a tombstone (even for an id with no row, so an enrollment still in
-    /// flight cannot land after it). `Ok(true)` when a live enrollment was revoked.
+    /// Spend one use. `Ok(Some(_))` when the token was valid, unexpired and unspent.
+    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String>;
+    /// Record an enrollment made with a token issued at `token_issued_ms`. A new row always
+    /// lands. Over a tombstone it lands only if the token was issued strictly **after** the
+    /// revocation; otherwise `Ok(false)`. So a revoke beats every token minted before it,
+    /// whichever of revoke and enroll reached the store first.
+    async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String>;
+    /// Revoke: write a tombstone dated now (even for an id with no row, so an enrollment
+    /// still in flight cannot land after it). An existing tombstone is moved forward to now,
+    /// so a second revoke also beats the tokens minted since the first. `Ok(true)` only
+    /// when a live enrollment was revoked.
     async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String>;
     /// Live (not revoked) enrollments.
     async fn list(&self) -> Result<Vec<Enrolled>, String>;
@@ -148,6 +176,8 @@ struct Token {
     label: String,
     expires_ms: i64,
     uses_left: i64,
+    /// The `now_ms` it was saved with.
+    issued_ms: i64,
 }
 
 struct MemRow {
@@ -209,29 +239,35 @@ impl EnrollStore for MemEnroll {
                 label: label.to_string(),
                 expires_ms,
                 uses_left: uses,
+                issued_ms: now_ms,
             },
         );
         Ok(())
     }
 
-    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<String>, String> {
+    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
         let mut t = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
         t.retain(|_, v| v.expires_ms > now_ms && v.uses_left > 0);
         let Some(tok) = t.get_mut(hash) else {
             return Ok(None);
         };
         tok.uses_left -= 1;
-        let label = tok.label.clone();
+        let spent = Spent {
+            label: tok.label.clone(),
+            issued_ms: tok.issued_ms,
+        };
         if tok.uses_left == 0 {
             t.remove(hash);
         }
-        Ok(Some(label))
+        Ok(Some(spent))
     }
 
-    async fn add(&self, e: &Enrolled) -> Result<bool, String> {
+    async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String> {
         let mut m = self.enrolled.lock().unwrap_or_else(|p| p.into_inner());
+        // Same rule as Postgres: over a tombstone only with a token issued after it.
         if m.get(&e.instance_id)
-            .is_some_and(|r| r.deleted_ms.is_some())
+            .and_then(|r| r.deleted_ms)
+            .is_some_and(|d| d >= token_issued_ms)
         {
             return Ok(false);
         }
@@ -248,11 +284,9 @@ impl EnrollStore for MemEnroll {
     async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String> {
         let mut m = self.enrolled.lock().unwrap_or_else(|p| p.into_inner());
         match m.get_mut(instance_id) {
-            Some(r) if r.deleted_ms.is_some() => Ok(false),
-            Some(r) => {
-                r.deleted_ms = Some(now_ms);
-                Ok(true)
-            }
+            // Always (re)date the tombstone now, so it beats every token minted until now.
+            // True only if the row was live.
+            Some(r) => Ok(r.deleted_ms.replace(now_ms).is_none()),
             None => {
                 m.insert(
                     instance_id.to_string(),
@@ -362,36 +396,60 @@ impl EnrollStore for PgEnroll {
         uses: i64,
         now_ms: i64,
     ) -> Result<(), String> {
-        // The count and the insert are one statement. Two concurrent mints can both pass
-        // the count, so the cap can be overshot by the number of racing mints; it bounds
-        // the table, it is not an exact quota.
-        let r = sqlx::query(
+        // A physical bound on the table, exact under concurrency: every mint (on every
+        // server) takes the same transaction-scoped advisory lock, so the count and the
+        // insert below cannot interleave with another mint's. Dead tokens (spent or expired)
+        // are cleared first (bounded), so a table full of them does not block minting; the
+        // count is of ALL rows left, so the table never holds more than `max_tokens`.
+        let db = |e: sqlx::Error| e.to_string();
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('noetl.instance_enroll_tokens'))")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        sqlx::query(
+            r#"DELETE FROM noetl.instance_enroll_tokens WHERE token_sha256 IN (
+                 SELECT token_sha256 FROM noetl.instance_enroll_tokens
+                  WHERE uses_left <= 0 OR expires_ms <= $1
+                  LIMIT $2)"#,
+        )
+        .bind(now_ms)
+        .bind(ENROLL_GC_BATCH)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM noetl.instance_enroll_tokens")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        if rows >= self.max_tokens {
+            // Commit anyway: the dead rows cleared above stay cleared, so repeated mints
+            // make progress rather than deleting (and rolling back) the same batch.
+            tx.commit().await.map_err(db)?;
+            return Err(TOO_MANY_TOKENS.into());
+        }
+        sqlx::query(
             r#"INSERT INTO noetl.instance_enroll_tokens (token_sha256, label, expires_ms, uses_left)
-               SELECT $1, $2, $3, $4
-                WHERE (SELECT count(*) FROM noetl.instance_enroll_tokens
-                        WHERE uses_left > 0 AND expires_ms > $5) < $6"#,
+               VALUES ($1, $2, $3, $4)"#,
         )
         .bind(hash)
         .bind(label)
         .bind(expires_ms)
         .bind(uses)
-        .bind(now_ms)
-        .bind(self.max_tokens)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
-        if r.rows_affected() == 0 {
-            return Err(TOO_MANY_TOKENS.into());
-        }
-        Ok(())
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
     }
 
-    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<String>, String> {
-        let row: Option<(String,)> = sqlx::query_as(
+    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
+        // `created_at` is the database clock (the one tombstones use), floored to the ms so
+        // the token never looks newer than it is (see `Spent::issued_ms`).
+        let row: Option<(String, i64)> = sqlx::query_as(
             r#"UPDATE noetl.instance_enroll_tokens
                   SET uses_left = uses_left - 1
                 WHERE token_sha256 = $1 AND uses_left > 0 AND expires_ms > $2
-            RETURNING label"#,
+            RETURNING label, floor(extract(epoch from created_at) * 1000)::bigint"#,
         )
         .bind(hash)
         .bind(now_ms)
@@ -399,22 +457,27 @@ impl EnrollStore for PgEnroll {
         .await
         .map_err(|e| e.to_string())?;
         // Spent and expired tokens are removed by `gc` on the sweep (bounded).
-        Ok(row.map(|(l,)| l))
+        Ok(row.map(|(label, issued_ms)| Spent { label, issued_ms }))
     }
 
-    async fn add(&self, e: &Enrolled) -> Result<bool, String> {
+    async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String> {
         // The conflict update re-checks the newest row version under its lock, so a
-        // tombstone committed by a concurrent revoke is seen and the enrollment is refused.
+        // tombstone committed by a concurrent revoke is seen. It is written over only by a
+        // token issued strictly after it (`deleted_at < issue time`); a fresh insert (no
+        // row) always lands.
         let r = sqlx::query(
             r#"INSERT INTO noetl.instance_enrolled (instance_id, label, enrolled_ms, updated_at)
                VALUES ($1, $2, $3, now())
                ON CONFLICT (instance_id) DO UPDATE
-                  SET label = EXCLUDED.label, enrolled_ms = EXCLUDED.enrolled_ms, updated_at = now()
-                WHERE noetl.instance_enrolled.deleted_at IS NULL"#,
+                  SET label = EXCLUDED.label, enrolled_ms = EXCLUDED.enrolled_ms,
+                      deleted_at = NULL, updated_at = now()
+                WHERE noetl.instance_enrolled.deleted_at IS NULL
+                   OR noetl.instance_enrolled.deleted_at < to_timestamp($4::double precision / 1000.0)"#,
         )
         .bind(&e.instance_id)
         .bind(&e.label)
         .bind(e.enrolled_ms)
+        .bind(token_issued_ms)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -422,20 +485,65 @@ impl EnrollStore for PgEnroll {
     }
 
     async fn revoke(&self, instance_id: &str, _now_ms: i64) -> Result<bool, String> {
-        // `xmax = 0` on the returned row: it was inserted (a bare tombstone, nothing was
-        // enrolled). No row: it was already revoked.
-        let row: Option<(bool,)> = sqlx::query_as(
-            r#"INSERT INTO noetl.instance_enrolled (instance_id, label, enrolled_ms, deleted_at, updated_at)
-               VALUES ($1, '', 0, now(), now())
-               ON CONFLICT (instance_id) DO UPDATE SET deleted_at = now(), updated_at = now()
-                WHERE noetl.instance_enrolled.deleted_at IS NULL
-            RETURNING (xmax = 0)"#,
-        )
-        .bind(instance_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        Ok(matches!(row, Some((false,))))
+        // One transaction, READ COMMITTED (the default), up to three statements:
+        //
+        // 1. Insert a bare tombstone if there is no row. ON CONFLICT checks against the
+        //    newest committed (or waits for an in-flight) row, so if this inserts, nothing
+        //    was enrolled: done, `false`.
+        // 2. Otherwise lock the row. `SELECT … FOR UPDATE` returns the newest committed
+        //    version (it waits for and re-reads a concurrent update), so `live` is exact and
+        //    nobody can change the row until we commit.
+        // 3. Date the tombstone now, live or not (a second revoke moves it forward).
+        //
+        // Why not one statement: a single statement's snapshot cannot see a row a
+        // concurrent enrollment inserted after it began, and `ON CONFLICT DO UPDATE …
+        // RETURNING` cannot return the old `deleted_at` (before PG 18), so it would write
+        // the tombstone correctly but could misreport a just-enrolled id as "not enrolled".
+        //
+        // `clock_timestamp()`, not `now()`: `now()` is the transaction's start, and the
+        // tombstone must be no earlier than the moment the revocation actually holds the
+        // row, or a token minted in between would count as newer than it.
+        //
+        // If (2) finds no row, GC removed an old tombstone between (1) and (2): go again.
+        let db = |e: sqlx::Error| e.to_string();
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        for _ in 0..3 {
+            let ins = sqlx::query(
+                r#"INSERT INTO noetl.instance_enrolled (instance_id, label, enrolled_ms, deleted_at, updated_at)
+                   VALUES ($1, '', 0, clock_timestamp(), now())
+                   ON CONFLICT (instance_id) DO NOTHING"#,
+            )
+            .bind(instance_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            if ins.rows_affected() == 1 {
+                tx.commit().await.map_err(db)?;
+                return Ok(false);
+            }
+            let prev: Option<(bool,)> = sqlx::query_as(
+                "SELECT deleted_at IS NULL FROM noetl.instance_enrolled WHERE instance_id = $1 FOR UPDATE",
+            )
+            .bind(instance_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+            let Some((live,)) = prev else {
+                continue;
+            };
+            sqlx::query(
+                "UPDATE noetl.instance_enrolled SET deleted_at = clock_timestamp(), updated_at = now() WHERE instance_id = $1",
+            )
+            .bind(instance_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            tx.commit().await.map_err(db)?;
+            return Ok(live);
+        }
+        Err(format!(
+            "revoking {instance_id}: the row kept disappearing; retry"
+        ))
     }
 
     async fn list(&self) -> Result<Vec<Enrolled>, String> {
@@ -496,8 +604,12 @@ mod tests {
             "only the hash is kept"
         );
         assert_eq!(
-            s.spend(&token_hash(&m.token), 1).await.unwrap().as_deref(),
-            Some("edge-1")
+            s.spend(&token_hash(&m.token), 1).await.unwrap(),
+            Some(Spent {
+                label: "edge-1".into(),
+                issued_ms: 0
+            }),
+            "the label and the issue time"
         );
         assert_eq!(
             s.spend(&token_hash(&m.token), 2).await.unwrap(),
@@ -534,19 +646,86 @@ mod tests {
             label: "l".into(),
             enrolled_ms: 1,
         };
-        assert!(s.add(&e("a")).await.unwrap());
+        assert!(s.add(&e("a"), 0).await.unwrap(), "a new row always lands");
         assert!(s.revoke("a", 10).await.unwrap(), "a live row was revoked");
-        assert!(!s.revoke("a", 11).await.unwrap(), "already revoked");
-        assert!(!s.add(&e("a")).await.unwrap(), "the tombstone wins");
+        assert!(!s.revoke("a", 10).await.unwrap(), "already revoked");
+        assert!(!s.add(&e("a"), 5).await.unwrap(), "an older token loses");
+        assert!(
+            !s.add(&e("a"), 10).await.unwrap(),
+            "so does one issued with it"
+        );
         assert!(s.list().await.unwrap().is_empty());
         // A bare tombstone: an enrollment still in flight lands after the revoke.
         assert!(!s.revoke("b", 10).await.unwrap());
-        assert!(!s.add(&e("b")).await.unwrap());
-        // Collected after the window; then the key may enroll again.
+        assert!(!s.add(&e("b"), 9).await.unwrap());
+        // Collected after the window (then any token may enroll the key again).
         assert_eq!(s.gc(100, 50, 10).await.unwrap(), 0);
         assert_eq!(s.gc(100, 111, 1).await.unwrap(), 1, "bounded");
         assert_eq!(s.gc(100, 111, 10).await.unwrap(), 1);
-        assert!(s.add(&e("a")).await.unwrap());
+        assert!(s.add(&e("a"), 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_revocation_beats_every_token_minted_before_it() {
+        let s = MemEnroll::default();
+        let e = Enrolled {
+            instance_id: "k".into(),
+            label: "l".into(),
+            enrolled_ms: 1,
+        };
+        let early = mint(&s, "early", Some(MAX_TTL_SECS), Some(5), 100)
+            .await
+            .unwrap();
+        let spend = |m: &Minted, now| {
+            let h = token_hash(&m.token);
+            let s = &s;
+            async move { s.spend(&h, now).await.unwrap().unwrap() }
+        };
+        let t = spend(&early, 150).await;
+        assert!(s.add(&e, t.issued_ms).await.unwrap());
+        assert!(s.revoke("k", 200).await.unwrap());
+
+        // The multi-use token minted before the revoke never brings the key back, however
+        // late it is used, including after a GC whose window has not been reached.
+        let t = spend(&early, 201).await;
+        assert!(!s.add(&e, t.issued_ms).await.unwrap());
+        let late = 200 + MAX_TTL_SECS * 1000 - 1_000;
+        s.gc(REVOKE_GC_MS, late, ENROLL_GC_BATCH).await.unwrap();
+        assert!(s.is_tombstoned("k"), "still inside the window");
+        let t = spend(&early, late).await;
+        assert!(!s.add(&e, t.issued_ms).await.unwrap(), "the tombstone wins");
+
+        // A token minted after the revoke enrolls the key again.
+        let after = mint(&s, "after", Some(60), None, 201).await.unwrap();
+        let t = spend(&after, 202).await;
+        assert!(s.add(&e, t.issued_ms).await.unwrap());
+        assert!(!s.is_tombstoned("k"));
+        assert_eq!(s.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_revoke_moves_the_tombstone_forward() {
+        let s = MemEnroll::default();
+        let e = Enrolled {
+            instance_id: "k".into(),
+            label: "l".into(),
+            enrolled_ms: 1,
+        };
+        assert!(!s.revoke("k", 100).await.unwrap(), "a bare tombstone");
+        // A token minted between the two revokes...
+        let between = mint(&s, "between", Some(60), Some(2), 150).await.unwrap();
+        assert!(!s.revoke("k", 200).await.unwrap(), "not live: still false");
+        // ...loses to the second one.
+        let t = s
+            .spend(&token_hash(&between.token), 201)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.issued_ms, 150);
+        assert!(!s.add(&e, t.issued_ms).await.unwrap());
+        // GC measures the window from the newest revoke.
+        assert_eq!(s.gc(1_000, 1_150, 10).await.unwrap(), 0);
+        assert_eq!(s.gc(1_000, 1_200, 10).await.unwrap(), 1);
     }
 
     #[tokio::test]

@@ -145,9 +145,13 @@ impl Gate {
             .remove(id)
     }
 
-    /// Replace the enrolled set with what the store holds (the sweep's reconcile).
-    pub fn set_enrolled(&self, ids: HashSet<String>) {
-        *self.enrolled.write().unwrap_or_else(|p| p.into_inner()) = ids;
+    /// Replace the enrolled set with what the store holds (the sweep's reconcile). Returns
+    /// the set it replaced, so the caller can tell which ids were revoked elsewhere.
+    pub fn set_enrolled(&self, ids: HashSet<String>) -> HashSet<String> {
+        std::mem::replace(
+            &mut *self.enrolled.write().unwrap_or_else(|p| p.into_inner()),
+            ids,
+        )
     }
 
     /// Trust enrolled ids until `until_ms` (see `enrolled_fresh_until`).

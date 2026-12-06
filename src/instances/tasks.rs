@@ -729,6 +729,48 @@ mod tests {
             .unwrap()
     }
 
+    /// A task that landed on the board and was then failed by a revocation of its target
+    /// is never handed out, and a held one can no longer be accepted or released.
+    #[test]
+    fn a_task_failed_by_fail_target_is_not_claimable() {
+        let mut b = Board::new(10_000);
+        let queued = new(&mut b, 0);
+        let held = b
+            .submit_held(
+                NewTask {
+                    from: A.into(),
+                    to: B.into(),
+                    playbook: PlaybookRef {
+                        path: "edge/probe".into(),
+                        sha256: None,
+                    },
+                    payload: json!({}),
+                    deadline_ms: Some(60_000),
+                    reply: None,
+                },
+                0,
+            )
+            .unwrap();
+        let failed = b.fail_target(B, "instance B was revoked", 1);
+        assert_eq!(
+            failed
+                .iter()
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![queued.as_str()],
+            "only the acknowledged task gets a callback"
+        );
+        assert!(b.claim(B, 10, 2).is_empty());
+        assert!(!b.has_work(B, 2));
+        assert!(
+            !b.accept(&held, 2),
+            "a held submit is refused, not accepted"
+        );
+        assert!(!b.unhold(&held, 2));
+        assert!(b.claim(B, 10, 3).is_empty());
+        assert_eq!(b.get(A, &queued).unwrap().state, State::Failed);
+    }
+
     #[test]
     fn the_target_pulls_runs_and_completes_once() {
         let mut b = Board::new(10_000);
