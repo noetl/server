@@ -304,8 +304,12 @@ pub const COMPILED_SERVER_URL: &str = "";
 /// limit is set, rhai re-measures the whole container after every mutating
 /// method call (`push`, `+=` on an array, ...). Growing an array to n elements
 /// is then O(n²) element visits: cheap for the sizes a pure step builds
-/// (1_000 elements is ~500k visits), but a runaway `loop { a.push(1) }` takes
-/// minutes to reach 1_000_000; there the host's fuel/epoch stops it first.
+/// (1_000 elements is ~500k visits), but a runaway `loop { a.push(1) }` would
+/// take minutes to reach 1_000_000. That is why the array rail is 100_000, not
+/// higher: a runaway push loop fails with a clear "Size of array too large"
+/// error far sooner (~5·10⁹ visits instead of ~5·10¹¹), and no pure
+/// deterministic step needs more than 100_000 elements. If a loop still runs
+/// long, the host's fuel/epoch stops it first.
 /// Also, `m[key] = v` on a map checks only the stored value, so the map rail
 /// does not stop that form of growth; the operations rail does. The
 /// operations, call-level and expression-depth checks are O(1).
@@ -337,7 +341,7 @@ impl RhaiLimits {
         max_call_levels: 64,
         max_expr_depths: (64, 32),
         max_string_size: 16 * 1024 * 1024,
-        max_array_size: 1_000_000,
+        max_array_size: 100_000,
         max_map_size: 100_000,
     };
 
@@ -607,9 +611,9 @@ mod tests {
     }
 
     /// `loop { a.push(1) }` is admitted by the gate and stopped by the array
-    /// rail. Shown on an engine with a small array rail: with the default
-    /// 1_000_000 the same loop is O(n²) (see [`RhaiLimits`]) and takes minutes
-    /// in a debug build before it trips.
+    /// rail. Shown on an engine with a small array rail: even with the default
+    /// 100_000 the same loop is O(n²) (see [`RhaiLimits`]) and takes far too
+    /// long in a debug build for a unit test before it trips.
     #[test]
     fn unbounded_push_hits_the_array_rail() {
         let code = "let a = []; loop { a.push(1) }";
