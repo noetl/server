@@ -21,9 +21,9 @@
 //! handling server stops trusting it at once, drops its registration and fails the tasks
 //! waiting in its inbox. A revocation is a **tombstone** (`deleted_at`), not a delete.
 //! Every server re-reads the enrolled set each sweep, so the others stop trusting the id
-//! within one sweep, and they too drop its registration and fail its tasks; a server that
-//! cannot read the set for [`ENROLL_STALE_MS`] stops trusting enrolled ids altogether (fail
-//! closed) until it can.
+//! nominally within one sweep (15 s), and they too drop its registration and fail its tasks.
+//! The hard ceiling is [`ENROLL_STALE_MS`] (60 s): a server that has not re-read the set
+//! within that long stops trusting enrolled ids altogether (fail closed) until it can.
 //!
 //! # How fast a revocation takes effect
 //!
@@ -33,8 +33,12 @@
 //!   store is even asked, its registration is dropped and its waiting tasks fail; an inbox
 //!   long poll already in progress re-checks trust before every claim, so it returns 403
 //!   rather than a task.
-//! - **Every other server**: within one sweep (`SWEEP_EVERY`, 15 s), when it re-reads the
-//!   set and finds the tombstone.
+//! - **Every other server**: nominally within one sweep (`SWEEP_EVERY`, 15 s), when it
+//!   re-reads the set and finds the tombstone. That is not a guarantee: the re-read runs
+//!   late in a sequential sweep whose earlier steps (callbacks, timed store operations) can
+//!   delay it. The **hard ceiling is [`ENROLL_STALE_MS`] (60 s)**, the fail-closed
+//!   stale-trust expiry: a server that has not re-read the set within it stops trusting
+//!   enrolled ids, so no server trusts a revoked id for longer than that.
 //! - **A server that cannot read the set**: it stops trusting *all* enrolled ids once its
 //!   last good read is older than [`ENROLL_STALE_MS`] (60 s), and stays closed until a read
 //!   succeeds. The static allowlist is unaffected.
