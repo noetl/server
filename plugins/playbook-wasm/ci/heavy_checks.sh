@@ -3,7 +3,8 @@
 # against noetl-tools' RhaiTool, which pulls arrow/async-nats/axum/wasmtime) and
 # ci/hot_reload.sh (several release wasm32 builds, zero-import check, hot reload),
 # plus plugins/orchestrate (the system/orchestrate plug-in): a release wasm32
-# build that must have zero imports. noetl-rhai-pure 0.1.1 puts rhai in its graph
+# build that must have zero imports, then its tests (shadow_diff runs that
+# build). noetl-rhai-pure 0.1.1 puts rhai in its graph
 # via orchestrate-core; without rhai's `no_time` on wasm32 the module would import
 # wasm-bindgen (web-time), which the worker host cannot satisfy.
 #
@@ -49,11 +50,13 @@ start=$(date +%s)
 cargo test --all-targets --locked
 ci/hot_reload.sh
 # Built from THIS directory (--manifest-path) so rustup uses this crate's
-# rust-toolchain.toml, the one that provisions wasm32. Output goes to
-# $CARGO_TARGET_DIR if set (relative = relative to this directory, as for the
-# builds above), else plugins/orchestrate/target.
-cargo build --release --target wasm32-unknown-unknown --locked --manifest-path ../orchestrate/Cargo.toml
-orch_wasm="${CARGO_TARGET_DIR:-../orchestrate/target}/wasm32-unknown-unknown/release/noetl_orchestrate_plugin.wasm"
+# rust-toolchain.toml, the one that provisions wasm32. CARGO_TARGET_DIR is
+# unset for this crate so the output lands in plugins/orchestrate/target, the
+# fixed path its tests/shadow_diff.rs loads the .wasm from (else it self-skips).
+env -u CARGO_TARGET_DIR cargo build --release --target wasm32-unknown-unknown --locked --manifest-path ../orchestrate/Cargo.toml
+orch_wasm="../orchestrate/target/wasm32-unknown-unknown/release/noetl_orchestrate_plugin.wasm"
 python3 ci/wasm_imports.py --none "$orch_wasm" >/dev/null
 echo "plugins/orchestrate wasm32: zero imports ($(wc -c < "$orch_wasm" | tr -d ' ') bytes)"
+# Its native tests, incl. shadow_diff: the .wasm above run in wasmtime vs the native drive.
+env -u CARGO_TARGET_DIR cargo test --locked --manifest-path ../orchestrate/Cargo.toml
 echo "playbook-wasm heavy checks: PASS ($(( $(date +%s) - start ))s, $(uname -m), rustc $(rustc --version | cut -d' ' -f2))"
