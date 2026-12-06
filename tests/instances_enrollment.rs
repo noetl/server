@@ -948,80 +948,132 @@ async fn minting_over_the_token_cap_is_429() {
     assert_eq!(book.token_count(), 1);
 }
 
-/// The enrollment admin routes (mint, list, revoke) require the operator bearer in the
-/// handlers, so they are refused (401) even behind the internal auth gate in its default
-/// shadow mode, which logs and lets requests through. Mounted exactly as `main.rs` does.
+/// The enrollment admin routes (mint, list, revoke) carry their own operator-token check as a
+/// route layer, mounted behind the internal auth gate exactly as `main.rs` does, in each of
+/// the gate's modes (given explicitly, so no test touches the environment):
+///
+/// - `off` / `shadow` (the gate lets the request through): 401 from the route's own check.
+/// - `enforce`: the gate refuses first, with its own 403, as on every other internal route.
+/// - The right token works in every mode. Nothing is minted or revoked on a refusal.
+///
+/// The check runs before any extraction: a malformed JSON body without a token is refused
+/// like any other unauthenticated request, never answered with a parse error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn admin_routes_need_the_operator_token_even_with_a_shadow_gate() {
-    use noetl_server::auth_gate;
-    if auth_gate::mode() == auth_gate::Mode::Enforce {
-        eprintln!("NOETL_INTERNAL_AUTH_MODE=enforce in this environment: shadow case skipped");
-        return;
-    }
-    let clock = new_clock();
-    let book = Arc::new(MemEnroll::default());
-    let state = state_with(&clock, &[], Some(book.clone()), None);
-    let k = InstanceKey::from_seed([130; 32]);
-    state.gate.enroll_id(k.id());
-    let app = admin_routes_for(state.clone()).layer(axum::middleware::from_fn_with_state(
-        "internal",
-        auth_gate::gate,
-    ));
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", l.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+async fn admin_routes_need_the_operator_token_in_every_gate_mode() {
+    use noetl_server::auth_gate::{self, Mode};
+    for mode in [Mode::Off, Mode::Shadow, Mode::Enforce] {
+        let refused = if mode == Mode::Enforce { 403 } else { 401 };
+        let clock = new_clock();
+        let book = Arc::new(MemEnroll::default());
+        let state = state_with(&clock, &[], Some(book.clone()), None);
+        let k = InstanceKey::from_seed([130; 32]);
+        state.gate.enroll_id(k.id());
+        let app = admin_routes_for(state.clone()).layer(axum::middleware::from_fn_with_state(
+            auth_gate::Fixed {
+                group: "internal",
+                mode,
+                token: Some(ADMIN_TOKEN.into()),
+            },
+            auth_gate::gate_fixed,
+        ));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
 
-    let anon = reqwest::Client::new();
-    let mint = format!("{base}/api/runtime/instances/enrollments");
-    let list = format!("{base}/api/runtime/instances/enrolled");
-    let revoke = format!("{base}/api/runtime/instances/enrolled/{}", k.id());
-    for auth in [None, Some("wrong-token")] {
-        let with = |r: reqwest::RequestBuilder| match auth {
-            Some(t) => r.bearer_auth(t),
-            None => r,
-        };
-        let r = with(anon.post(&mint).json(&json!({"label": "x"})))
+        let anon = reqwest::Client::new();
+        let mint = format!("{base}/api/runtime/instances/enrollments");
+        let list = format!("{base}/api/runtime/instances/enrolled");
+        let revoke = format!("{base}/api/runtime/instances/enrolled/{}", k.id());
+        for auth in [None, Some("wrong-token")] {
+            let with = |r: reqwest::RequestBuilder| match auth {
+                Some(t) => r.bearer_auth(t),
+                None => r,
+            };
+            let r = with(anon.post(&mint).json(&json!({"label": "x"})))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), refused, "mint, {mode:?}, {auth:?}");
+            if mode != Mode::Enforce {
+                assert!(r.headers().contains_key("www-authenticate"));
+            }
+            let body = r.text().await.unwrap();
+            assert!(!body.contains("\"token\""), "no token minted: {body}");
+            // Malformed JSON: refused by the token check, not a 400/422 from the extractor.
+            for bad in ["{not json", "{\"unknown_field\": 1}", ""] {
+                let r = with(
+                    anon.post(&mint)
+                        .header("content-type", "application/json")
+                        .body(bad),
+                )
+                .send()
+                .await
+                .unwrap();
+                assert_eq!(
+                    r.status().as_u16(),
+                    refused,
+                    "malformed mint {bad:?}, {mode:?}, {auth:?}"
+                );
+            }
+            let r = with(anon.get(&list)).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), refused, "list, {mode:?}, {auth:?}");
+            let r = with(anon.delete(&revoke)).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), refused, "revoke, {mode:?}, {auth:?}");
+        }
+        assert_eq!(book.token_count(), 0, "nothing was minted ({mode:?})");
+        assert!(state.gate.is_trusted(k.id(), clock.load(Ordering::SeqCst)));
+        assert!(
+            !book.is_tombstoned(k.id()),
+            "nothing was revoked ({mode:?})"
+        );
+
+        // With the token, a malformed body reaches the extractor (a client error, not 401).
+        let r = anon
+            .post(&mint)
+            .bearer_auth(ADMIN_TOKEN)
+            .header("content-type", "application/json")
+            .body("{not json")
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status().as_u16(), 401, "mint, {auth:?}");
-        assert!(r.headers().contains_key("www-authenticate"));
-        let v: Value = r.json().await.unwrap();
-        assert!(v.get("token").is_none(), "no token minted: {v}");
-        let r = with(anon.get(&list)).send().await.unwrap();
-        assert_eq!(r.status().as_u16(), 401, "list, {auth:?}");
-        let r = with(anon.delete(&revoke)).send().await.unwrap();
-        assert_eq!(r.status().as_u16(), 401, "revoke, {auth:?}");
-    }
-    assert_eq!(book.token_count(), 0, "nothing was minted");
-    assert!(state.gate.is_trusted(k.id(), clock.load(Ordering::SeqCst)));
-    assert!(!book.is_tombstoned(k.id()), "nothing was revoked");
+        assert!(
+            matches!(r.status().as_u16(), 400 | 422),
+            "authenticated malformed mint, {mode:?}: {}",
+            r.status()
+        );
+        assert_eq!(book.token_count(), 0);
 
-    // The right token works on all three.
-    let r = anon
-        .post(&mint)
-        .bearer_auth(ADMIN_TOKEN)
-        .json(&json!({"label": "x"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 201);
-    assert_eq!(book.token_count(), 1);
-    let r = anon
-        .get(&list)
-        .bearer_auth(ADMIN_TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    let r = anon
-        .delete(&revoke)
-        .bearer_auth(ADMIN_TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200, "revoked the enrolled id");
-    assert!(!state.gate.is_trusted(k.id(), clock.load(Ordering::SeqCst)));
+        // The right token works on all three.
+        let r = anon
+            .post(&mint)
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&json!({"label": "x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 201, "mint, {mode:?}");
+        assert_eq!(book.token_count(), 1);
+        let r = anon
+            .get(&list)
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "list, {mode:?}");
+        let r = anon
+            .delete(&revoke)
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            200,
+            "revoked the enrolled id ({mode:?})"
+        );
+        assert!(!state.gate.is_trusted(k.id(), clock.load(Ordering::SeqCst)));
+        assert!(book.is_tombstoned(k.id()));
+    }
 }
 
 /// An inbox long poll that started while the instance was trusted does not hand it a task

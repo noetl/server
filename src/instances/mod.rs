@@ -1856,6 +1856,12 @@ struct MintBody {
 /// constant-time compare). 401 on a missing, malformed or wrong token; 503 when this server
 /// has no token configured (startup refuses `enroll` without one, see [`enroll_auth_ok`]).
 /// The presented token is never logged.
+///
+/// Applied as a route layer ([`operator_token`]), so it runs before any body or path
+/// extraction: an unauthenticated request gets 401, never a JSON parse error.
+///
+/// Status by gate mode: **401 from this route's own check in `off`/`shadow` mode; in
+/// `enforce` mode the internal gate refuses first (403)**, as on every other internal route.
 fn require_admin(s: &InstanceState, headers: &axum::http::HeaderMap) -> Result<(), Response> {
     use crate::auth_gate::{decide, Outcome};
     let presented = headers
@@ -1880,6 +1886,20 @@ fn require_admin(s: &InstanceState, headers: &axum::http::HeaderMap) -> Result<(
             );
             Err(r)
         }
+    }
+}
+
+/// Route-layer middleware enforcing [`require_admin`] on the enrollment admin routes. Runs
+/// before the handler's extractors (JSON body, path), so a request without the operator
+/// token is refused (401) before anything of it is parsed.
+async fn operator_token(
+    State(s): State<InstanceState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match require_admin(&s, req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(r) => r,
     }
 }
 
@@ -1920,13 +1940,9 @@ fn enroll_startup_failed(why: &str) -> ! {
     std::process::exit(1)
 }
 
-/// `POST /api/runtime/instances/enrollments` (operator token, [`require_admin`]): mint a token.
-async fn mint_route(
-    State(s): State<InstanceState>,
-    headers: axum::http::HeaderMap,
-    Json(b): Json<MintBody>,
-) -> Response {
-    tri!(require_admin(&s, &headers));
+/// `POST /api/runtime/instances/enrollments` (operator token, [`operator_token`]): mint a
+/// token.
+async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> Response {
     let Some(book) = s.enrollments.clone() else {
         return error(
             StatusCode::CONFLICT,
@@ -1949,12 +1965,8 @@ async fn mint_route(
     }
 }
 
-/// `GET /api/runtime/instances/enrolled` (operator token, [`require_admin`]).
-async fn enrolled_route(
-    State(s): State<InstanceState>,
-    headers: axum::http::HeaderMap,
-) -> Response {
-    tri!(require_admin(&s, &headers));
+/// `GET /api/runtime/instances/enrolled` (operator token, [`operator_token`]).
+async fn enrolled_route(State(s): State<InstanceState>) -> Response {
     let Some(book) = s.enrollments.clone() else {
         return Json(json!({"enroll": false, "enrolled": []})).into_response();
     };
@@ -1964,10 +1976,11 @@ async fn enrolled_route(
     }
 }
 
-/// `DELETE /api/runtime/instances/enrolled/{id}` (operator token, [`require_admin`]): revoke.
+/// `DELETE /api/runtime/instances/enrolled/{id}` (operator token, [`operator_token`]): revoke.
 ///
 /// This server stops trusting the id at once, before the store is asked; the tombstone
-/// then reaches every other server on its next sweep. The id's registration is dropped and
+/// then reaches every other server nominally on its next sweep (15 s); the hard ceiling is
+/// the fail-closed stale-trust expiry ([`enroll::ENROLL_STALE_MS`], 60 s). The id's registration is dropped and
 /// the unfinished tasks addressed to it are failed (their submitters get callbacks); the
 /// other servers do the same for their own registration and tasks when their sweep sees
 /// the id gone (`InstanceState::reconcile_enrolled`).
@@ -1984,12 +1997,7 @@ async fn enrolled_route(
 ///   revoking an enrollment would not take its trust away. Nothing is changed.
 /// - 503: revoked on this server, but the tombstone write failed. It is retried every
 ///   sweep; until it lands, other servers keep trusting the id.
-async fn revoke_route(
-    State(s): State<InstanceState>,
-    headers: axum::http::HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    tri!(require_admin(&s, &headers));
+async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) -> Response {
     let Some(book) = s.enrollments.clone() else {
         return error(StatusCode::CONFLICT, "enrollment is off here");
     };
@@ -2060,12 +2068,23 @@ pub fn routes_for(state: InstanceState) -> Router {
 }
 
 /// The operator listing. Enumerates instances, so it goes behind the internal-token gate.
+///
+/// The enrollment admin routes (mint, list, revoke) additionally carry their own operator
+/// token check as a route layer ([`operator_token`]), which runs before any extraction.
+/// Status on a missing or wrong token: **401 from this route's own check in `off`/`shadow`
+/// mode; in `enforce` mode the internal gate refuses first (403)**.
 pub fn admin_routes_for(state: InstanceState) -> Router {
-    Router::new()
-        .route("/api/runtime/instances", get(list))
+    let enrollment_admin = Router::new()
         .route("/api/runtime/instances/enrollments", post(mint_route))
         .route("/api/runtime/instances/enrolled", get(enrolled_route))
         .route("/api/runtime/instances/enrolled/{id}", delete(revoke_route))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            operator_token,
+        ));
+    Router::new()
+        .route("/api/runtime/instances", get(list))
+        .merge(enrollment_admin)
         .with_state(state)
 }
 
