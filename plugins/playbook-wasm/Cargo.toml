@@ -71,6 +71,9 @@ noetl-tools = { git = "https://github.com/noetl/tools", rev = "faf8a33f5be484873
 # The hot-reload test hosts the built modules the way the worker does
 # (alloc + entry(ptr,len) -> packed i64), plus fuel. Same major as the worker.
 wasmtime = "27"
+# Loop parity runs the worker's async RhaiTool::execute (spawn_blocking inside).
+# Already in the lockfile through noetl-tools.
+tokio = { version = "1", features = ["rt"] }
 sha2 = "0.10"
 hex = "0.4"
 

@@ -108,6 +108,12 @@ pub fn drive_traced(playbook_json: &str, digest: &str, input: &Value) -> Result<
     Ok((out, trace))
 }
 
+/// [`drive`], appending every command it executed (or tried to) to `trace`,
+/// which is kept when the drive fails: a failing command is its last entry.
+pub fn drive_trace_into(playbook_json: &str, digest: &str, input: &Value, trace: &mut Vec<Trace>) -> Result<Outcome, String> {
+    drive_inner(playbook_json, digest, input, Some(trace))
+}
+
 fn drive_inner(
     playbook_json: &str,
     digest: &str,
@@ -365,22 +371,31 @@ fn run_rhai(step: &str, kind: &str, config: &Value, ctx: &HashMap<String, Value>
     thread_local! {
         static ENGINE: noetl_rhai_pure::rhai::Engine = compiled_engine();
     }
-    let code = config
-        .get("code")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("step '{step}': rhai needs `code`"))?;
-    let args: HashMap<String, String> = match config.get("args") {
-        Some(Value::Object(m)) => m
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
-            .collect(),
-        _ => HashMap::new(),
-    };
+    let RhaiConfig { code, args } = RhaiConfig::parse(config).map_err(|e| format!("step '{step}': {e}"))?;
     let vars = rhai_scope_vars(ctx, kind, step);
     let mut scope = noetl_rhai_pure::scope(&args, &vars, COMPILED_EXECUTION_ID, step, COMPILED_SERVER_URL);
     ENGINE
-        .with(|e| noetl_rhai_pure::eval(e, &mut scope, code))
+        .with(|e| noetl_rhai_pure::eval(e, &mut scope, &code))
         .map_err(|e| format!("step '{step}': {e}"))
+}
+
+/// The worker rhai tool's config (noetl-tools `RhaiConfig`), field for field,
+/// read the way it reads it: `serde_json::from_value` of the whole config, so a
+/// non-string arg fails here exactly as it fails on a worker
+/// (`Invalid rhai config: invalid type: integer `0`, expected a string`). A
+/// looped rhai step hits that: the drive puts the iterator item, `_index` and
+/// `_total` (numbers) into `config.args`.
+#[derive(serde::Deserialize)]
+struct RhaiConfig {
+    code: String,
+    #[serde(default)]
+    args: HashMap<String, String>,
+}
+
+impl RhaiConfig {
+    fn parse(config: &Value) -> Result<RhaiConfig, String> {
+        serde_json::from_value(config.clone()).map_err(|e| format!("Invalid rhai config: {e}"))
+    }
 }
 
 /// The JSON round-trip the `run` export performs; native-callable for tests.
@@ -637,6 +652,41 @@ mod tests {
         assert_eq!(e.max_string_size(), l.max_string_size);
         assert_eq!(e.max_array_size(), l.max_array_size);
         assert_eq!(e.max_map_size(), l.max_map_size);
+    }
+
+    /// `args` are read as the worker reads them (`HashMap<String, String>`):
+    /// strings work, missing means empty, anything else fails the step.
+    #[test]
+    fn rhai_args_are_read_like_the_worker() {
+        let pb = |tool: Value| {
+            json!({"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{"name":"a","path":"a"},
+                   "workflow":[{"step":"start","tool":tool}]}).to_string()
+        };
+        let ok = drive(&pb(json!({"kind":"rhai","code":"g + \"!\"","args":{"g":"hi"}})), "sha256:x", &json!({})).unwrap();
+        assert_eq!(ok.result, json!("hi!"));
+        let none = drive(&pb(json!({"kind":"rhai","code":"let x = 1; x"})), "sha256:x", &json!({})).unwrap();
+        assert_eq!(none.result, json!(1));
+        for args in [json!({"n": 1}), json!({"b": true})] {
+            let e = drive(&pb(json!({"kind":"rhai","code":"let x = 1; x","args":args})), "sha256:x", &json!({})).unwrap_err();
+            assert!(e.starts_with("step 'start': Invalid rhai config: ") && e.contains("expected a string"), "{args}: {e}");
+        }
+        // Whatever the command builder hands the step (it may drop or keep an
+        // odd `args`), the rule is the worker's: absent or string-valued map
+        // runs, anything else is `Invalid rhai config`.
+        for args in [json!(null), json!(["x"]), json!("s"), json!({"s": "t"})] {
+            let mut trace = Vec::new();
+            let r = drive_trace_into(&pb(json!({"kind":"rhai","code":"let x = 1; x","args":args})), "sha256:x", &json!({}), &mut trace);
+            let seen = trace.last().unwrap().config.get("args").cloned();
+            let strings = |m: &Map<String, Value>| m.values().all(Value::is_string);
+            match seen {
+                None => assert!(r.is_ok(), "{args} -> no args: {r:?}"),
+                Some(Value::Object(ref m)) if strings(m) => assert!(r.is_ok(), "{args} -> {seen:?}: {r:?}"),
+                _ => assert!(
+                    r.as_ref().is_err_and(|e| e.starts_with("step 'start': Invalid rhai config: ")),
+                    "{args} -> {seen:?}: {r:?}"
+                ),
+            }
+        }
     }
 
     /// The purity gate (`orchestrate-core`'s `catalog::purity`) and the engine
