@@ -44,8 +44,8 @@ use axum::{
 };
 use subtle::ConstantTimeEq;
 
-const TOKEN_ENV: &str = "NOETL_INTERNAL_API_TOKEN";
-const MODE_ENV: &str = "NOETL_INTERNAL_AUTH_MODE";
+pub const TOKEN_ENV: &str = "NOETL_INTERNAL_API_TOKEN";
+pub const MODE_ENV: &str = "NOETL_INTERNAL_AUTH_MODE";
 
 /// Route groups the gate is applied to. A fixed list, because the metric's label
 /// set is pinned from it — an open label set would reintroduce the absent-series

@@ -3,9 +3,11 @@
 //! usual signed way, and a failed or disallowed push leaves the task in the pull inbox.
 //! Real router and a real receiver on TCP, real ML-DSA-87 envelopes.
 
-use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use axum::routing::post;
 use axum::Router;
@@ -57,6 +59,14 @@ struct Cp {
 }
 
 async fn start(keys: &[&InstanceKey], push_origins: Option<&str>) -> Cp {
+    start_with(keys, push_origins, None).await
+}
+
+async fn start_with(
+    keys: &[&InstanceKey],
+    push_origins: Option<&str>,
+    push_concurrency: Option<usize>,
+) -> Cp {
     let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
     let ids = keys.iter().map(|k| k.id().to_string()).collect();
     let mut state = InstanceState::new(
@@ -67,6 +77,9 @@ async fn start(keys: &[&InstanceKey], push_origins: Option<&str>) -> Cp {
     let c = clock.clone();
     state.clock = Arc::new(move || c.load(Ordering::SeqCst));
     state.push = push_origins.map(CallbackPolicy::parse);
+    if let Some(n) = push_concurrency {
+        state.push_permits = Arc::new(tokio::sync::Semaphore::new(n));
+    }
     let base = serve(routes_for(state.clone()).merge(admin_routes_for(state))).await;
     Cp {
         base,
@@ -245,4 +258,60 @@ async fn no_push_to_an_origin_that_is_not_allowed_or_when_push_is_off() {
     cp.submit(&a, &b).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(got.lock().unwrap().is_empty());
+}
+
+/// A receiver that counts each push, signals `arrived`, and does not answer until
+/// `release` is notified.
+async fn stalling_receiver() -> (String, Arc<AtomicUsize>, Arc<Notify>, Arc<Notify>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, a, r) = (hits.clone(), arrived.clone(), release.clone());
+    let app = Router::new().route(
+        "/push",
+        post(move || {
+            let (h, a, r) = (h.clone(), a.clone(), r.clone());
+            async move {
+                let wait = r.notified();
+                h.fetch_add(1, Ordering::SeqCst);
+                a.notify_one();
+                wait.await;
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    (serve(app).await, hits, arrived, release)
+}
+
+/// With the only push slot held by a stalled receiver, the next submit starts no push: its
+/// task waits in the inbox for a pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saturated_push_limit_leaves_the_task_for_pull() {
+    let a = InstanceKey::from_seed([56; 32]);
+    let b = InstanceKey::from_seed([57; 32]);
+    let (rx, hits, arrived, release) = stalling_receiver().await;
+    let cp = start_with(&[&a, &b], Some(&rx), Some(1)).await;
+    cp.register(&a, None).await;
+    cp.register(&b, Some(&format!("{rx}/push"))).await;
+
+    let first = cp.submit(&a, &b).await;
+    arrived.notified().await; // the only slot is now held by a stalled push
+    let second = cp.submit(&a, &b).await;
+    // The second submit decided not to push before it answered, so no second request can
+    // be on its way.
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "one push in flight");
+
+    let (_, v) = cp
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+        .await;
+    let pulled: Vec<&str> = v["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(pulled, vec![second.as_str()], "{v}");
+    assert_ne!(first, second);
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "still one push");
+    release.notify_waiters();
 }

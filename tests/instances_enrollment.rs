@@ -20,6 +20,8 @@ use tokio::sync::Notify;
 const AUDIENCE: &str = "noetl";
 /// Freshness window for servers that share an enrolled set (as with Postgres).
 const STALE_MS: i64 = 60_000;
+/// The operator bearer every test server requires on its enrollment admin routes.
+const ADMIN_TOKEN: &str = "test-operator-token";
 
 #[derive(Clone)]
 struct Cp {
@@ -49,7 +51,21 @@ fn state_with(
     state.clock = Arc::new(move || c.load(Ordering::SeqCst));
     state.enrollments = book;
     state.enroll_stale_ms = stale_ms;
+    state.admin_token = Some(ADMIN_TOKEN.into());
     state
+}
+
+/// A client that sends the operator bearer on every request (harmless on the signed routes).
+fn operator_client() -> reqwest::Client {
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {ADMIN_TOKEN}").parse().unwrap(),
+    );
+    reqwest::Client::builder()
+        .default_headers(h)
+        .build()
+        .unwrap()
 }
 
 /// Serve `state` on its own TCP listener.
@@ -60,7 +76,7 @@ async fn serve(state: InstanceState, clock: Arc<AtomicI64>) -> Cp {
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     Cp {
         base,
-        http: reqwest::Client::new(),
+        http: operator_client(),
         clock,
         state,
     }
@@ -930,4 +946,237 @@ async fn minting_over_the_token_cap_is_429() {
         "{v}"
     );
     assert_eq!(book.token_count(), 1);
+}
+
+/// The enrollment admin routes (mint, list, revoke) require the operator bearer in the
+/// handlers, so they are refused (401) even behind the internal auth gate in its default
+/// shadow mode, which logs and lets requests through. Mounted exactly as `main.rs` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_routes_need_the_operator_token_even_with_a_shadow_gate() {
+    use noetl_server::auth_gate;
+    if auth_gate::mode() == auth_gate::Mode::Enforce {
+        eprintln!("NOETL_INTERNAL_AUTH_MODE=enforce in this environment: shadow case skipped");
+        return;
+    }
+    let clock = new_clock();
+    let book = Arc::new(MemEnroll::default());
+    let state = state_with(&clock, &[], Some(book.clone()), None);
+    let k = InstanceKey::from_seed([130; 32]);
+    state.gate.enroll_id(k.id());
+    let app = admin_routes_for(state.clone()).layer(axum::middleware::from_fn_with_state(
+        "internal",
+        auth_gate::gate,
+    ));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let anon = reqwest::Client::new();
+    let mint = format!("{base}/api/runtime/instances/enrollments");
+    let list = format!("{base}/api/runtime/instances/enrolled");
+    let revoke = format!("{base}/api/runtime/instances/enrolled/{}", k.id());
+    for auth in [None, Some("wrong-token")] {
+        let with = |r: reqwest::RequestBuilder| match auth {
+            Some(t) => r.bearer_auth(t),
+            None => r,
+        };
+        let r = with(anon.post(&mint).json(&json!({"label": "x"})))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 401, "mint, {auth:?}");
+        assert!(r.headers().contains_key("www-authenticate"));
+        let v: Value = r.json().await.unwrap();
+        assert!(v.get("token").is_none(), "no token minted: {v}");
+        let r = with(anon.get(&list)).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 401, "list, {auth:?}");
+        let r = with(anon.delete(&revoke)).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 401, "revoke, {auth:?}");
+    }
+    assert_eq!(book.token_count(), 0, "nothing was minted");
+    assert!(state.gate.is_trusted(k.id(), clock.load(Ordering::SeqCst)));
+    assert!(!book.is_tombstoned(k.id()), "nothing was revoked");
+
+    // The right token works on all three.
+    let r = anon
+        .post(&mint)
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({"label": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    assert_eq!(book.token_count(), 1);
+    let r = anon
+        .get(&list)
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let r = anon
+        .delete(&revoke)
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "revoked the enrolled id");
+    assert!(!state.gate.is_trusted(k.id(), clock.load(Ordering::SeqCst)));
+}
+
+/// An inbox long poll that started while the instance was trusted does not hand it a task
+/// after a revocation: trust is re-checked before every claim, not only at admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_poll_revoked_mid_wait_gets_no_task() {
+    let cp = start(true).await;
+    let k = InstanceKey::from_seed([131; 32]);
+    let other = InstanceKey::from_seed([132; 32]);
+    let token = cp.mint("edge-k", None).await;
+    assert_eq!(cp.enroll(&k, &token).await.0, 200);
+    assert_eq!(cp.register(&k).await.0, 200);
+
+    let poll = {
+        let env = cp.sign(&k, "inbox.claim", json!({"wait_ms": 2_000}));
+        let cp = cp.clone();
+        tokio::spawn(async move { cp.post("/api/instances/inbox", &env).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !poll.is_finished(),
+        "the poll is waiting (admitted while trusted)"
+    );
+
+    assert_eq!(cp.revoke(k.id()).await.0, 200);
+    // A task for k then appears on the board (as one adopted from the store would, before
+    // the next sweep fails it).
+    let task = cp
+        .state
+        .board
+        .lock()
+        .unwrap()
+        .submit(
+            NewTask {
+                from: other.id().to_string(),
+                to: k.id().to_string(),
+                playbook: PlaybookRef {
+                    path: "edge/hello".into(),
+                    sha256: None,
+                },
+                payload: json!({"secret": 1}),
+                deadline_ms: Some(60_000),
+                reply: None,
+            },
+            cp.now(),
+        )
+        .unwrap();
+
+    let (s, v) = within("the long poll", poll).await.unwrap();
+    assert_eq!(s, 403, "the revoked poller gets no task: {v}");
+    assert!(v.get("tasks").is_none(), "{v}");
+    assert_eq!(
+        cp.state
+            .board
+            .lock()
+            .unwrap()
+            .get(k.id(), &task)
+            .unwrap()
+            .state,
+        State::Queued,
+        "the task was not claimed"
+    );
+}
+
+/// A [`MemEnroll`] whose `revoke` can be made to fail (a tombstone write that does not land).
+#[derive(Default)]
+struct FailRevoke {
+    inner: MemEnroll,
+    fail: AtomicBool,
+}
+
+#[async_trait]
+impl EnrollStore for FailRevoke {
+    async fn save_token(
+        &self,
+        hash: &str,
+        label: &str,
+        expires_ms: i64,
+        uses: i64,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        self.inner
+            .save_token(hash, label, expires_ms, uses, now_ms)
+            .await
+    }
+    async fn token_live(&self, hash: &str, now_ms: i64) -> Result<bool, String> {
+        self.inner.token_live(hash, now_ms).await
+    }
+    async fn redeem(&self, hash: &str, e: &Enrolled, now_ms: i64) -> Result<Redeemed, String> {
+        self.inner.redeem(hash, e, now_ms).await
+    }
+    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
+        self.inner.spend(hash, now_ms).await
+    }
+    async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String> {
+        self.inner.add(e, token_issued_ms).await
+    }
+    async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("connection refused".into());
+        }
+        self.inner.revoke(instance_id, now_ms).await
+    }
+    async fn list(&self) -> Result<Vec<Enrolled>, String> {
+        self.inner.list().await
+    }
+    async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
+        self.inner.gc(tombstone_ms, now_ms, limit).await
+    }
+}
+
+/// A revoke whose tombstone cannot be written: 503, the id stays untrusted here, every
+/// failed sweep retry is counted (`revoke_retry_failed`, the alert signal), and the
+/// tombstone lands once the store is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_revoke_retries_are_counted_until_the_tombstone_lands() {
+    let clock = new_clock();
+    let book = Arc::new(FailRevoke::default());
+    let cp = serve(
+        state_with(&clock, &[], Some(book.clone()), None),
+        clock.clone(),
+    )
+    .await;
+    let k = InstanceKey::from_seed([133; 32]);
+    let token = cp.mint("edge-k", None).await;
+    assert_eq!(cp.enroll(&k, &token).await.0, 200);
+
+    book.fail.store(true, Ordering::SeqCst);
+    let (s, v) = cp.revoke(k.id()).await;
+    assert_eq!(s, 503, "{v}");
+    assert!(!cp.state.gate.is_trusted(k.id(), cp.now()));
+
+    let counter = || {
+        noetl_server::metrics::instance_total()
+            .with_label_values(&["revoke_retry_failed"])
+            .get()
+    };
+    let before = counter();
+    for _ in 0..noetl_server::instances::REVOKE_RETRY_ALERT_AFTER {
+        cp.state.reconcile_enrolled().await.unwrap();
+        assert!(
+            !cp.state.gate.is_trusted(k.id(), cp.now()),
+            "still distrusted here"
+        );
+    }
+    assert!(
+        counter() - before >= noetl_server::instances::REVOKE_RETRY_ALERT_AFTER as u64,
+        "every failed retry is counted"
+    );
+    assert!(!book.inner.is_tombstoned(k.id()));
+
+    book.fail.store(false, Ordering::SeqCst);
+    cp.state.reconcile_enrolled().await.unwrap();
+    assert!(book.inner.is_tombstoned(k.id()), "the retry landed");
+    let after = counter();
+    cp.state.reconcile_enrolled().await.unwrap();
+    assert_eq!(counter(), after, "nothing left to retry");
 }
