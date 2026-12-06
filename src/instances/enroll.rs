@@ -84,6 +84,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -496,6 +497,26 @@ impl EnrollStore for MemEnroll {
 pub struct PgEnroll {
     pool: DbPool,
     pub max_tokens: i64,
+    /// How long a mint waits, server side, for the advisory lock (or any row lock) before
+    /// PostgreSQL gives up (`SET LOCAL lock_timeout`). This, not the route's Tokio timeout,
+    /// is what frees the pool connection: dropping the SQLx future does not cancel the
+    /// query, so without it a connection stays parked on the lock until it is released.
+    /// Defaults to [`super::STORE_TIMEOUT`]; startup passes `InstanceState::store_timeout`.
+    pub lock_timeout: Duration,
+}
+
+/// A save that PostgreSQL's `lock_timeout` (55P03) or a statement cancellation (57014) cut
+/// off: the error says "timed out", and the route answers 503 like any store failure.
+fn pg_err(what: &str, e: sqlx::Error, lock_timeout: Duration) -> String {
+    if let sqlx::Error::Database(d) = &e {
+        if matches!(d.code().as_deref(), Some("55P03") | Some("57014")) {
+            return format!(
+                "{what} timed out after {} ms waiting for a lock ({e})",
+                lock_timeout.as_millis()
+            );
+        }
+    }
+    e.to_string()
 }
 
 impl PgEnroll {
@@ -527,6 +548,7 @@ impl PgEnroll {
         Ok(PgEnroll {
             pool,
             max_tokens: MAX_OUTSTANDING_TOKENS,
+            lock_timeout: super::STORE_TIMEOUT,
         })
     }
 }
@@ -546,8 +568,20 @@ impl EnrollStore for PgEnroll {
         // insert below cannot interleave with another mint's. Dead tokens (spent or expired)
         // are cleared first (bounded), so a table full of them does not block minting; the
         // count is of ALL rows left, so the table never holds more than `max_tokens`.
-        let db = |e: sqlx::Error| e.to_string();
+        //
+        // The lock wait is bounded on the server (`lock_timeout`, this transaction only):
+        // the route's Tokio timeout drops the future but cannot cancel the query, so it is
+        // this bound that hands the connection back to the pool when the lock is stuck.
+        let db = |e: sqlx::Error| pg_err("storing an enrollment token", e, self.lock_timeout);
         let mut tx = self.pool.begin().await.map_err(db)?;
+        // An integer (ms) formatted in: SET takes no bind parameters.
+        sqlx::query(&format!(
+            "SET LOCAL lock_timeout = '{}ms'",
+            self.lock_timeout.as_millis().max(1)
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('noetl.instance_enroll_tokens'))")
             .execute(&mut *tx)
             .await
