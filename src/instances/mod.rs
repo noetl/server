@@ -1256,8 +1256,8 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
         }
     };
     let b: EnrollBody = tri!(body(&a));
-    // One step against a revoke here: spend, store, trust. Across servers the store's
-    // tombstone decides (see `EnrollStore::add`).
+    // One step against a revoke here: redeem (spend + store, atomically), trust. Across
+    // servers the store's tombstone decides (see `EnrollStore::redeem`).
     let _serial = s.enroll_lock.lock().await;
     if s.unconfirmed_revokes
         .lock()
@@ -1270,15 +1270,21 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
             "this instance was revoked; it cannot enroll again yet",
         );
     }
-    let spent = match s
+    let rec = enroll::Enrolled {
+        instance_id: a.instance_id.clone(),
+        // The store records the token's label.
+        label: String::new(),
+        enrolled_ms: s.now(),
+    };
+    let label = match s
         .timed(
-            "spending an enrollment token",
-            book.spend(&enroll::token_hash(b.token.trim()), s.now()),
+            "redeeming an enrollment token",
+            book.redeem(&enroll::token_hash(b.token.trim()), &rec, s.now()),
         )
         .await
     {
-        Ok(Some(t)) => t,
-        Ok(None) => {
+        Ok(enroll::Redeemed::Enrolled { label }) => label,
+        Ok(enroll::Redeemed::InvalidToken) => {
             crate::metrics::record_instance("refused");
             tracing::info!(instance_id = %a.instance_id, "enrollment refused: token invalid, expired or spent");
             return error(
@@ -1286,26 +1292,7 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
                 "the enrollment token is invalid, expired or already used",
             );
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "enrollment store failed");
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "enrollment is unavailable; retry",
-            );
-        }
-    };
-    let label = spent.label;
-    let rec = enroll::Enrolled {
-        instance_id: a.instance_id.clone(),
-        label: label.clone(),
-        enrolled_ms: s.now(),
-    };
-    match s
-        .timed("recording an enrollment", book.add(&rec, spent.issued_ms))
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(enroll::Redeemed::Revoked) => {
             crate::metrics::record_instance("refused");
             tracing::warn!(instance_id = %a.instance_id, "enrollment refused: the instance was revoked after this token was minted (tombstone); the token use is spent");
             return error(
@@ -1314,13 +1301,15 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
             );
         }
         Err(e) => {
-            tracing::warn!(error = %e, "enrollment store failed after spending the token");
+            // Redemption is one step: an error leaves the token unspent (unless the commit
+            // itself was lost in flight), so a retry may succeed.
+            tracing::warn!(error = %e, "enrollment store failed");
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "enrollment could not be recorded; ask for a new token",
+                "enrollment is unavailable; retry",
             );
         }
-    }
+    };
     s.gate.enroll_id(&a.instance_id);
     crate::metrics::record_instance("enrolled");
     tracing::info!(instance_id = %a.instance_id, %label, "instance enrolled");

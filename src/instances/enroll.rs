@@ -27,7 +27,8 @@
 //!
 //! **A revocation beats every token minted before it.** Each token carries the time it was
 //! issued, and an enrollment may write over a tombstone only with a token issued strictly
-//! after the revocation (see [`EnrollStore::add`]). So an enroll racing a revoke never
+//! after the revocation (see [`EnrollStore::add`]). Spending the use and that check are one
+//! atomic step ([`EnrollStore::redeem`]), so GC cannot collect the tombstone in between. So an enroll racing a revoke never
 //! restores trust, and neither does a multi-use token handed out earlier: to let the key
 //! back in, the operator mints a new token after revoking. A second revoke moves the
 //! tombstone forward, so it also beats the tokens minted between the two. A tombstone is
@@ -99,6 +100,18 @@ pub struct Enrolled {
     pub enrolled_ms: i64,
 }
 
+/// What [`EnrollStore::redeem`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Redeemed {
+    /// The use was spent and the id is enrolled, under the token's label.
+    Enrolled { label: String },
+    /// The token is unknown, expired or used up. Nothing changed.
+    InvalidToken,
+    /// The use was spent, but the id has a tombstone at least as new as the token: not
+    /// enrolled.
+    Revoked,
+}
+
 /// A token use that was spent: its label, and when the token was issued (ms).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spent {
@@ -122,12 +135,24 @@ pub trait EnrollStore: Send + Sync {
         uses: i64,
         now_ms: i64,
     ) -> Result<(), String>;
-    /// Spend one use. `Ok(Some(_))` when the token was valid, unexpired and unspent.
+    /// Spend one use of the token and record the enrollment, **atomically** (see
+    /// [`Redeemed`]). `e.label` is ignored: the token's label is stored. The rule over a
+    /// tombstone is [`EnrollStore::add`]'s, judged against the token's issue time.
+    ///
+    /// This is the only way the enroll route spends a token. `spend` followed by `add` is
+    /// not safe against [`EnrollStore::gc`]: once the final use is spent, the token no
+    /// longer holds an older tombstone, so GC (on any server) could collect it before `add`
+    /// runs, and `add` would then insert a fresh row with a token minted before the
+    /// revocation.
+    async fn redeem(&self, hash: &str, e: &Enrolled, now_ms: i64) -> Result<Redeemed, String>;
+    /// Spend one use. `Ok(Some(_))` when the token was valid, unexpired and unspent. A
+    /// primitive (tests); enrollment goes through [`EnrollStore::redeem`].
     async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String>;
     /// Record an enrollment made with a token issued at `token_issued_ms`. A new row always
     /// lands. Over a tombstone it lands only if the token was issued strictly **after** the
     /// revocation; otherwise `Ok(false)`. So a revoke beats every token minted before it,
-    /// whichever of revoke and enroll reached the store first.
+    /// whichever of revoke and enroll reached the store first. A primitive (tests, seeding);
+    /// enrollment goes through [`EnrollStore::redeem`].
     async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String>;
     /// Revoke: write a tombstone dated now (even for an id with no row, so an enrollment
     /// still in flight cannot land after it). An existing tombstone is moved forward to now,
@@ -221,6 +246,38 @@ impl MemEnroll {
     }
 }
 
+fn spend_locked(t: &mut HashMap<String, Token>, hash: &str, now_ms: i64) -> Option<Spent> {
+    t.retain(|_, v| v.expires_ms > now_ms && v.uses_left > 0);
+    let tok = t.get_mut(hash)?;
+    tok.uses_left -= 1;
+    let spent = Spent {
+        label: tok.label.clone(),
+        issued_ms: tok.issued_ms,
+    };
+    if tok.uses_left == 0 {
+        t.remove(hash);
+    }
+    Some(spent)
+}
+
+fn add_locked(m: &mut HashMap<String, MemRow>, e: &Enrolled, token_issued_ms: i64) -> bool {
+    // Same rule as Postgres: over a tombstone only with a token issued after it.
+    if m.get(&e.instance_id)
+        .and_then(|r| r.deleted_ms)
+        .is_some_and(|d| d >= token_issued_ms)
+    {
+        return false;
+    }
+    m.insert(
+        e.instance_id.clone(),
+        MemRow {
+            e: e.clone(),
+            deleted_ms: None,
+        },
+    );
+    true
+}
+
 #[async_trait]
 impl EnrollStore for MemEnroll {
     async fn save_token(
@@ -248,40 +305,33 @@ impl EnrollStore for MemEnroll {
         Ok(())
     }
 
+    async fn redeem(&self, hash: &str, e: &Enrolled, now_ms: i64) -> Result<Redeemed, String> {
+        // Both locks held together, in gc's order (tokens, then enrolled), so gc cannot run
+        // between spending the final use and checking the tombstone.
+        let mut t = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+        let mut m = self.enrolled.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(spent) = spend_locked(&mut t, hash, now_ms) else {
+            return Ok(Redeemed::InvalidToken);
+        };
+        let row = Enrolled {
+            label: spent.label.clone(),
+            ..e.clone()
+        };
+        Ok(if add_locked(&mut m, &row, spent.issued_ms) {
+            Redeemed::Enrolled { label: spent.label }
+        } else {
+            Redeemed::Revoked
+        })
+    }
+
     async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
         let mut t = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
-        t.retain(|_, v| v.expires_ms > now_ms && v.uses_left > 0);
-        let Some(tok) = t.get_mut(hash) else {
-            return Ok(None);
-        };
-        tok.uses_left -= 1;
-        let spent = Spent {
-            label: tok.label.clone(),
-            issued_ms: tok.issued_ms,
-        };
-        if tok.uses_left == 0 {
-            t.remove(hash);
-        }
-        Ok(Some(spent))
+        Ok(spend_locked(&mut t, hash, now_ms))
     }
 
     async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String> {
         let mut m = self.enrolled.lock().unwrap_or_else(|p| p.into_inner());
-        // Same rule as Postgres: over a tombstone only with a token issued after it.
-        if m.get(&e.instance_id)
-            .and_then(|r| r.deleted_ms)
-            .is_some_and(|d| d >= token_issued_ms)
-        {
-            return Ok(false);
-        }
-        m.insert(
-            e.instance_id.clone(),
-            MemRow {
-                e: e.clone(),
-                deleted_ms: None,
-            },
-        );
-        Ok(true)
+        Ok(add_locked(&mut m, e, token_issued_ms))
     }
 
     async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String> {
@@ -322,7 +372,9 @@ impl EnrollStore for MemEnroll {
 
     async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
         // Dead tokens first, so a tombstone whose last older token has just expired can go
-        // in the same pass. Lock order: tokens, then enrolled (nothing else holds both).
+        // in the same pass. Lock order: tokens, then enrolled (as in `redeem`, the only other
+        // holder of both). Holding both through the tombstone pass keeps a redemption
+        // (spend + tombstone check) from interleaving with it.
         let mut t = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0u64;
         let dead: Vec<String> = t
@@ -450,6 +502,62 @@ impl EnrollStore for PgEnroll {
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)
+    }
+
+    async fn redeem(&self, hash: &str, e: &Enrolled, now_ms: i64) -> Result<Redeemed, String> {
+        // One transaction (READ COMMITTED): spend the use, then the tombstone-checked upsert,
+        // comparing `deleted_at` with the token's own `created_at` (bound back as a
+        // timestamptz: no ms rounding).
+        //
+        // Why GC cannot interleave (the race `spend` then `add` had): GC keeps a tombstone
+        // while a token row issued at or before it has `uses_left > 0`. Until this
+        // transaction commits, every other transaction (GC's included, on any server) still
+        // sees this token unspent, so GC's NOT EXISTS keeps the tombstone; a GC that sees the
+        // use spent starts after the upsert below was already judged against the tombstone.
+        // Where both touch the same `instance_enrolled` row they serialise on its row lock:
+        // the upsert's conflict path waits for a GC DELETE in flight (and re-reads), and
+        // GC's DELETE waits for the upsert and re-checks its outer predicate on the newest
+        // row version.
+        let db = |e: sqlx::Error| e.to_string();
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let spent: Option<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            r#"UPDATE noetl.instance_enroll_tokens
+                  SET uses_left = uses_left - 1
+                WHERE token_sha256 = $1 AND uses_left > 0 AND expires_ms > $2
+            RETURNING label, created_at"#,
+        )
+        .bind(hash)
+        .bind(now_ms)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some((label, issued_at)) = spent else {
+            tx.rollback().await.map_err(db)?;
+            return Ok(Redeemed::InvalidToken);
+        };
+        let r = sqlx::query(
+            r#"INSERT INTO noetl.instance_enrolled (instance_id, label, enrolled_ms, updated_at)
+               VALUES ($1, $2, $3, now())
+               ON CONFLICT (instance_id) DO UPDATE
+                  SET label = EXCLUDED.label, enrolled_ms = EXCLUDED.enrolled_ms,
+                      deleted_at = NULL, updated_at = now()
+                WHERE noetl.instance_enrolled.deleted_at IS NULL
+                   OR noetl.instance_enrolled.deleted_at < $4"#,
+        )
+        .bind(&e.instance_id)
+        .bind(&label)
+        .bind(e.enrolled_ms)
+        .bind(issued_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        // Commit either way: a use refused by a tombstone stays spent (as before).
+        tx.commit().await.map_err(db)?;
+        Ok(if r.rows_affected() > 0 {
+            Redeemed::Enrolled { label }
+        } else {
+            Redeemed::Revoked
+        })
     }
 
     async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
@@ -810,6 +918,78 @@ mod tests {
         );
         assert!(!s.is_tombstoned("k"));
         assert_eq!(s.token_count(), 1, "`later` is still live");
+    }
+
+    /// The final use of a token minted before a revocation: `redeem` spends it and refuses
+    /// in one step, so a GC right after (tombstone past `REVOKE_GC_MS`, no older token left)
+    /// may collect the tombstone but finds nothing to resurrect. Also with redeem and gc
+    /// racing on threads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn redeeming_a_final_pre_revocation_use_never_resurrects() {
+        let s = std::sync::Arc::new(MemEnroll::default());
+        let e = |id: &str| Enrolled {
+            instance_id: id.into(),
+            label: String::new(),
+            enrolled_ms: 1,
+        };
+        let pre = mint(&*s, "pre", Some(MAX_TTL_SECS), None, 100)
+            .await
+            .unwrap();
+        assert!(!s.revoke("k", 200).await.unwrap());
+        let late = 200 + REVOKE_GC_MS;
+        assert_eq!(
+            s.redeem(&token_hash(&pre.token), &e("k"), 300)
+                .await
+                .unwrap(),
+            Redeemed::Revoked
+        );
+        s.gc(REVOKE_GC_MS, late, ENROLL_GC_BATCH).await.unwrap();
+        assert!(!s.is_tombstoned("k"), "collected: no older token holds it");
+        assert!(s.list().await.unwrap().is_empty(), "and not resurrected");
+        assert_eq!(
+            s.redeem(&token_hash(&pre.token), &e("k"), 301)
+                .await
+                .unwrap(),
+            Redeemed::InvalidToken,
+            "the use is spent"
+        );
+        // A token minted after the revocation enrolls, under its own label.
+        let post = mint(&*s, "post", Some(60), None, 400).await.unwrap();
+        assert_eq!(
+            s.redeem(&token_hash(&post.token), &e("j"), 401)
+                .await
+                .unwrap(),
+            Redeemed::Enrolled {
+                label: "post".into()
+            }
+        );
+        assert_eq!(s.list().await.unwrap()[0].label, "post");
+
+        // Racing: redeem of a final pre-revocation use vs gc past the window.
+        for i in 0..50 {
+            let id = format!("r{i}");
+            let tok = mint(&*s, "pre", Some(MAX_TTL_SECS), None, 1_000)
+                .await
+                .unwrap();
+            s.revoke(&id, 2_000).await.unwrap();
+            // gc's clock is past the window (and, in memory, past the token's expiry too):
+            // if gc goes first it drops the token and the tombstone, and redeem finds no
+            // token; if redeem goes first it is refused. Never enrolled.
+            let now = 2_000 + REVOKE_GC_MS;
+            let (s1, s2, h, rid) = (s.clone(), s.clone(), token_hash(&tok.token), id.clone());
+            let r = tokio::spawn(async move { s1.redeem(&h, &e(&rid), 2_001).await.unwrap() });
+            let g = tokio::spawn(async move { s2.gc(REVOKE_GC_MS, now, ENROLL_GC_BATCH).await });
+            let got = r.await.unwrap();
+            assert!(
+                matches!(got, Redeemed::Revoked | Redeemed::InvalidToken),
+                "{id}: {got:?}"
+            );
+            g.await.unwrap().unwrap();
+            assert!(
+                !s.list().await.unwrap().iter().any(|x| x.instance_id == id),
+                "{id} never live"
+            );
+        }
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use noetl_server::instances::enroll::{self, EnrollStore, Enrolled, MemEnroll, Spent};
+use noetl_server::instances::enroll::{self, EnrollStore, Enrolled, MemEnroll, Redeemed, Spent};
 use noetl_server::instances::gate::{payload, Gate, Trust};
 use noetl_server::instances::identity::{InstanceKey, SignedEnvelope};
 use noetl_server::instances::registry::Registry;
@@ -83,8 +83,8 @@ struct FlakyList {
     fail_list: AtomicBool,
 }
 
-/// A [`MemEnroll`] whose next `add`, once armed, signals `entered` and then waits for
-/// `release` before writing: an enrollment caught between spending its token and storing.
+/// A [`MemEnroll`] whose next `redeem`, once armed, signals `entered` and then waits for
+/// `release` before redeeming: an enrollment in flight in the route, caught before the store.
 #[derive(Default)]
 struct StalledAdd {
     inner: MemEnroll,
@@ -93,9 +93,9 @@ struct StalledAdd {
     release: Notify,
 }
 
-/// Everything but `add` and `list` goes straight to `inner`.
+/// Everything but `redeem` and `list` goes straight to `inner`.
 macro_rules! delegate_store {
-    ($t:ty, |$s:ident, $e:ident, $i:ident| add $add:block list $list:block) => {
+    ($t:ty, |$s:ident, $h:ident, $e:ident, $n:ident| redeem $redeem:block list $list:block) => {
         #[async_trait]
         impl EnrollStore for $t {
             async fn save_token(
@@ -113,9 +113,12 @@ macro_rules! delegate_store {
             async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
                 self.inner.spend(hash, now_ms).await
             }
-            async fn add(&self, $e: &Enrolled, $i: i64) -> Result<bool, String> {
+            async fn redeem(&self, $h: &str, $e: &Enrolled, $n: i64) -> Result<Redeemed, String> {
                 let $s = self;
-                $add
+                $redeem
+            }
+            async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String> {
+                self.inner.add(e, token_issued_ms).await
             }
             async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String> {
                 self.inner.revoke(instance_id, now_ms).await
@@ -131,8 +134,8 @@ macro_rules! delegate_store {
     };
 }
 
-delegate_store!(FlakyList, |s, e, issued| add {
-    s.inner.add(e, issued).await
+delegate_store!(FlakyList, |s, h, e, now| redeem {
+    s.inner.redeem(h, e, now).await
 } list {
     if s.fail_list.load(Ordering::SeqCst) {
         return Err("connection refused".into());
@@ -140,12 +143,12 @@ delegate_store!(FlakyList, |s, e, issued| add {
     s.inner.list().await
 });
 
-delegate_store!(StalledAdd, |s, e, issued| add {
+delegate_store!(StalledAdd, |s, h, e, now| redeem {
     if s.armed.swap(false, Ordering::SeqCst) {
         s.entered.notify_one();
         s.release.notified().await;
     }
-    s.inner.add(e, issued).await
+    s.inner.redeem(h, e, now).await
 } list {
     s.inner.list().await
 });
@@ -733,12 +736,12 @@ async fn a_server_that_cannot_read_the_enrolled_set_fails_closed() {
     assert_eq!(s, 200, "trusted again: {v}");
 }
 
-/// An enrollment that spent its token but has not stored yet, racing a revocation of the
+/// An enrollment in flight (held just before the store redeems its token), racing a revocation of the
 /// same key: across servers the tombstone decides, and on one server the revoke waits for
 /// the enroll (enroll lock) and then removes it. Either way the key ends untrusted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_enroll_racing_a_revoke_never_restores_trust() {
-    // Across servers: A's enroll is held in `add` while B revokes the key.
+    // Across servers: A's enroll is held in `redeem` while B revokes the key.
     let clock = new_clock();
     let book = Arc::new(StalledAdd::default());
     let shared = || -> Option<Arc<dyn EnrollStore>> { Some(book.clone()) };

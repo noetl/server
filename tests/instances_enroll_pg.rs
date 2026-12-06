@@ -19,7 +19,8 @@
 //! route, and enrollments racing revocations. Also: the cap is exact under concurrent mints,
 //! a revocation beats every token minted before it (and a second revoke moves it forward),
 //! a tombstone is not collected while an older token row is unspent, and GC racing a
-//! revoke that refreshes a tombstone does not delete it.
+//! revoke that refreshes a tombstone does not delete it; and redeeming the final use of a
+//! pre-revocation token never resurrects the id, even racing GC.
 //! The tests share the tables and serialize on `PG_LOCK`.
 
 use std::sync::Arc;
@@ -301,8 +302,8 @@ async fn pg_enroll_sql_paths() {
     .unwrap();
     assert_eq!(
         store.gc(enroll::REVOKE_GC_MS, now, 1).await.unwrap(),
-        2,
-        "one tombstone (bounded) and the spent `live` token"
+        1,
+        "one tombstone (bounded); the spent `live` token was already cleared by the `live-2` mint"
     );
     assert_eq!(
         count(&pool, "instance_enrolled", "deleted_at IS NOT NULL").await,
@@ -616,6 +617,101 @@ async fn pg_gc_does_not_delete_a_tombstone_a_revoke_just_refreshed() {
         "the refreshed tombstone is not deleted"
     );
     assert!(tombstoned(&pool, id).await);
+
+    drop_tables(&pool).await;
+}
+
+/// Backdate a tombstone 8 days (past `REVOKE_GC_MS`) and a token 9 days (before it).
+async fn backdate(pool: &sqlx::PgPool, id: &str, token: &str) {
+    sqlx::query(
+        "UPDATE noetl.instance_enrolled SET deleted_at = now() - interval '8 days' WHERE instance_id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE noetl.instance_enroll_tokens SET created_at = now() - interval '9 days' WHERE token_sha256 = $1",
+    )
+    .bind(token)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// `redeem` spends the final use of a token minted before a revocation and refuses in one
+/// transaction, so GC (which may then collect the old tombstone) never leaves a gap in which
+/// the enrollment lands on a fresh row. Sequential, then redeem and GC racing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_redeem_of_a_final_pre_revocation_use_never_resurrects() {
+    let _serial = PG_LOCK.lock().await;
+    let Some(pool) = pool().await else {
+        eprintln!("NOETL_TEST_PG_URL unset: skipped");
+        return;
+    };
+    let now = now_ms();
+    let far = now + 30 * 24 * 60 * 60 * 1000;
+    let store = Arc::new(PgEnroll::new(pool.clone()).await.unwrap());
+    let live = |id: String| {
+        let s = store.clone();
+        async move { ids(&s.list().await.unwrap()).contains(&id.as_str()) }
+    };
+
+    let id = "ni-00000000000000000000000000000f01";
+    store.save_token("pre", "p", far, 1, now).await.unwrap();
+    assert!(!store.revoke(id, now).await.unwrap());
+    backdate(&pool, id, "pre").await;
+    assert_eq!(
+        store.redeem("pre", &rec(id, now), now).await.unwrap(),
+        enroll::Redeemed::Revoked
+    );
+    assert!(tombstoned(&pool, id).await);
+    store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap();
+    assert!(
+        !tombstoned(&pool, id).await,
+        "collected: no older unspent token holds it"
+    );
+    assert!(!live(id.to_string()).await, "and not resurrected");
+    assert_eq!(
+        store.redeem("pre", &rec(id, now), now).await.unwrap(),
+        enroll::Redeemed::InvalidToken,
+        "the use is spent"
+    );
+    assert_eq!(
+        store.redeem("nope", &rec(id, now), now).await.unwrap(),
+        enroll::Redeemed::InvalidToken
+    );
+    // A token minted after the revocation enrolls, under its own label.
+    assert!(!store.revoke(id, now).await.unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store.save_token("post", "post", far, 1, now).await.unwrap();
+    assert_eq!(
+        store.redeem("post", &rec(id, now), now).await.unwrap(),
+        enroll::Redeemed::Enrolled {
+            label: "post".into()
+        }
+    );
+    assert_eq!(store.list().await.unwrap()[0].label, "post");
+
+    // Racing: the final pre-revocation use against GC past the window, many times.
+    for i in 0..30 {
+        let rid = format!("ni-00000000000000000000000000001{i:03}");
+        let tok = format!("race-{i}");
+        store.save_token(&tok, "r", far, 1, now).await.unwrap();
+        assert!(!store.revoke(&rid, now).await.unwrap());
+        backdate(&pool, &rid, &tok).await;
+        let (s1, s2, r1, t1) = (store.clone(), store.clone(), rid.clone(), tok.clone());
+        let redeem = tokio::spawn(async move { s1.redeem(&t1, &rec(&r1, now), now).await });
+        let gc = tokio::spawn(async move { s2.gc(enroll::REVOKE_GC_MS, now, 500).await });
+        assert_eq!(
+            redeem.await.unwrap().unwrap(),
+            enroll::Redeemed::Revoked,
+            "{rid}"
+        );
+        gc.await.unwrap().unwrap();
+        store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap();
+        assert!(!live(rid.clone()).await, "{rid} is never live");
+    }
 
     drop_tables(&pool).await;
 }
