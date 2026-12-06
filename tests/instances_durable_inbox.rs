@@ -581,8 +581,8 @@ async fn a_submit_aborted_mid_write_does_not_leave_its_task_held() {
     let cp = start(&[&a, &b], store.clone(), clock.clone()).await;
     cp.register(&a, false).await;
     cp.register(&b, true).await;
-    store.delay_ms.store(500, Ordering::SeqCst);
-    // A client that gives up after 100 ms: the server drops the handler mid-write.
+    store.delay_ms.store(1_500, Ordering::SeqCst);
+    // A client that gives up after 500 ms: the server drops the handler mid-write.
     let env = a.sign(payload(
         "task.submit",
         a.id(),
@@ -592,7 +592,7 @@ async fn a_submit_aborted_mid_write_does_not_leave_its_task_held() {
         submit_body(&b),
     ));
     let impatient = reqwest::Client::builder()
-        .timeout(Duration::from_millis(100))
+        .timeout(Duration::from_millis(500))
         .build()
         .unwrap();
     let sent = impatient
@@ -601,7 +601,8 @@ async fn a_submit_aborted_mid_write_does_not_leave_its_task_held() {
         .send()
         .await;
     assert!(sent.is_err(), "the client timed out");
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1, "it was mid-write");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     store.delay_ms.store(0, Ordering::SeqCst);
     assert_eq!(store.load().await.unwrap().len(), 1, "the write finished");
     let (_, v) = cp
@@ -637,7 +638,10 @@ async fn a_submit_whose_deadline_passes_during_its_write_is_refused() {
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait until the submit's write has really started (not a fixed sleep: CI is slow).
+    while store.calls.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     // The clock passes the deadline and the sweeper runs while the write is in flight.
     clock.fetch_add(5_000, Ordering::SeqCst);
     let expired = cp
