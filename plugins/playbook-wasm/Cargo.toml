@@ -35,7 +35,15 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "std"
 # module's engine cannot come from different sources. Only the dev-only
 # noetl-tools below still brings a git copy of it (the worker's, for parity).
 # The worker's rhai, exactly (noetl/worker Cargo.lock): parity is per version.
-rhai = { version = "=1.26.1", default-features = false }
+# `metadata` is on every rhai dep (normal, wasm32, build, dev), not just
+# the dev-dep used by the host-function absence test. Since noetl-rhai-pure
+# 0.1.1, rhai is a non-optional dep of orchestrate-core, so it is in this
+# crate's *build-dependency* graph as well. Cargo resolver v2 does not unify
+# features across build-deps vs normal/dev deps, but rhai_codegen (a proc
+# macro) is shared: if one graph enables `metadata` and another does not,
+# `export_module` emits `with_params_info`/`set_doc` against a lib that
+# lacks them. Keep the feature set identical in every graph.
+rhai = { version = "=1.26.1", default-features = false, features = ["metadata"] }
 noetl-rhai-pure = "0.1.1"
 
 # wasm32: no clock. rhai's own `timestamp` (the only path to web-time /
@@ -43,11 +51,13 @@ noetl-rhai-pure = "0.1.1"
 # can't call it anyway (catalog::purity refuses `timestamp`), so results are
 # unchanged; native builds (tests, parity) keep the worker's exact engine.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rhai = { version = "=1.26.1", default-features = false, features = ["no_time"] }
+rhai = { version = "=1.26.1", default-features = false, features = ["no_time", "metadata"] }
 
 [build-dependencies]
 noetl-orchestrate-core = { path = "../../orchestrate-core" }
 serde_json = "1.0"
+# Same rhai feature set as [dependencies]; see the comment there.
+rhai = { version = "=1.26.1", default-features = false, features = ["metadata"] }
 
 [dev-dependencies]
 # `metadata` lets a test list the functions an engine has registered
