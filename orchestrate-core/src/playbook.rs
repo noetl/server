@@ -104,9 +104,11 @@ pub enum ToolKind {
     Agent,
 }
 
-/// Environment flag that enables `tool.kind: mcp` on this server. Strict `== "true"`.
+/// Environment flag that enables `tool.kind: mcp` on this server. House vocabulary,
+/// fail closed ([`crate::env_flag::enabled`]); see [`ToolKindGates::from_lookup`].
 pub const TOOL_KIND_MCP_ENV: &str = "NOETL_TOOL_KIND_MCP";
-/// Environment flag that enables `tool.kind: agent` on this server. Strict `== "true"`.
+/// Environment flag that enables `tool.kind: agent` on this server. House vocabulary,
+/// fail closed ([`crate::env_flag::enabled`]); see [`ToolKindGates::from_lookup`].
 pub const TOOL_KIND_AGENT_ENV: &str = "NOETL_TOOL_KIND_AGENT";
 /// Worker-side flag that registers the agent tool (noetl/worker `AGENT_TOOL_ENV`).
 pub const WORKER_AGENT_TOOL_ENV: &str = "NOETL_WORKER_AGENT_TOOL";
@@ -141,8 +143,22 @@ impl ToolKindGates {
     };
 
     /// Build from a lookup function, so tests never touch the process environment.
+    ///
+    /// Each gate reads the house vocabulary, fail closed ([`crate::env_flag::enabled`],
+    /// noetl/server#473 F3). Old (strict `== "true"`) → new:
+    ///
+    /// | value                                          | old | new |
+    /// |------------------------------------------------|-----|-----|
+    /// | unset / non-UTF-8                              | off | off |
+    /// | `true`                                         | ON  | ON  |
+    /// | `1`, `yes`, `on`, `TRUE`, ` true `, any case/`trim` pad | off | ON  |
+    /// | `0`, `false`, `no`, `off` (any case/pad)       | off | off |
+    /// | `enabled`, empty, anything else                | off | off |
+    ///
+    /// Nothing that used to open a gate closes it; only explicit truthy spellings
+    /// are added (`env_flag` tests pin the exact set).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
-        let on = |key: &str| get(key).as_deref() == Some("true");
+        let on = |key: &str| crate::env_flag::enabled(get(key).as_deref());
         ToolKindGates {
             mcp: on(TOOL_KIND_MCP_ENV),
             agent: on(TOOL_KIND_AGENT_ENV),
@@ -3476,8 +3492,7 @@ mod tool_kind_tests {
         assert!(ToolKind::parse_with("mcp", agent_only).is_none());
     }
 
-    /// Strict `== "true"`: an arming flag is not armed by `1`, `yes`, `TRUE` or a
-    /// stray space, and an unrelated variable never opens a gate.
+    /// The wasm drive sandbox opens every gate; natively the gates come from `read()`.
     #[test]
     fn the_offserver_drive_sandbox_has_every_gate_open_and_native_reads_the_env() {
         // The wasm drive cannot read the environment, and only ever decodes a playbook the
@@ -3498,8 +3513,10 @@ mod tool_kind_tests {
         assert_eq!(ToolKindGates::for_target(false, || mcp_only), mcp_only);
     }
 
+    /// House vocabulary, fail closed (noetl/server#473 F3; was strict `== "true"`).
+    /// The exhaustive old-vs-new comparison lives in `crate::env_flag` tests.
     #[test]
-    fn gates_read_strict_true_only() {
+    fn gates_read_the_house_vocabulary_fail_closed() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |k: &str| {
                 pairs
@@ -3523,13 +3540,24 @@ mod tool_kind_tests {
                 agent: true
             }
         );
-        for not_true in ["1", "yes", "TRUE", "True", " true", "true ", "on", ""] {
-            let pairs: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
-                ("NOETL_TOOL_KIND_MCP", not_true),
-                ("NOETL_TOOL_KIND_AGENT", not_true),
-            ]));
+        let both = |v: &'static str| -> &'static [(&'static str, &'static str)] {
+            Box::leak(Box::new([
+                ("NOETL_TOOL_KIND_MCP", v),
+                ("NOETL_TOOL_KIND_AGENT", v),
+            ]))
+        };
+        // Truthy spellings the strict read refused now arm (F3).
+        for truthy in ["1", "yes", "TRUE", "True", " true", "true ", "on"] {
             assert_eq!(
-                ToolKindGates::from_lookup(env(pairs)),
+                ToolKindGates::from_lookup(env(both(truthy))),
+                ToolKindGates::ALL_ON,
+                "{truthy:?} must arm both gates"
+            );
+        }
+        // Falsy, unknown and empty stay closed.
+        for not_true in ["", " ", "0", "false", "no", "off", "enabled", "y", "ｔｒｕｅ"] {
+            assert_eq!(
+                ToolKindGates::from_lookup(env(both(not_true))),
                 ToolKindGates::OFF,
                 "{not_true:?} must not arm a gate"
             );

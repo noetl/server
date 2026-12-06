@@ -19,6 +19,7 @@ pub mod catalog;
 pub mod chain_cert;
 pub mod commands;
 pub mod dsl;
+pub mod env_flag;
 pub mod error;
 pub mod evaluator;
 pub mod event;

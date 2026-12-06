@@ -274,10 +274,25 @@ pub fn reset_counters() {
 /// Read per call rather than cached so the flag can be flipped on a running
 /// process during a ramp without a restart.
 pub fn fold_skip_enabled() -> bool {
-    matches!(
-        std::env::var("NOETL_CHAIN_CERT").ok().as_deref(),
-        Some("1") | Some("true") | Some("on")
-    )
+    fold_skip_from_raw(std::env::var("NOETL_CHAIN_CERT").ok().as_deref())
+}
+
+/// The pure decision behind [`fold_skip_enabled`]: the house vocabulary, fail
+/// closed ([`crate::env_flag::enabled`], noetl/server#473 F3). Old (exact
+/// `1|true|on`) → new:
+///
+/// | value                                         | old | new |
+/// |-----------------------------------------------|-----|-----|
+/// | unset / non-UTF-8                             | off | off |
+/// | `1`, `true`, `on`                             | ON  | ON  |
+/// | `yes`, `TRUE`, `On`, ` 1 `, any case/`trim` pad | off | ON  |
+/// | `0`, `false`, `no`, `off` (any case/pad)      | off | off |
+/// | `enabled`, empty, anything else               | off | off |
+///
+/// Nothing that used to enable the skip disables it; only explicit truthy
+/// spellings are added (`env_flag` tests pin the exact set).
+pub(crate) fn fold_skip_from_raw(raw: Option<&str>) -> bool {
+    crate::env_flag::enabled(raw)
 }
 
 /// Per-execution chain certificates, advanced at ingest.

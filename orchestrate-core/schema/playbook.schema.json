@@ -998,7 +998,7 @@
   },
   "$id": "https://noetl.ai/schema/v2/playbook.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "NoETL playbook grammar (noetl.io/v2), generated from the Rust authoring types in noetl-orchestrate-core 0.3.3. Permissive like the parser (unknown keys are not rejected); `tool.kind` is closed to the kinds this server accepts. Semantic rules (a `start` step, unique step names, existing `next` targets) are enforced by the shared validator (noetl-orchestrate-core `parse`, used by the server and the CLI), not by this schema.",
+  "description": "NoETL playbook grammar (noetl.io/v2), generated from the Rust authoring types in noetl-orchestrate-core 0.3.4. Permissive like the parser (unknown keys are not rejected); `tool.kind` is closed to the kinds this server accepts. Semantic rules (a `start` step, unique step names, existing `next` targets) are enforced by the shared validator (noetl-orchestrate-core `parse`, used by the server and the CLI), not by this schema.",
   "properties": {
     "apiVersion": {
       "description": "API version (noetl.io/v2).",

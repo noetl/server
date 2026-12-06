@@ -18,26 +18,27 @@
 //!
 //! # What this module is not
 //!
-//! It changes no resulting value. The migrated sites already accepted exactly
+//! For the [`OffFlag`] migrations it changes no resulting value (the three F3
+//! core gates below are the deliberate exception: they now also open on the
+//! other truthy spellings). The migrated sites already accepted exactly
 //! this vocabulary and already read every other value as off (or, for
 //! `parse_flag`, refused it). The only observable addition is one WARN per
 //! variable per process when an [`OffFlag`] sees an unrecognised value.
 //!
 //! Gates — route mounts, trust, credentials, code admission, the envy `bool`
 //! fields — are recorded in [`FLAGS`] with their existing parse and are **not**
-//! read through this module. Converting one needs the owner's explicit OK.
+//! read through this module. Converting one needs the owner's explicit OK. The
+//! owner-approved exception is F3: the three `orchestrate-core` code-admission
+//! gates read [`parse`] fail closed ([`ParseKind::CoreHouse`]).
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 /// The house vocabulary. `None` for anything unrecognised, including empty.
-pub fn parse(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
+///
+/// The one implementation lives in `noetl_orchestrate_core::env_flag` (F3), so
+/// the core's code-admission gates and the server's flags share it.
+pub use noetl_orchestrate_core::env_flag::parse;
 
 /// Who reads the variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,9 @@ pub enum ParseKind {
     House,
     /// [`parse`], unknown → `Err` (`event_archive::parse_flag`).
     HouseStrict,
+    /// [`parse`] in `orchestrate-core` via `env_flag::enabled`: truthy → on,
+    /// everything else (unset, falsy, unknown) → off, no WARN. The F3 core gates.
+    CoreHouse,
     /// Deserialised by envy into an `AppConfig` `bool`: `true`/`false` only,
     /// anything else aborts startup.
     Envy,
@@ -283,17 +287,12 @@ const fn raw(
     }
 }
 
-const fn core_gate(
-    var: &'static str,
-    site: &'static str,
-    parse: &'static str,
-    reason: &'static str,
-) -> FlagSpec {
+const fn core_gate(var: &'static str, site: &'static str, reason: &'static str) -> FlagSpec {
     FlagSpec {
         var,
         site,
         origin: Origin::Core,
-        parse: ParseKind::Raw(parse),
+        parse: ParseKind::CoreHouse,
         class: Class::Gate,
         default_on: false,
         reason,
@@ -373,10 +372,10 @@ pub const FLAGS: &[FlagSpec] = &[
     raw("NOETL_CATALOG_REMOTE_SERVE", "src/services/catalog_remote.rs:138", TRIM_EQ_TRUE, Class::Gate, false, "mounts remote serve to peers"),
     // ---- Gate: dispatch on an always-mounted route ----
     raw("NOETL_EVENTS_ARROW_INGEST", "src/handlers/events_arrow.rs:78", "trim+ascii_lower in enabled|true|1", Class::Gate, false, "dispatch: selects the Arrow ingest branch"),
-    // ---- Gates: code admission in local orchestrate-core (F3) ----
-    core_gate("NOETL_TOOL_KIND_MCP", "orchestrate-core/src/playbook.rs:147", EQ_TRUE, "code admission: tool.kind mcp"),
-    core_gate("NOETL_TOOL_KIND_AGENT", "orchestrate-core/src/playbook.rs:148", EQ_TRUE, "code admission: tool.kind agent"),
-    core_gate("NOETL_CHAIN_CERT", "orchestrate-core/src/chain_cert.rs:278", "exact 1|true|on", "code admission: certified fold"),
+    // ---- Gates: code admission in local orchestrate-core (F3: house vocabulary, fail closed) ----
+    core_gate("NOETL_TOOL_KIND_MCP", "orchestrate-core/src/playbook.rs::ToolKindGates::from_lookup", "code admission: tool.kind mcp; F3, was == \"true\""),
+    core_gate("NOETL_TOOL_KIND_AGENT", "orchestrate-core/src/playbook.rs::ToolKindGates::from_lookup", "code admission: tool.kind agent; F3, was == \"true\""),
+    core_gate("NOETL_CHAIN_CERT", "orchestrate-core/src/chain_cert.rs::fold_skip_from_raw", "code admission: certified fold; F3, was exact 1|true|on"),
     // ---- Gates: trust, credential and code selection ----
     raw("NOETL_INSTANCE_REGISTRY", "src/instances/mod.rs:149", EQ_TRUE, Class::Gate, false, "trust: mounts instance registry routes"),
     raw("NOETL_INSTANCE_PUSH", "src/instances/mod.rs:747", EQ_TRUE, Class::Gate, false, "trust: push delivery to instances"),
@@ -907,6 +906,36 @@ mod guards {
             assert_eq!(f.class, Class::Operational, "{}", f.var);
             assert!(!f.default_on, "{}", f.var);
         }
+    }
+
+    /// F3: exactly the three core code-admission gates read the core's house
+    /// vocabulary, and they stay default-off gates.
+    #[test]
+    fn core_gates_are_exactly_f3() {
+        use noetl_orchestrate_core::playbook::{TOOL_KIND_AGENT_ENV, TOOL_KIND_MCP_ENV};
+        let mut core: Vec<&str> = FLAGS
+            .iter()
+            .filter(|f| f.parse == ParseKind::CoreHouse)
+            .map(|f| f.var)
+            .collect();
+        core.sort();
+        assert_eq!(
+            core,
+            [
+                "NOETL_CHAIN_CERT",
+                "NOETL_TOOL_KIND_AGENT",
+                "NOETL_TOOL_KIND_MCP",
+            ]
+        );
+        for f in FLAGS.iter().filter(|f| f.origin == Origin::Core) {
+            assert_eq!(f.parse, ParseKind::CoreHouse, "{}", f.var);
+            assert_eq!(f.class, Class::Gate, "{}", f.var);
+            assert!(!f.default_on, "{}", f.var);
+        }
+        // The variable names the core reads are the ones registered.
+        assert!(
+            core.contains(&TOOL_KIND_MCP_ENV) && core.contains(&TOOL_KIND_AGENT_ENV)
+        );
     }
 
     /// The vocabulary itself.

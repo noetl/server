@@ -2525,7 +2525,7 @@ source = "git+https://github.com/noetl/tools?rev=faf8a33f5be4848730ffb6eb4dc32fc
 
 [[package]]
 name = "noetl-orchestrate-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
