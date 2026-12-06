@@ -121,6 +121,51 @@ fn a_looped_rhai_step_fails_like_the_worker() {
     }
 }
 
+/// Measured loop bounds for `let i = 0; while i < N { i += 1 } i` against
+/// `RhaiLimits::DEFAULT.max_operations` (10_000_000, ~6 operations per
+/// iteration): N = 1_666_665 is the largest that runs compiled, 1_666_666 the
+/// first that fails.
+const OPS_UNDER: u64 = 1_500_000;
+const OPS_OVER: u64 = 1_700_000;
+
+/// The pinned divergence (see `RhaiLimits`): the worker's RhaiTool has no rhai
+/// limits, the compiled engine has a 10M operations rail. A script just over
+/// the rail completes on the worker but fails the compiled step; comfortably
+/// under it, both sides give byte-identical results.
+///
+/// WHEN noetl/tools ADOPTS THE SAME LIMITS in RhaiTool, update this test to
+/// expect BOTH sides to fail the over-the-rail script.
+#[test]
+fn scripts_past_the_ops_rail_run_on_the_worker_but_not_compiled() {
+    let code = |n: u64| format!("let i = 0; while i < {n} {{ i += 1 }} i");
+    let playbook = |n: u64| {
+        json!({"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{"name":"ops","path":"ops"},
+               "workflow":[{"step":"start","tool":{"kind":"rhai","code":code(n)}}]})
+        .to_string()
+    };
+    let worker = |n: u64| {
+        let ctx = noetl_tools::ExecutionContext::new(COMPILED_EXECUTION_ID, "start", COMPILED_SERVER_URL);
+        noetl_tools::tools::RhaiTool::new()
+            .execute_script(&code(n), &HashMap::new(), &ctx)
+            .map(|r| r.data.unwrap())
+    };
+
+    // Over the rail: the worker runs it to completion, the compiled drive fails.
+    let w = worker(OPS_OVER).unwrap_or_else(|e| panic!("worker must run N={OPS_OVER}: {e:?}"));
+    assert_eq!(w, json!(OPS_OVER));
+    let e = noetl_playbook_wasm::drive(&playbook(OPS_OVER), "sha256:x", &json!({}))
+        .expect_err("the compiled step must fail past the operations rail");
+    assert!(e.starts_with("step 'start': Rhai error: ") && e.contains("Too many operations"), "{e}");
+    eprintln!("N={OPS_OVER}: worker Ok({w}), compiled Err({e})");
+
+    // Under the rail: byte-identical on both sides.
+    let (out, trace) = drive_traced(&playbook(OPS_UNDER), "sha256:x", &json!({})).unwrap();
+    let w = worker(OPS_UNDER).unwrap();
+    assert_eq!(serde_json::to_vec(&w).unwrap(), serde_json::to_vec(&out.result).unwrap());
+    assert_eq!(out.result, json!(OPS_UNDER));
+    assert_eq!(trace.len(), 1);
+}
+
 /// Extra playbooks to check (e.g. a site's compiled playbooks):
 /// NOETL_PBC_PARITY="a.yaml=workload.json;b.yaml=w2.json".
 #[test]

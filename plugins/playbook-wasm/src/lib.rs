@@ -291,9 +291,15 @@ pub const COMPILED_SERVER_URL: &str = "";
 /// tool (noetl-tools `RhaiTool`) builds `Engine::new()` with NO limits, so there
 /// is nothing to match. A compiled module must not run away on a script the
 /// purity gate admits (`loop {}` and deep recursion are pure), so the module
-/// sets generous rails, far above anything a real pure step does. A script past
-/// a rail FAILS the step here ("Rhai error: Too many operations", "Stack
-/// overflow") while the same script keeps running on a worker.
+/// sets generous rails, far above anything a real pure step does. The
+/// consequence: a script over `max_operations` (10M) runs to completion on a
+/// worker but FAILS the step when compiled (the module traps with "Rhai error:
+/// Too many operations"); likewise past `max_call_levels` ("Stack overflow").
+/// `tests/rhai_parity.rs`
+/// (`scripts_past_the_ops_rail_run_on_the_worker_but_not_compiled`) pins this.
+/// Recommended follow-up: a separate noetl/tools change that applies these same
+/// limits in the worker's `RhaiTool`, so both sides agree (that test then flips
+/// to expect both sides to fail).
 ///
 /// Operation counts are deterministic: the same script and input fail at the
 /// same operation on every host and build, unlike a wall-clock timeout, so the
