@@ -25,6 +25,38 @@
 //! cannot read the set for [`ENROLL_STALE_MS`] stops trusting enrolled ids altogether (fail
 //! closed) until it can.
 //!
+//! # How fast a revocation takes effect
+//!
+//! Revocation is eventually consistent across servers, with these bounds:
+//!
+//! - **The server that handled the `DELETE`**: immediately. The id's trust goes before the
+//!   store is even asked, its registration is dropped and its waiting tasks fail; an inbox
+//!   long poll already in progress re-checks trust before every claim, so it returns 403
+//!   rather than a task.
+//! - **Every other server**: within one sweep (`SWEEP_EVERY`, 15 s), when it re-reads the
+//!   set and finds the tombstone.
+//! - **A server that cannot read the set**: it stops trusting *all* enrolled ids once its
+//!   last good read is older than [`ENROLL_STALE_MS`] (60 s), and stays closed until a read
+//!   succeeds. The static allowlist is unaffected.
+//! - **The tombstone write failed** (the `DELETE` answered 503): the handling server still
+//!   distrusts the id, and retries the write every sweep. **Until it lands, other servers
+//!   keep trusting the id.** Each failed retry counts
+//!   `noetl_instance_total{outcome="revoke_retry_failed"}` (alert on its rate), and a revoke
+//!   still failing after `REVOKE_RETRY_ALERT_AFTER` (4) sweeps in a row logs one ERROR.
+//! - **Revoke, then re-enroll, between two sweeps**: an operator who revokes an id and
+//!   mints it a new token which it redeems before another server's next sweep leaves that
+//!   server seeing no gap, so a task it adopted for the id in that window is not failed.
+//!   This needs a token minted after the revoke, i.e. the operator's own decision.
+//!
+//! If hard, immediate revocation everywhere is required, this design is not it: that needs
+//! cross-server invalidation (or a versioned enrollment generation checked on every request).
+//!
+//! # Operator routes
+//!
+//! Mint, list and revoke require `NOETL_INTERNAL_API_TOKEN` as a bearer in the handlers
+//! themselves, whatever the internal auth gate's mode, and the server refuses to start with
+//! `enroll` unless `NOETL_INTERNAL_AUTH_MODE=enforce` and that token are both set.
+//!
 //! **A revocation beats every token minted before it.** Each token carries the time it was
 //! issued, and an enrollment may write over a tombstone only with a token issued strictly
 //! after the revocation (see [`EnrollStore::add`]). Spending the use and that check are one
@@ -145,6 +177,13 @@ pub trait EnrollStore: Send + Sync {
     /// runs, and `add` would then insert a fresh row with a token minted before the
     /// revocation.
     async fn redeem(&self, hash: &str, e: &Enrolled, now_ms: i64) -> Result<Redeemed, String>;
+    /// Read-only: does an unexpired token with a use left exist? A cheap screen the enroll
+    /// route runs before taking its lock, so floods of bad tokens do not queue behind it.
+    /// Never authoritative (it spends nothing and can be stale by the time `redeem` runs).
+    /// The default says "maybe" (`true`), which only skips the screen.
+    async fn token_live(&self, _hash: &str, _now_ms: i64) -> Result<bool, String> {
+        Ok(true)
+    }
     /// Spend one use. `Ok(Some(_))` when the token was valid, unexpired and unspent. A
     /// primitive (tests); enrollment goes through [`EnrollStore::redeem`].
     async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String>;
@@ -322,6 +361,12 @@ impl EnrollStore for MemEnroll {
         } else {
             Redeemed::Revoked
         })
+    }
+
+    async fn token_live(&self, hash: &str, now_ms: i64) -> Result<bool, String> {
+        let t = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(t.get(hash)
+            .is_some_and(|v| v.expires_ms > now_ms && v.uses_left > 0))
     }
 
     async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
@@ -558,6 +603,20 @@ impl EnrollStore for PgEnroll {
         } else {
             Redeemed::Revoked
         })
+    }
+
+    async fn token_live(&self, hash: &str, now_ms: i64) -> Result<bool, String> {
+        // A primary-key lookup, no lock and no write: the cheap screen before `redeem`.
+        let (live,): (bool,) = sqlx::query_as(
+            r#"SELECT EXISTS (SELECT 1 FROM noetl.instance_enroll_tokens
+                               WHERE token_sha256 = $1 AND uses_left > 0 AND expires_ms > $2)"#,
+        )
+        .bind(hash)
+        .bind(now_ms)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(live)
     }
 
     async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {

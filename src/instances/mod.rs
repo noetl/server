@@ -82,6 +82,10 @@ pub const MAX_WAIT_MS: u64 = 25_000;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(15);
 /// Default [`InstanceState::store_timeout`].
 pub const STORE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A revocation tombstone that has failed to write this many sweeps in a row (one minute at
+/// [`SWEEP_EVERY`]) is logged once at ERROR; every failed retry is also counted as
+/// `noetl_instance_total{outcome="revoke_retry_failed"}`.
+pub const REVOKE_RETRY_ALERT_AFTER: u32 = 4;
 
 pub fn registry_enabled() -> bool {
     std::env::var(REGISTRY_ENV).ok().as_deref() == Some("true")
@@ -126,9 +130,16 @@ pub struct InstanceState {
     /// reconcile cannot put back an id a revoke has just removed, and an enroll's store
     /// write and its gate insert are one step against a revoke.
     enroll_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Ids revoked here whose tombstone the store has not confirmed. They stay untrusted
-    /// here whatever the store says, and the sweep retries the tombstone until it lands.
-    unconfirmed_revokes: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Ids revoked here whose tombstone the store has not confirmed, each with how many
+    /// sweep retries in a row have failed to write it. They stay untrusted here whatever the
+    /// store says, and the sweep retries the tombstone until it lands (alerting after
+    /// [`REVOKE_RETRY_ALERT_AFTER`] failures).
+    unconfirmed_revokes: Arc<Mutex<HashMap<String, u32>>>,
+    /// The operator bearer (`NOETL_INTERNAL_API_TOKEN`) the enrollment admin routes require
+    /// **whatever the internal auth gate's mode** (see [`require_admin`]). `None` or blank:
+    /// those routes answer 503. Held here rather than read per request so tests can set it
+    /// without touching the process environment. Never logged.
+    pub admin_token: Option<String>,
     /// `Some(ms)` when the enrolled set is shared with other servers (Postgres): enrolled
     /// ids are trusted only within `ms` of the last successful read of the set. `None`
     /// (one process, memory) never goes stale.
@@ -159,6 +170,7 @@ impl InstanceState {
             reconciled_at: Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)),
             enroll_lock: Arc::default(),
             unconfirmed_revokes: Arc::default(),
+            admin_token: None,
             enroll_stale_ms: None,
         }
     }
@@ -211,7 +223,7 @@ impl InstanceState {
             .unconfirmed_revokes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
+            .keys()
             .cloned()
             .collect();
         for id in pending {
@@ -227,7 +239,26 @@ impl InstanceState {
                     tracing::info!(instance_id = %id, "instance enrollment: revocation now stored");
                 }
                 Err(e) => {
-                    tracing::warn!(instance_id = %id, error = %e, "instance enrollment: revocation still not stored; retrying next sweep")
+                    // Until this lands, every OTHER server keeps trusting the id, so this is
+                    // the alert signal: a counter per failed retry (rate-alertable), and one
+                    // ERROR once the same revoke has failed several sweeps in a row.
+                    crate::metrics::record_instance("revoke_retry_failed");
+                    let failures = {
+                        let mut u = self
+                            .unconfirmed_revokes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let n = u.entry(id.clone()).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    if failures == REVOKE_RETRY_ALERT_AFTER {
+                        tracing::error!(instance_id = %id, error = %e, consecutive_failures = failures,
+                            "instance enrollment: revocation still not stored after repeated sweeps; other servers keep trusting this id until it lands");
+                    } else {
+                        tracing::warn!(instance_id = %id, error = %e, consecutive_failures = failures,
+                            "instance enrollment: revocation still not stored; retrying next sweep")
+                    }
                 }
             }
         }
@@ -242,7 +273,7 @@ impl InstanceState {
             .unconfirmed_revokes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
+            .keys()
         {
             ids.remove(id);
         }
@@ -500,6 +531,7 @@ impl InstanceState {
             Board::new(tasks::DEFAULT_VISIBILITY_MS),
         );
         s.callbacks = CallbackPolicy::from_env();
+        s.admin_token = std::env::var(crate::auth_gate::TOKEN_ENV).ok();
         s.graph = graph::writer_from_env().map(|(sink, ns)| (Arc::from(sink), ns));
         s
     }
@@ -706,6 +738,59 @@ mod register_tests {
             s.registry.lock().unwrap().get(id).is_none(),
             "the re-check undid the upsert"
         );
+    }
+}
+
+#[cfg(test)]
+mod admin_auth_tests {
+    use super::*;
+    use crate::auth_gate::Mode;
+
+    #[test]
+    fn enroll_starts_only_with_enforce_and_a_token() {
+        assert!(enroll_auth_ok(Mode::Enforce, Some("s3cret")).is_ok());
+        for (mode, token) in [
+            (Mode::Shadow, Some("s3cret")),
+            (Mode::Off, Some("s3cret")),
+            (Mode::Enforce, None),
+            (Mode::Enforce, Some("")),
+            (Mode::Enforce, Some("   ")),
+            (Mode::Shadow, None),
+        ] {
+            let e = enroll_auth_ok(mode, token).expect_err("must refuse");
+            assert!(!e.contains("s3cret"), "never echoes the token: {e}");
+        }
+    }
+
+    fn headers(auth: Option<&str>) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        if let Some(a) = auth {
+            h.insert(axum::http::header::AUTHORIZATION, a.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn admin_routes_need_the_exact_bearer() {
+        let mut s = InstanceState::new(
+            Gate::new(gate::Trust::Allowlist(Default::default()), "noetl", 120_000),
+            Registry::new(60_000, 100),
+            Board::new(30_000),
+        );
+        s.admin_token = Some("s3cret".into());
+        assert!(require_admin(&s, &headers(Some("Bearer s3cret"))).is_ok());
+        for bad in [
+            None,
+            Some("Bearer nope"),
+            Some("s3cret"),
+            Some("Basic s3cret"),
+        ] {
+            let r = require_admin(&s, &headers(bad)).expect_err("refused");
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{bad:?}");
+        }
+        s.admin_token = None;
+        let r = require_admin(&s, &headers(Some("Bearer s3cret"))).expect_err("unconfigured");
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
 
@@ -1051,11 +1136,29 @@ async fn inbox(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>) 
         let notified = waker.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let claimed =
-            s.board
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .claim(&a.instance_id, max, s.now());
+        // Trust was checked at admission, but a poll can wait up to MAX_WAIT_MS, during
+        // which the id may be revoked (here or, via the sweep, elsewhere) or the enrolled
+        // set may go stale. So trust is checked again before every claim, under the board
+        // lock, the same pairing as `submit`: a revoke takes trust away in the gate first,
+        // then fails the id's tasks under this lock, so either this check sees the revoke
+        // or the claim ran before it began.
+        let claimed = {
+            let mut board = s.board.lock().unwrap_or_else(|p| p.into_inner());
+            let now = s.now();
+            if !s.gate.is_trusted(&a.instance_id, now) {
+                None
+            } else {
+                Some(board.claim(&a.instance_id, max, now))
+            }
+        };
+        let Some(claimed) = claimed else {
+            crate::metrics::record_instance("refused");
+            tracing::info!(instance_id = %a.instance_id, "instance inbox poll ended: no longer trusted");
+            return error(
+                StatusCode::FORBIDDEN,
+                format!("instance {} is not trusted (revoked)", a.instance_id),
+            );
+        };
         if !claimed.is_empty() || tokio::time::Instant::now() >= until {
             if !claimed.is_empty() {
                 s.flush().await;
@@ -1256,13 +1359,34 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
         }
     };
     let b: EnrollBody = tri!(body(&a));
+    let hash = enroll::token_hash(b.token.trim());
+    // Cheap, read-only screen BEFORE the enroll lock, so a flood of self-signed envelopes
+    // with bad tokens is turned away without queueing ahead of the sweep's
+    // `reconcile_enrolled` (which takes the same lock; past ENROLL_STALE_MS every enrolled
+    // id on this server would get 503). It spends nothing and decides nothing: a token it
+    // passes still has to survive the atomic `redeem` below. A store error here falls
+    // through to that authoritative path rather than refusing.
+    if let Ok(false) = s
+        .timed(
+            "checking an enrollment token",
+            book.token_live(&hash, s.now()),
+        )
+        .await
+    {
+        crate::metrics::record_instance("refused");
+        tracing::info!(instance_id = %a.instance_id, "enrollment refused: token invalid, expired or spent");
+        return error(
+            StatusCode::FORBIDDEN,
+            "the enrollment token is invalid, expired or already used",
+        );
+    }
     // One step against a revoke here: redeem (spend + store, atomically), trust. Across
     // servers the store's tombstone decides (see `EnrollStore::redeem`).
     let _serial = s.enroll_lock.lock().await;
     if s.unconfirmed_revokes
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .contains(&a.instance_id)
+        .contains_key(&a.instance_id)
     {
         crate::metrics::record_instance("refused");
         return error(
@@ -1279,7 +1403,7 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
     let label = match s
         .timed(
             "redeeming an enrollment token",
-            book.redeem(&enroll::token_hash(b.token.trim()), &rec, s.now()),
+            book.redeem(&hash, &rec, s.now()),
         )
         .await
     {
@@ -1326,8 +1450,87 @@ struct MintBody {
     uses: Option<i64>,
 }
 
-/// `POST /api/runtime/instances/enrollments` (internal-token gate): mint a token.
-async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> Response {
+/// The enrollment admin routes (mint, list, revoke) require the operator bearer
+/// themselves, **whatever `NOETL_INTERNAL_AUTH_MODE` is**. They are also mounted behind
+/// `auth_gate::gate("internal")`, but that gate defaults to shadow mode, which logs and lets
+/// the request through; minting a token there would let any in-cluster caller (a user
+/// playbook) enroll its own key, so these routes cannot rely on it.
+///
+/// Uses the gate's own pure classifier ([`crate::auth_gate::decide`]: `Bearer` scheme,
+/// constant-time compare). 401 on a missing, malformed or wrong token; 503 when this server
+/// has no token configured (startup refuses `enroll` without one, see [`enroll_auth_ok`]).
+/// The presented token is never logged.
+fn require_admin(s: &InstanceState, headers: &axum::http::HeaderMap) -> Result<(), Response> {
+    use crate::auth_gate::{decide, Outcome};
+    let presented = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    match decide(s.admin_token.as_deref(), presented) {
+        Outcome::Valid => Ok(()),
+        Outcome::Unconfigured => Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "internal API token not configured on this server",
+        )),
+        o => {
+            crate::metrics::record_instance("refused");
+            tracing::warn!(
+                outcome = o.as_str(),
+                "instance enrollment admin request refused: operator token required"
+            );
+            let mut r = error(StatusCode::UNAUTHORIZED, "operator token required");
+            r.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static("Bearer"),
+            );
+            Err(r)
+        }
+    }
+}
+
+/// May `NOETL_INSTANCE_TRUST=enroll` start under this internal auth configuration? Only when
+/// the internal gate enforces (`NOETL_INTERNAL_AUTH_MODE=enforce`) **and** a non-blank
+/// `NOETL_INTERNAL_API_TOKEN` is set. The admin routes check the token themselves anyway
+/// ([`require_admin`]); this makes a deployment that has not turned enforcement on fail
+/// loudly at startup instead of running enrollment beside a shadow-mode gate. Pure, so
+/// every combination is unit-tested.
+pub fn enroll_auth_ok(mode: crate::auth_gate::Mode, token: Option<&str>) -> Result<(), String> {
+    use crate::auth_gate::{Mode, MODE_ENV, TOKEN_ENV};
+    if mode != Mode::Enforce {
+        return Err(format!(
+            "{MODE_ENV} is `{}`; enrollment needs `enforce`",
+            mode.as_str()
+        ));
+    }
+    if token.is_none_or(|t| t.trim().is_empty()) {
+        return Err(format!("{TOKEN_ENV} is not set; enrollment needs it"));
+    }
+    Ok(())
+}
+
+/// `NOETL_INSTANCE_TRUST=enroll` without enforced operator auth: refuse to start, in the
+/// style of [`store_startup_failed`].
+fn enroll_startup_failed(why: &str) -> ! {
+    tracing::error!(
+        error = %why,
+        "instance enrollment: {}=enroll is set but the operator routes would not be protected; refusing to start",
+        gate::TRUST_ENV
+    );
+    eprintln!(
+        "noetl-server: {}=enroll: {why}; refusing to start (set {}=enforce and {}, or drop `enroll`)",
+        gate::TRUST_ENV,
+        crate::auth_gate::MODE_ENV,
+        crate::auth_gate::TOKEN_ENV
+    );
+    std::process::exit(1)
+}
+
+/// `POST /api/runtime/instances/enrollments` (operator token, [`require_admin`]): mint a token.
+async fn mint_route(
+    State(s): State<InstanceState>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<MintBody>,
+) -> Response {
+    tri!(require_admin(&s, &headers));
     let Some(book) = s.enrollments.clone() else {
         return error(
             StatusCode::CONFLICT,
@@ -1350,8 +1553,12 @@ async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> 
     }
 }
 
-/// `GET /api/runtime/instances/enrolled` (internal-token gate).
-async fn enrolled_route(State(s): State<InstanceState>) -> Response {
+/// `GET /api/runtime/instances/enrolled` (operator token, [`require_admin`]).
+async fn enrolled_route(
+    State(s): State<InstanceState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    tri!(require_admin(&s, &headers));
     let Some(book) = s.enrollments.clone() else {
         return Json(json!({"enroll": false, "enrolled": []})).into_response();
     };
@@ -1361,7 +1568,7 @@ async fn enrolled_route(State(s): State<InstanceState>) -> Response {
     }
 }
 
-/// `DELETE /api/runtime/instances/enrolled/{id}` (internal-token gate): revoke.
+/// `DELETE /api/runtime/instances/enrolled/{id}` (operator token, [`require_admin`]): revoke.
 ///
 /// This server stops trusting the id at once, before the store is asked; the tombstone
 /// then reaches every other server on its next sweep. The id's registration is dropped and
@@ -1381,7 +1588,12 @@ async fn enrolled_route(State(s): State<InstanceState>) -> Response {
 ///   revoking an enrollment would not take its trust away. Nothing is changed.
 /// - 503: revoked on this server, but the tombstone write failed. It is retried every
 ///   sweep; until it lands, other servers keep trusting the id.
-async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) -> Response {
+async fn revoke_route(
+    State(s): State<InstanceState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    tri!(require_admin(&s, &headers));
     let Some(book) = s.enrollments.clone() else {
         return error(StatusCode::CONFLICT, "enrollment is off here");
     };
@@ -1397,10 +1609,12 @@ async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) ->
     let _serial = s.enroll_lock.lock().await;
     // Fail closed first: untrusted here before the store is asked.
     let live = s.gate.revoke_id(&id);
+    // Keep the failure count if this id is already pending (a second revoke).
     s.unconfirmed_revokes
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert(id.clone());
+        .entry(id.clone())
+        .or_insert(0);
     let stored = s
         .timed("writing a revocation", book.revoke(&id, s.now()))
         .await;
@@ -1507,6 +1721,18 @@ pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState
         }
     }
     if state.gate.enroll {
+        // Minting a token is how an instance becomes trusted, so `enroll` never runs beside
+        // operator routes that a shadow-mode gate would let anyone call.
+        if let Err(why) = enroll_auth_ok(crate::auth_gate::mode(), state.admin_token.as_deref()) {
+            enroll_startup_failed(&why);
+        }
+        if mode != store::StoreMode::Postgres {
+            tracing::warn!(
+                "instance enrollment: {}=enroll without {}=postgres keeps tokens and enrolled ids in this process only: a token minted on one replica cannot be redeemed on another, and a restart forgets every enrollment",
+                gate::TRUST_ENV,
+                store::STORE_ENV
+            );
+        }
         let book: Arc<dyn enroll::EnrollStore> = if mode == store::StoreMode::Postgres {
             let pool = pool.clone();
             match tokio::task::block_in_place(|| {

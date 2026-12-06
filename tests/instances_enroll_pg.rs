@@ -335,8 +335,12 @@ fn state(book: Arc<PgEnroll>) -> InstanceState {
     let mut s = InstanceState::new(gate, Registry::new(60_000, 100), Board::new(30_000));
     s.enrollments = Some(book);
     s.enroll_stale_ms = Some(enroll::ENROLL_STALE_MS);
+    s.admin_token = Some(ADMIN_TOKEN.into());
     s
 }
+
+/// The operator bearer the admin routes require (whatever the auth gate's mode).
+const ADMIN_TOKEN: &str = "test-operator-token";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_two_servers_revoke() {
@@ -370,6 +374,7 @@ async fn pg_two_servers_revoke() {
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     let r = reqwest::Client::new()
         .delete(format!("{base}/api/runtime/instances/enrolled/{id}"))
+        .bearer_auth(ADMIN_TOKEN)
         .send()
         .await
         .unwrap();
