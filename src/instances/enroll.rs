@@ -859,6 +859,15 @@ impl EnrollStore for PgEnroll {
     }
 
     async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
+        // One transaction for both DELETEs, so both lock waits (a token row a redeem holds,
+        // an enrolled row a revoke or redeem holds) are bounded on the server like the
+        // mint's (`begin_bounded`): the sweep's Tokio timeout drops the future but cannot
+        // cancel the query. Each statement still takes its own snapshot (READ COMMITTED) and
+        // sees the first DELETE's own changes, as when they ran separately; `now()` is now
+        // the transaction's start for the tombstone age, a few ms earlier (more conservative).
+        let what = "collecting enrollment rows";
+        let db = |e: sqlx::Error| pg_err(what, e, self.lock_timeout);
+        let mut tx = self.begin_bounded(what).await?;
         // Dead tokens first (spent, or expired by the app clock), so a tombstone whose last
         // older token has just gone can be collected in the same pass.
         let b = sqlx::query(
@@ -869,9 +878,9 @@ impl EnrollStore for PgEnroll {
         )
         .bind(now_ms)
         .bind(limit)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(db)?;
         // A tombstone goes only when (1) it is older than the window by the database clock
         // (the one `deleted_at` is dated by) AND (2) no token row issued at or before it is
         // left that could still be spent. (2) needs no clock: token rows disappear only when
@@ -902,9 +911,10 @@ impl EnrollStore for PgEnroll {
         )
         .bind(tombstone_ms as f64)
         .bind(limit)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
         Ok(a.rows_affected() + b.rows_affected())
     }
 }

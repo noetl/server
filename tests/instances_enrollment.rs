@@ -1475,17 +1475,18 @@ impl EnrollStore for HeldRevoke {
 ///
 /// The cleanup is held by the test holding the board lock (a `std` mutex, from its own OS
 /// thread) after the revoke's store call has finished, so the revoke is parked at
-/// `fail_target`, past the point where it used to release the enroll lock. Code that
-/// released the lock before the cleanup lets the re-enroll finish here, and fails.
+/// `fail_target`, past the point where it used to release the enroll lock. The state's
+/// `enroll_lock_probe` reports whether the re-enroll found the lock held; code that released
+/// the lock before the cleanup finds it free, and fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_enroll_racing_a_revoke_survives_the_revoke_cleanup() {
     let clock = new_clock();
     let book = Arc::new(HeldRevoke::default());
-    let cp = serve(
-        state_with(&clock, &[], Some(book.clone()), None),
-        clock.clone(),
-    )
-    .await;
+    // Reports every enroll-lock acquisition, and whether the lock was already held.
+    let (probe_tx, mut probe) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = state_with(&clock, &[], Some(book.clone()), None);
+    state.enroll_lock_probe = Some(probe_tx);
+    let cp = serve(state, clock.clone()).await;
     let k = InstanceKey::from_seed([135; 32]);
     let other = InstanceKey::from_seed([136; 32]);
     let token = cp.mint("edge-k", None).await;
@@ -1548,12 +1549,24 @@ async fn a_re_enroll_racing_a_revoke_survives_the_revoke_cleanup() {
     // A token minted after the tombstone, redeemed while the revoke's cleanup is held.
     cp.advance(1_000);
     let fresh = cp.mint("edge-k-again", None).await;
+    // Forget the acquisitions so far (the first enroll, the revoke).
+    while probe.try_recv().is_ok() {}
     let enrolling = {
         let (cp, k, fresh) = (cp.clone(), InstanceKey::from_seed([135; 32]), fresh.clone());
         tokio::spawn(async move { cp.enroll(&k, &fresh).await })
     };
-    // Give the enroll ample time to land if it did not wait for the revoke's cleanup.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The re-enroll reaches the enroll lock and finds it held: by the revoke, the only other
+    // holder, which is parked in its cleanup. No sleep: code that released the lock before
+    // the cleanup reports `false` here (the lock was free) and fails.
+    let (site, contended) = within("the re-enroll to reach the enroll lock", probe.recv())
+        .await
+        .expect("probe open");
+    assert_eq!(site, "enroll");
+    assert!(
+        contended,
+        "the re-enroll found the enroll lock held by the revoke's cleanup"
+    );
+    // It is now queued on that lock, which the revoke holds until the board is released.
     assert!(
         !enrolling.is_finished(),
         "the re-enroll waits for the revoke's cleanup (enroll lock held through it)"

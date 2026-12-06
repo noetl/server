@@ -202,6 +202,12 @@ pub struct InstanceState {
     /// ids are trusted only within `ms` of the last successful read of the set. `None`
     /// (one process, memory) never goes stale.
     pub enroll_stale_ms: Option<i64>,
+    /// Test hook, `None` in production. When set, every acquisition of the enroll lock sends
+    /// `(site, contended)` just before it waits: `contended` is `true` when the lock was
+    /// already held (so the caller is about to queue behind the holder), `false` when it was
+    /// free. Lets integration tests prove an enroll waited on a revoke without sleeping.
+    #[doc(hidden)]
+    pub enroll_lock_probe: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, bool)>>,
 }
 
 impl InstanceState {
@@ -232,6 +238,24 @@ impl InstanceState {
             unconfirmed_revokes: Arc::default(),
             admin_token: None,
             enroll_stale_ms: None,
+            enroll_lock_probe: None,
+        }
+    }
+
+    /// Take the enroll lock. `site` names the caller for [`InstanceState::enroll_lock_probe`].
+    async fn lock_enroll(&self, site: &'static str) -> tokio::sync::OwnedMutexGuard<()> {
+        let Some(probe) = &self.enroll_lock_probe else {
+            return self.enroll_lock.clone().lock_owned().await;
+        };
+        match self.enroll_lock.clone().try_lock_owned() {
+            Ok(g) => {
+                let _ = probe.send((site, false));
+                g
+            }
+            Err(_) => {
+                let _ = probe.send((site, true));
+                self.enroll_lock.clone().lock_owned().await
+            }
         }
     }
 
@@ -371,7 +395,7 @@ impl InstanceState {
         &self,
         book: Arc<dyn enroll::EnrollStore>,
     ) -> Result<(usize, Vec<tasks::Task>), String> {
-        let _serial = self.enroll_lock.lock().await;
+        let _serial = self.lock_enroll("reconcile").await;
         let pending: Vec<String> = self
             .unconfirmed_revokes
             .lock()
@@ -1782,7 +1806,7 @@ async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnve
     }
     // One step against a revoke here: redeem (spend + store, atomically), trust. Across
     // servers the store's tombstone decides (see `EnrollStore::redeem`).
-    let _serial = s.enroll_lock.lock().await;
+    let _serial = s.lock_enroll("enroll").await;
     if s.unconfirmed_revokes
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2047,7 +2071,7 @@ async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) ->
             ),
         );
     }
-    let _serial = s.enroll_lock.lock().await;
+    let _serial = s.lock_enroll("revoke").await;
     // Fail closed first: untrusted here before the store is asked.
     let live = s.gate.revoke_id(&id);
     // Keep the failure count if this id is already pending (a second revoke).
@@ -2067,10 +2091,17 @@ async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) ->
     }
     let was = live || matches!(stored, Ok(true));
     if !was && stored.is_ok() {
+        // Not enrolled here or in the store: no registration or task of this enrollment can
+        // be on this server, so there is nothing for `drop_revoked` to clean up. The
+        // tombstone was still written, so a concurrent enroll of this id (here, after this
+        // lock, or on another server) with a token minted before now is refused by it.
         return error(StatusCode::NOT_FOUND, "not enrolled");
     }
     // Still under the enroll lock: the id is untrusted here and no enroll can run, so this
-    // drops only what belonged to the revoked enrollment.
+    // drops only what belonged to the revoked enrollment. `drop_revoked` takes the registry
+    // and board `std` mutexes briefly on this Tokio worker (deregister, `fail_target`; no
+    // `.await` while either is held), so it does not stall the runtime; the flush and the
+    // callbacks, which do await, run after the enroll lock is released.
     let failed = s.drop_revoked(&id);
     drop(_serial);
     let n_failed = failed.len();
