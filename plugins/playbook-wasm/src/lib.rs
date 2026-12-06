@@ -694,7 +694,7 @@ mod tests {
     }
 
     /// The purity gate (`orchestrate-core`'s `catalog::purity`) and the engine
-    /// this module runs link ONE copy of `noetl-rhai-pure` (crates.io 0.1.0), so
+    /// this module runs link ONE copy of `noetl-rhai-pure` (crates.io 0.1.1), so
     /// the host-only list the gate refuses is the list the engine must lack.
     /// Check that by asking the engine what it has registered, not by calling
     /// each function (a call with the wrong arity or type fails whether or not

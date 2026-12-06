@@ -29,11 +29,17 @@ serde_json = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 # `kind: rhai` steps: the worker rhai tool's pure functions, JSON bridge and
 # scope (noetl/tools rhai-pure), so a compiled step gives the worker's result.
-# The crates.io release (0.1.0, default `engine` feature): the SAME copy
-# noetl-orchestrate-core's purity gate links (core enables no engine; cargo
-# unifies the two into one package here), so the gate's host-only list and this
-# module's engine cannot come from different sources. Only the dev-only
-# noetl-tools below still brings a git copy of it (the worker's, for parity).
+# The crates.io release (0.1.1, default `engine` feature): the SAME copy
+# noetl-orchestrate-core's purity gate links (cargo unifies the two into one
+# package here), so the gate's host-only list and this module's engine cannot
+# come from different sources. Only the dev-only noetl-tools below still brings
+# a git copy of it (the worker's, for parity). 0.1.1 makes rhai a NON-optional
+# dependency of noetl-rhai-pure (the purity gate parses with it), so everything
+# that links orchestrate-core, the control plane included, also links rhai.
+# NOTE / DEFERRED: put purity/compile_check behind an optional `rhai-purity`
+# feature in orchestrate-core that only this crate enables, so the control plane
+# and plugins/orchestrate stop compiling rhai (noetl-rhai-pure 0.1.1 always
+# links it). Not done in this PR: a core change needs a core version bump.
 # The worker's rhai, exactly (noetl/worker Cargo.lock): parity is per version.
 # `metadata` is on every rhai dep (normal, wasm32, build, dev), not just
 # the dev-dep used by the host-function absence test. Since noetl-rhai-pure
@@ -62,7 +68,10 @@ rhai = { version = "=1.26.1", default-features = false, features = ["metadata"] 
 [dev-dependencies]
 # `metadata` lets a test list the functions an engine has registered
 # (`Engine::gen_fn_signatures`), to prove the compiled engine LACKS the
-# host-only ones. Dev-only: not in the wasm module, not in `cargo build`.
+# host-only ones. It is NOT dev-only any more: the normal, wasm32 and build
+# rhai deps enable it too (see [dependencies]), because rhai_codegen is a proc
+# macro shared by every graph and its output must match the lib it expands
+# against, so every graph needs the same feature set. Cost: ~170 KB per module.
 rhai = { version = "=1.26.1", default-features = false, features = ["metadata"] }
 # Parity (tests/rhai_parity.rs): the worker's own rhai tool (noetl/tools at the
 # rev that published noetl-rhai-pure 0.1.0's source). Dev-only: never in the
