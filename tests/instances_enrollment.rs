@@ -13,7 +13,7 @@ use noetl_server::instances::gate::{payload, Gate, Trust};
 use noetl_server::instances::identity::{InstanceKey, SignedEnvelope};
 use noetl_server::instances::registry::Registry;
 use noetl_server::instances::tasks::{Board, NewTask, PlaybookRef, State};
-use noetl_server::instances::{admin_routes_for, routes_for, InstanceState};
+use noetl_server::instances::{admin_routes_for, routes_for, InstanceState, STORE_UNAVAILABLE};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
@@ -1016,7 +1016,7 @@ async fn minting_against_a_hung_store_is_503_within_the_timeout() {
     )
     .await;
     assert_eq!(s, 503, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("timed out"), "{v}");
+    assert_eq!(v["error"], STORE_UNAVAILABLE, "{v}");
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "took {:?}",
@@ -1036,7 +1036,8 @@ async fn minting_against_a_failing_store_is_503_and_bad_input_is_400() {
         )
         .await;
     assert_eq!(s, 503, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("disk full"), "{v}");
+    assert_eq!(v["error"], STORE_UNAVAILABLE, "{v}");
+    assert!(!v.to_string().contains("disk full"), "{v}");
 
     for bad in [
         json!({"label": "", "ttl_secs": 600}),
@@ -1332,4 +1333,234 @@ async fn failed_revoke_retries_are_counted_until_the_tombstone_lands() {
     let after = counter();
     cp.state.reconcile_enrolled().await.unwrap();
     assert_eq!(counter(), after, "nothing left to retry");
+}
+
+/// What a Postgres store's error looks like: SQLSTATE text, constraint and table names.
+const PG_TEXT: &str = "error returned from database: ERROR: duplicate key value violates unique constraint \"instance_enroll_tokens_pkey\"";
+
+/// A store whose `save_token`, `list` and `revoke` fail with [`PG_TEXT`].
+#[derive(Default)]
+struct PgTextErrors {
+    inner: MemEnroll,
+}
+
+#[async_trait]
+impl EnrollStore for PgTextErrors {
+    async fn save_token(&self, _: &str, _: &str, _: i64, _: i64, _: i64) -> Result<(), String> {
+        Err(PG_TEXT.into())
+    }
+    async fn token_live(&self, hash: &str, now_ms: i64) -> Result<bool, String> {
+        self.inner.token_live(hash, now_ms).await
+    }
+    async fn redeem(&self, hash: &str, e: &Enrolled, now_ms: i64) -> Result<Redeemed, String> {
+        self.inner.redeem(hash, e, now_ms).await
+    }
+    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
+        self.inner.spend(hash, now_ms).await
+    }
+    async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String> {
+        self.inner.add(e, token_issued_ms).await
+    }
+    async fn revoke(&self, _: &str, _: i64) -> Result<bool, String> {
+        Err(PG_TEXT.into())
+    }
+    async fn list(&self) -> Result<Vec<Enrolled>, String> {
+        Err(PG_TEXT.into())
+    }
+    async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
+        self.inner.gc(tombstone_ms, now_ms, limit).await
+    }
+}
+
+/// A store failure on mint, list or revoke is a 503 with a fixed message: the store's own
+/// error (Postgres text, constraint and table names) is logged, never sent to the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn store_errors_are_503_without_the_store_text() {
+    let clock = new_clock();
+    let book = Arc::new(PgTextErrors::default());
+    let cp = serve(
+        state_with(&clock, &[], Some(book.clone()), None),
+        clock.clone(),
+    )
+    .await;
+    let k = InstanceKey::from_seed([134; 32]);
+    cp.state.gate.enroll_id(k.id());
+
+    let mint = cp
+        .post(
+            "/api/runtime/instances/enrollments",
+            &json!({"label": "edge", "ttl_secs": 600}),
+        )
+        .await;
+    let list = cp.get("/api/runtime/instances/enrolled").await;
+    let revoke = cp.revoke(k.id()).await;
+    for (what, (s, v)) in [("mint", mint), ("list", list), ("revoke", revoke)] {
+        assert_eq!(s, 503, "{what}: {v}");
+        assert_eq!(v["error"], STORE_UNAVAILABLE, "{what}: {v}");
+        let body = v.to_string();
+        for leak in [
+            "duplicate key",
+            "instance_enroll_tokens",
+            "ERROR:",
+            "error returned from database",
+            PG_TEXT,
+        ] {
+            assert!(!body.contains(leak), "{what} leaks {leak:?}: {body}");
+        }
+    }
+    assert!(
+        !cp.state.gate.is_trusted(k.id(), cp.now()),
+        "the failed tombstone write still revoked the id here"
+    );
+}
+
+/// A [`MemEnroll`] whose next `revoke`, once armed, writes the tombstone, then signals
+/// `entered` and waits for `release`: a revoke caught inside its handler, under the enroll
+/// lock, with the tombstone stored but the local cleanup not yet done.
+#[derive(Default)]
+struct HeldRevoke {
+    inner: MemEnroll,
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl EnrollStore for HeldRevoke {
+    async fn save_token(
+        &self,
+        hash: &str,
+        label: &str,
+        expires_ms: i64,
+        uses: i64,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        self.inner
+            .save_token(hash, label, expires_ms, uses, now_ms)
+            .await
+    }
+    async fn token_live(&self, hash: &str, now_ms: i64) -> Result<bool, String> {
+        self.inner.token_live(hash, now_ms).await
+    }
+    async fn redeem(&self, hash: &str, e: &Enrolled, now_ms: i64) -> Result<Redeemed, String> {
+        self.inner.redeem(hash, e, now_ms).await
+    }
+    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
+        self.inner.spend(hash, now_ms).await
+    }
+    async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String> {
+        self.inner.add(e, token_issued_ms).await
+    }
+    async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String> {
+        let r = self.inner.revoke(instance_id, now_ms).await;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        r
+    }
+    async fn list(&self) -> Result<Vec<Enrolled>, String> {
+        self.inner.list().await
+    }
+    async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
+        self.inner.gc(tombstone_ms, now_ms, limit).await
+    }
+}
+
+/// A re-enrollment (with a token minted after the tombstone) started while a revoke of the
+/// same id is still inside its handler waits for the revoke's local cleanup (deregister,
+/// `fail_target`), which runs under the enroll lock. So the cleanup fails only the OLD task,
+/// and the new enrollment, its registration and a task sent to it afterwards survive, also
+/// across the next reconcile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_enroll_racing_a_revoke_survives_the_revoke_cleanup() {
+    let clock = new_clock();
+    let book = Arc::new(HeldRevoke::default());
+    let cp = serve(
+        state_with(&clock, &[], Some(book.clone()), None),
+        clock.clone(),
+    )
+    .await;
+    let k = InstanceKey::from_seed([135; 32]);
+    let other = InstanceKey::from_seed([136; 32]);
+    let token = cp.mint("edge-k", None).await;
+    assert_eq!(cp.enroll(&k, &token).await.0, 200);
+    assert_eq!(cp.register(&k).await.0, 200);
+    let task = || NewTask {
+        from: other.id().to_string(),
+        to: k.id().to_string(),
+        playbook: PlaybookRef {
+            path: "edge/hello".into(),
+            sha256: None,
+        },
+        payload: json!({"n": 1}),
+        deadline_ms: Some(60_000),
+        reply: None,
+    };
+    let old = cp
+        .state
+        .board
+        .lock()
+        .unwrap()
+        .submit(task(), cp.now())
+        .unwrap();
+
+    // The revoke stores its tombstone and is held there, still in the handler.
+    book.armed.store(true, Ordering::SeqCst);
+    let revoking = {
+        let (cp, id) = (cp.clone(), k.id().to_string());
+        tokio::spawn(async move { cp.revoke(&id).await })
+    };
+    within("the revoke to store its tombstone", book.entered.notified()).await;
+    assert!(book.inner.is_tombstoned(k.id()));
+
+    // A token minted after the tombstone, redeemed while the revoke is still running.
+    cp.advance(1_000);
+    let fresh = cp.mint("edge-k-again", None).await;
+    let enrolling = {
+        let (cp, k, fresh) = (cp.clone(), InstanceKey::from_seed([135; 32]), fresh.clone());
+        tokio::spawn(async move { cp.enroll(&k, &fresh).await })
+    };
+    // Give the enroll ample time to land if it did not wait for the revoke.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !enrolling.is_finished(),
+        "the re-enroll waits for the revoke's cleanup"
+    );
+    assert!(!cp.state.gate.is_enrolled(k.id()));
+
+    book.release.notify_one();
+    let (s, v) = within("the revoke", revoking).await.unwrap();
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["failed_tasks"], 1, "only the old task: {v}");
+    let (s, v) = within("the re-enroll", enrolling).await.unwrap();
+    assert_eq!(s, 200, "a token minted after the revoke enrolls again: {v}");
+
+    assert_eq!(cp.register(&k).await.0, 200, "registers again");
+    let new = cp
+        .state
+        .board
+        .lock()
+        .unwrap()
+        .submit(task(), cp.now())
+        .unwrap();
+    let check = |when: &str| {
+        let b = cp.state.board.lock().unwrap();
+        assert_eq!(b.get(k.id(), &old).unwrap().state, State::Failed, "{when}");
+        assert_eq!(
+            b.get(k.id(), &new).unwrap().state,
+            State::Queued,
+            "the new enrollment's task is not failed ({when})"
+        );
+    };
+    check("after the revoke");
+    let (s, v) = cp.get("/api/runtime/instances").await;
+    assert_eq!(s, 200);
+    assert_eq!(v["count"], 1, "the new registration stands: {v}");
+
+    cp.state.reconcile_enrolled().await.unwrap();
+    check("after a reconcile");
+    assert!(cp.state.gate.is_trusted(k.id(), cp.now()));
+    let (_, v) = cp.get("/api/runtime/instances").await;
+    assert_eq!(v["count"], 1, "still registered after a reconcile: {v}");
 }
