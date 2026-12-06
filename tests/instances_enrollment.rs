@@ -948,6 +948,107 @@ async fn minting_over_the_token_cap_is_429() {
     assert_eq!(book.token_count(), 1);
 }
 
+/// How [`BadSave::save_token`] misbehaves.
+enum SaveFault {
+    /// Never completes (a Postgres mint stuck on the advisory lock).
+    Hang,
+    /// Fails like an I/O error.
+    Fail,
+}
+
+/// A [`MemEnroll`] whose `save_token` hangs or fails; everything else goes to `inner`.
+struct BadSave {
+    inner: MemEnroll,
+    fault: SaveFault,
+}
+
+#[async_trait]
+impl EnrollStore for BadSave {
+    async fn save_token(&self, _: &str, _: &str, _: i64, _: i64, _: i64) -> Result<(), String> {
+        match self.fault {
+            SaveFault::Hang => std::future::pending().await,
+            SaveFault::Fail => Err("disk full".into()),
+        }
+    }
+    async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<Spent>, String> {
+        self.inner.spend(hash, now_ms).await
+    }
+    async fn redeem(&self, h: &str, e: &Enrolled, now: i64) -> Result<Redeemed, String> {
+        self.inner.redeem(h, e, now).await
+    }
+    async fn add(&self, e: &Enrolled, token_issued_ms: i64) -> Result<bool, String> {
+        self.inner.add(e, token_issued_ms).await
+    }
+    async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String> {
+        self.inner.revoke(instance_id, now_ms).await
+    }
+    async fn list(&self) -> Result<Vec<Enrolled>, String> {
+        self.inner.list().await
+    }
+    async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
+        self.inner.gc(tombstone_ms, now_ms, limit).await
+    }
+}
+
+async fn serve_bad_save(fault: SaveFault) -> Cp {
+    let clock = new_clock();
+    let book: Arc<dyn EnrollStore> = Arc::new(BadSave {
+        inner: MemEnroll::default(),
+        fault,
+    });
+    let mut state = state_with(&clock, &[], Some(book), None);
+    state.store_timeout = Duration::from_millis(50);
+    serve(state, clock).await
+}
+
+/// A mint whose store never answers is cut off by `store_timeout` with a 503, instead of
+/// holding the request (and, with Postgres, a pool connection) forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minting_against_a_hung_store_is_503_within_the_timeout() {
+    let cp = serve_bad_save(SaveFault::Hang).await;
+    let started = std::time::Instant::now();
+    let (s, v) = within(
+        "the mint to answer",
+        cp.post(
+            "/api/runtime/instances/enrollments",
+            &json!({"label": "edge", "ttl_secs": 600}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 503, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("timed out"), "{v}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+/// A store error on mint is the server's fault (503), not the client's (400). Bad input is
+/// still 400 and never reaches the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minting_against_a_failing_store_is_503_and_bad_input_is_400() {
+    let cp = serve_bad_save(SaveFault::Fail).await;
+    let (s, v) = cp
+        .post(
+            "/api/runtime/instances/enrollments",
+            &json!({"label": "edge", "ttl_secs": 600}),
+        )
+        .await;
+    assert_eq!(s, 503, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("disk full"), "{v}");
+
+    for bad in [
+        json!({"label": "", "ttl_secs": 600}),
+        json!({"label": "   ", "ttl_secs": 600}),
+        json!({"label": "edge", "ttl_secs": 10}),
+        json!({"label": "edge", "ttl_secs": 600, "uses": 0}),
+    ] {
+        let (s, v) = cp.post("/api/runtime/instances/enrollments", &bad).await;
+        assert_eq!(s, 400, "{bad} -> {v}");
+    }
+}
+
 /// The enrollment admin routes (mint, list, revoke) carry their own operator-token check as a
 /// route layer, mounted behind the internal auth gate exactly as `main.rs` does, in each of
 /// the gate's modes (given explicitly, so no test touches the environment):
