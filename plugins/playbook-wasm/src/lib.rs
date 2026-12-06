@@ -33,9 +33,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::DateTime;
+use noetl_orchestrate_core::commands::{Command, CommandBuilder, IteratorMetadata};
 use noetl_orchestrate_core::event::Event;
 use noetl_orchestrate_core::orchestrator::WorkflowOrchestrator;
-use noetl_orchestrate_core::playbook::Playbook;
+use noetl_orchestrate_core::playbook::{LoopMode, Playbook};
+use noetl_orchestrate_core::state::WorkflowState;
 use noetl_orchestrate_core::template::TemplateRenderer;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -86,6 +88,28 @@ fn event(
     }
 }
 
+/// [`event`] for one command, with `meta.command_id` set the way the server
+/// sets it, so `state::extract_command_id` finds it on every event (it reads
+/// only `meta` and `result`, never `context`).
+fn command_event(id: i64, event_type: &str, node: &str, status: &str, cid: &str, result: Option<Value>) -> Event {
+    let mut e = event(id, event_type, Some(node.to_string()), status, Some(json!({ "command_id": cid })), result);
+    e.meta = Some(json!({ "command_id": cid }));
+    e
+}
+
+/// A unique id for the command whose `command.issued` is event `issued_id`, in
+/// the server's shape (`src/handlers/execute.rs`): `<exec>:<step>:<event_id>`,
+/// plus `:i<index>` for a loop iteration. orchestrate-core hands out the
+/// placeholder id `0` for every command and the server replaces it; the drive
+/// must too, or every loop iteration shares one id, `iterations_completed()`
+/// (counted by distinct id) stays at 1 and the loop stalls (noetl/server#633).
+fn command_id(c: &Command, issued_id: i64) -> String {
+    match &c.iterator {
+        Some(it) => format!("{COMPILED_EXECUTION_ID}:{}:{issued_id}:i{}", c.step_name, it.index),
+        None => format!("{COMPILED_EXECUTION_ID}:{}:{issued_id}", c.step_name),
+    }
+}
+
 /// One executed command, for parity tests: what a worker would have been
 /// handed (the step, its tool kind and config, the command's render context),
 /// and what this command returned. Entries are in execution order, one per
@@ -123,7 +147,7 @@ fn drive_inner(
     playbook_json: &str,
     digest: &str,
     input: &Value,
-    mut trace: Option<&mut Vec<Trace>>,
+    trace: Option<&mut Vec<Trace>>,
 ) -> Result<Outcome, String> {
     let pb_value: Value = serde_json::from_str(playbook_json).map_err(|e| e.to_string())?;
     let playbook: Playbook =
@@ -141,32 +165,119 @@ fn drive_inner(
     }
     let path = playbook.metadata.path.clone();
 
-    let mut events = vec![event(
-        1,
-        "playbook_started",
-        None,
-        "STARTED",
-        Some(
-            json!({ "workload": Value::Object(workload), "path": path, "catalog_id": "0", "execution_id": "1" }),
-        ),
-        None,
-    )];
-    let mut next_id = 2i64;
+    let mut run = Run {
+        events: vec![event(
+            1,
+            "playbook_started",
+            None,
+            "STARTED",
+            Some(
+                json!({ "workload": Value::Object(workload.clone()), "path": path, "catalog_id": "0", "execution_id": "1" }),
+            ),
+            None,
+        )],
+        next_id: 2,
+        renderer: TemplateRenderer::new(),
+        steps: BTreeMap::new(),
+        last: Value::Null,
+        commands: 0,
+        trace,
+    };
     let orch = WorkflowOrchestrator::new();
-    let renderer = TemplateRenderer::new();
-    let mut steps = BTreeMap::new();
-    let mut last = Value::Null;
     let mut trigger: Option<String> = None;
-    let mut commands = 0usize;
+
+    // A `loop:` on `start`. orchestrate-core's `dispatch_initial_steps` ignores
+    // it (one plain command, no iterator variables), but the live server never
+    // goes through that for `start`: `generate_initial_commands`
+    // (`src/handlers/execute.rs`) fans the start step out itself. Mirror that
+    // here, in the drive only (the shared core is unchanged): a `step.enter`
+    // carrying `iterations_expected`, then iteration 0 (sequential) or every
+    // iteration (parallel). The core's sequential next-dispatch and iterator
+    // completion take it from there, as they do on the server (noetl/server#633).
+    if let Some(start) = playbook.get_step("start") {
+        if let Some(loop_cfg) = start.r#loop.as_ref() {
+            // The context every later iteration gets from the core (workload
+            // keys at the top level and under `workload`, `steps`, and the
+            // execution metadata), built by the same `build_context`.
+            let state = WorkflowState::from_events(&run.events)
+                .ok_or("step 'start': no events to build a context from")?;
+            let context: HashMap<String, Value> = match state.build_context() {
+                Value::Object(m) => m.into_iter().collect(),
+                _ => HashMap::new(),
+            };
+            // Like the server, `start`'s `loop.in` must render to a JSON array.
+            let items = match run
+                .renderer
+                .render_to_value(loop_cfg.in_expr.as_deref().unwrap_or(""), &context)
+                .map_err(|e| format!("step 'start': {e}"))?
+            {
+                Value::Array(a) => a,
+                other => {
+                    let type_name = match other {
+                        Value::Null => "null",
+                        Value::Bool(_) => "bool",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        _ => "object",
+                    };
+                    return Err(format!(
+                        "start step loop.in must resolve to a JSON array, got: {type_name}"
+                    ));
+                }
+            };
+            let total = items.len();
+            run.events.push(event(
+                run.next_id,
+                "step.enter",
+                Some(start.step.clone()),
+                "ENTERED",
+                None,
+                Some(json!({ "status": "ENTERED", "context": { "iterations_expected": total, "iterator_var": loop_cfg.iterator } })),
+            ));
+            run.next_id += 1;
+            if total == 0 {
+                // An empty iterable is valid: short-circuit it the way the
+                // core does for a mid-workflow loop, with a synthetic
+                // `step.exit` (result `[]`) so `next` still fires.
+                run.events.push(event(
+                    run.next_id,
+                    "step.exit",
+                    Some(start.step.clone()),
+                    "COMPLETED",
+                    None,
+                    Some(Value::Array(vec![])),
+                ));
+                run.next_id += 1;
+            }
+            // Parallel: every item now. Sequential (the default): item 0 only.
+            let dispatch = if loop_cfg.mode() == LoopMode::Parallel { total } else { 1 };
+            let builder = CommandBuilder::new();
+            for (index, item) in items.into_iter().take(dispatch).enumerate() {
+                let iter_meta = IteratorMetadata {
+                    parent_execution_id: COMPILED_EXECUTION_ID,
+                    iterator_step: start.step.clone(),
+                    item_var: loop_cfg.iterator.clone(),
+                    item,
+                    index,
+                    total,
+                };
+                let c = builder
+                    .build_iteration_command(0, COMPILED_EXECUTION_ID, 0, 0, start, &context, iter_meta)
+                    .map_err(|e| e.to_string())?;
+                run.execute(c)?;
+            }
+            trigger = Some(if total == 0 { "step.exit" } else { "command.completed" }.into());
+        }
+    }
 
     for round in 1..=MAX_ROUNDS {
         let r = orch
-            .evaluate(&events, &playbook, trigger.as_deref())
+            .evaluate(&run.events, &playbook, trigger.as_deref())
             .map_err(|e| e.to_string())?;
         let emitted = r.events_to_emit.len();
         for e in r.events_to_emit {
-            events.push(event(
-                next_id,
+            run.events.push(event(
+                run.next_id,
                 &e.event_type,
                 e.node_name,
                 &e.status,
@@ -174,7 +285,7 @@ fn drive_inner(
                 e.result,
             ));
             trigger = Some(e.event_type);
-            next_id += 1;
+            run.next_id += 1;
         }
         if r.should_complete {
             let status = r
@@ -191,10 +302,10 @@ fn drive_inner(
                 status,
                 digest: digest.to_string(),
                 path,
-                steps,
-                result: last,
+                steps: run.steps,
+                result: run.last,
                 rounds: round,
-                commands,
+                commands: run.commands,
             });
         }
         if r.commands.is_empty() {
@@ -206,72 +317,89 @@ fn drive_inner(
             continue;
         }
         for c in r.commands {
-            commands += 1;
-            let ctx: HashMap<String, Value> = c.context.clone().unwrap_or_default();
-            let config = c.tool.config.clone().unwrap_or(Value::Null);
-            if let Some(t) = trace.as_deref_mut() {
-                t.push(Trace {
-                    step: c.step_name.clone(),
-                    kind: c.tool.kind.clone(),
-                    config: config.clone(),
-                    context: ctx.clone(),
-                    result: None,
-                });
-            }
-            let data = match c.tool.kind.as_str() {
-                "noop" => {
-                    let rendered = renderer
-                        .render_value(&config, &ctx)
-                        .map_err(|e| format!("step '{}': {e}", c.step_name))?;
-                    rendered.get("result").cloned().unwrap_or_else(|| {
-                        json!({ "status": "ok", "message": rendered.get("message").cloned().unwrap_or(json!("noop")) })
-                    })
-                }
-                "rhai" => run_rhai(&c.step_name, &c.tool.kind, &config, &ctx)?,
-                // build.rs refused impure playbooks; anything else here is a drive bug.
-                other => {
-                    return Err(format!(
-                        "step '{}': tool kind '{other}' cannot run in a compiled playbook",
-                        c.step_name
-                    ))
-                }
-            };
-            let cid = c.command_id.to_string();
-            let node = Some(c.step_name.clone());
-            events.push(event(
-                next_id,
-                "command.issued",
-                node.clone(),
-                "PENDING",
-                Some(json!({ "command_id": cid })),
-                None,
-            ));
-            events.push(event(
-                next_id + 1,
-                "call.done",
-                node.clone(),
-                "COMPLETED",
-                Some(json!({ "command_id": cid })),
-                Some(json!({ "status": "COMPLETED", "context": { "command_id": cid, "result": { "status": "success", "context": { "data": data } } } })),
-            ));
-            events.push(event(
-                next_id + 2,
-                "command.completed",
-                node,
-                "COMPLETED",
-                Some(json!({ "command_id": cid })),
-                Some(json!({ "status": "success", "context": { "status": "success", "command_id": cid } })),
-            ));
-            next_id += 3;
-            if let Some(t) = trace.as_deref_mut().and_then(|t| t.last_mut()) {
-                t.result = Some(data.clone());
-            }
-            steps.insert(c.step_name.clone(), data.clone());
-            last = data;
+            run.execute(c)?;
         }
         trigger = Some("command.completed".into());
     }
     Err(format!("did not complete within {MAX_ROUNDS} rounds"))
+}
+
+/// The drive's mutable state: the event log it feeds the orchestrator, and
+/// what the commands it ran returned.
+struct Run<'t> {
+    events: Vec<Event>,
+    next_id: i64,
+    renderer: TemplateRenderer,
+    steps: BTreeMap<String, Value>,
+    last: Value,
+    commands: usize,
+    trace: Option<&'t mut Vec<Trace>>,
+}
+
+impl Run<'_> {
+    /// Execute one command in-module and append the events a worker would
+    /// have emitted for it.
+    fn execute(&mut self, c: Command) -> Result<(), String> {
+        self.commands += 1;
+        let ctx: HashMap<String, Value> = c.context.clone().unwrap_or_default();
+        let config = c.tool.config.clone().unwrap_or(Value::Null);
+        if let Some(t) = self.trace.as_deref_mut() {
+            t.push(Trace {
+                step: c.step_name.clone(),
+                kind: c.tool.kind.clone(),
+                config: config.clone(),
+                context: ctx.clone(),
+                result: None,
+            });
+        }
+        let data = match c.tool.kind.as_str() {
+            "noop" => {
+                let rendered = self
+                    .renderer
+                    .render_value(&config, &ctx)
+                    .map_err(|e| format!("step '{}': {e}", c.step_name))?;
+                rendered.get("result").cloned().unwrap_or_else(|| {
+                    json!({ "status": "ok", "message": rendered.get("message").cloned().unwrap_or(json!("noop")) })
+                })
+            }
+            "rhai" => run_rhai(&c.step_name, &c.tool.kind, &config, &ctx)?,
+            // build.rs refused impure playbooks; anything else here is a drive bug.
+            other => {
+                return Err(format!(
+                    "step '{}': tool kind '{other}' cannot run in a compiled playbook",
+                    c.step_name
+                ))
+            }
+        };
+        // Not `c.command_id`: orchestrate-core leaves the placeholder 0 there.
+        let id = self.next_id;
+        let cid = command_id(&c, id);
+        let node = c.step_name.as_str();
+        self.events.push(command_event(id, "command.issued", node, "PENDING", &cid, None));
+        self.events.push(command_event(
+            id + 1,
+            "call.done",
+            node,
+            "COMPLETED",
+            &cid,
+            Some(json!({ "status": "COMPLETED", "context": { "command_id": cid, "result": { "status": "success", "context": { "data": data } } } })),
+        ));
+        self.events.push(command_event(
+            id + 2,
+            "command.completed",
+            node,
+            "COMPLETED",
+            &cid,
+            Some(json!({ "status": "success", "context": { "status": "success", "command_id": cid } })),
+        ));
+        self.next_id += 3;
+        if let Some(t) = self.trace.as_deref_mut().and_then(|t| t.last_mut()) {
+            t.result = Some(data.clone());
+        }
+        self.steps.insert(c.step_name.clone(), data.clone());
+        self.last = data;
+        Ok(())
+    }
 }
 
 /// The variables a worker's rhai tool puts in a step's scope, before
