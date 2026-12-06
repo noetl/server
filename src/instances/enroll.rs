@@ -865,6 +865,11 @@ impl EnrollStore for PgEnroll {
         // cancel the query. Each statement still takes its own snapshot (READ COMMITTED) and
         // sees the first DELETE's own changes, as when they ran separately; `now()` is now
         // the transaction's start for the tombstone age, a few ms earlier (more conservative).
+        //
+        // All or nothing: if the tombstone DELETE times out on its row lock (or any statement
+        // or the commit fails), the transaction rolls back and the dead-token DELETE before
+        // it is undone too. Nothing is lost: the next sweep's GC, or the next mint (which
+        // clears dead tokens in its own transaction), redoes both.
         let what = "collecting enrollment rows";
         let db = |e: sqlx::Error| pg_err(what, e, self.lock_timeout);
         let mut tx = self.begin_bounded(what).await?;

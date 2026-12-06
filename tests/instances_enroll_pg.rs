@@ -73,9 +73,13 @@ async fn drop_tables(pool: &sqlx::PgPool) {
         .unwrap();
 }
 
+/// Rows of `noetl.{table}` matching `filter`. Every caller scopes `filter` to the token
+/// hashes or instance ids its own test wrote, never the whole table, so leftover rows (or
+/// another test writing the same tables) cannot shift the counts.
 async fn count(pool: &sqlx::PgPool, table: &str, filter: &str) -> i64 {
+    assert_ne!(filter.trim(), "true", "scope the count to this test's rows");
     let (n,): (i64,) = sqlx::query_as(&format!(
-        "SELECT count(*) FROM noetl.{table} WHERE {filter}"
+        "SELECT count(*) FROM noetl.{table} WHERE ({filter})"
     ))
     .fetch_one(pool)
     .await
@@ -170,7 +174,10 @@ async fn pg_enroll_sql_paths() {
             .unwrap_err(),
         enroll::TOO_MANY_TOKENS
     );
-    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 3);
+    assert_eq!(
+        count(&pool, "instance_enroll_tokens", "token_sha256 LIKE 'cap-%'").await,
+        3
+    );
     assert_eq!(
         capped.spend("cap-1", now).await.unwrap().map(|t| t.label),
         Some("c".to_string())
@@ -187,10 +194,14 @@ async fn pg_enroll_sql_paths() {
         .save_token("cap-5", "c", now + 60_000, 1, now + 60_000)
         .await
         .expect("expired tokens free theirs");
-    sqlx::query("DELETE FROM noetl.instance_enroll_tokens")
+    sqlx::query("DELETE FROM noetl.instance_enroll_tokens WHERE token_sha256 LIKE 'cap-%'")
         .execute(&pool)
         .await
         .unwrap();
+
+    // Counts below are scoped to the tokens and tombstones this test writes from here on.
+    const MINE: &str = "token_sha256 IN ('one-use', 'two-use', 'short', 'live', 'live-2')";
+    const TOMBSTONES: &str = "instance_id IN ('ni-a', 'ni-unknown') AND deleted_at IS NOT NULL";
 
     // Single use under concurrency: one winner for a one-use token, two for a two-use one.
     store
@@ -264,7 +275,7 @@ async fn pg_enroll_sql_paths() {
     );
     // GC: young tombstones stay; every dead token goes (here `short`, expired by then), the
     // live one stays.
-    let dead_at = |t: i64| format!("uses_left <= 0 OR expires_ms <= {t}");
+    let dead_at = |t: i64| format!("({MINE}) AND (uses_left <= 0 OR expires_ms <= {t})");
     let dead = count(&pool, "instance_enroll_tokens", &dead_at(now + 5_000)).await;
     assert_eq!(dead, 1, "`short`, expired at now + 5 s");
     assert_eq!(
@@ -280,15 +291,12 @@ async fn pg_enroll_sql_paths() {
         0,
         "no dead token is left"
     );
-    assert_eq!(
-        count(&pool, "instance_enrolled", "deleted_at IS NOT NULL").await,
-        2
-    );
+    assert_eq!(count(&pool, "instance_enrolled", TOMBSTONES).await, 2);
     assert_eq!(
         count(&pool, "instance_enroll_tokens", "token_sha256 = 'live'").await,
         1
     );
-    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
+    assert_eq!(count(&pool, "instance_enroll_tokens", MINE).await, 1);
     assert!(store.spend("live", now).await.unwrap().is_some());
     store
         .save_token("live-2", "l", now + 600_000, 1, now)
@@ -307,15 +315,9 @@ async fn pg_enroll_sql_paths() {
         1,
         "one tombstone (bounded); the spent `live` token was already cleared by the `live-2` mint"
     );
-    assert_eq!(
-        count(&pool, "instance_enrolled", "deleted_at IS NOT NULL").await,
-        1
-    );
+    assert_eq!(count(&pool, "instance_enrolled", TOMBSTONES).await, 1);
     assert_eq!(store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap(), 1);
-    assert_eq!(
-        count(&pool, "instance_enrolled", "deleted_at IS NOT NULL").await,
-        0
-    );
+    assert_eq!(count(&pool, "instance_enrolled", TOMBSTONES).await, 0);
     assert_eq!(store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap(), 0);
     assert_eq!(ids(&store.list().await.unwrap()), vec!["ni-old", "ni-b"]);
     assert!(store.spend("live-2", now).await.unwrap().is_some());
@@ -459,10 +461,18 @@ async fn pg_token_cap_is_exact_under_concurrency() {
         }
     }
     assert_eq!(ok, 3, "exactly the cap");
-    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 3);
+    assert_eq!(
+        count(
+            &pool,
+            "instance_enroll_tokens",
+            "token_sha256 LIKE 'race-%'"
+        )
+        .await,
+        3
+    );
 
     // Full of expired tokens: the mint clears them first and succeeds.
-    sqlx::query("DELETE FROM noetl.instance_enroll_tokens")
+    sqlx::query("DELETE FROM noetl.instance_enroll_tokens WHERE token_sha256 LIKE 'race-%'")
         .execute(&pool)
         .await
         .unwrap();
@@ -480,7 +490,16 @@ async fn pg_token_cap_is_exact_under_concurrency() {
         .save_token("fresh", "f", now + 60_000, 1, now)
         .await
         .expect("dead rows are cleared before the count");
-    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
+    assert_eq!(
+        count(
+            &pool,
+            "instance_enroll_tokens",
+            "token_sha256 LIKE 'race-%' OR token_sha256 LIKE 'dead-%' OR token_sha256 = 'fresh'"
+        )
+        .await,
+        1,
+        "only `fresh`: the dead rows were cleared"
+    );
 
     drop_tables(&pool).await;
 }
@@ -875,7 +894,17 @@ async fn pg_mint_lock_timeout_does_not_drain_the_pool() {
         .save_token("after-release", "r", far, 1, now)
         .await
         .expect("the pool recovered");
-    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
+    assert_eq!(
+        count(
+            &pool,
+            "instance_enroll_tokens",
+            "token_sha256 LIKE 'stuck-%' OR token_sha256 LIKE 'dropped-%' \
+             OR token_sha256 IN ('after-drop', 'after-release')"
+        )
+        .await,
+        1,
+        "only `after-release` was stored"
+    );
 
     small.close().await;
     drop_tables(&pool).await;
@@ -965,7 +994,7 @@ async fn pg_gc_lock_timeout_does_not_drain_the_pool() {
     .unwrap_err();
     assert!(e.contains("timed out"), "{e}");
     assert_eq!(
-        count(&pool, "instance_enroll_tokens", "true").await,
+        count(&pool, "instance_enroll_tokens", "token_sha256 = 'dead'").await,
         1,
         "nothing was deleted while the row was held"
     );
@@ -984,7 +1013,16 @@ async fn pg_gc_lock_timeout_does_not_drain_the_pool() {
         .save_token("after-release", "r", exp, 1, now)
         .await
         .expect("minting works on the same pool");
-    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
+    assert_eq!(
+        count(
+            &pool,
+            "instance_enroll_tokens",
+            "token_sha256 IN ('dead', 'after-release')"
+        )
+        .await,
+        1,
+        "the dead token is gone, the new one stored"
+    );
 
     small.close().await;
     drop_tables(&pool).await;
