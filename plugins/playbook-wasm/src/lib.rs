@@ -87,13 +87,18 @@ fn event(
 }
 
 /// One executed command, for parity tests: what a worker would have been
-/// handed (the step, its tool kind and config, the command's render context).
+/// handed (the step, its tool kind and config, the command's render context),
+/// and what this command returned. Entries are in execution order, one per
+/// command, so a looped or revisited step has one entry per run.
 #[derive(Debug, Clone, Serialize)]
 pub struct Trace {
     pub step: String,
     pub kind: String,
     pub config: Value,
     pub context: HashMap<String, Value>,
+    /// This command's result (`Some` once it succeeded; a failing command
+    /// keeps `None` and is the last entry).
+    pub result: Option<Value>,
 }
 
 /// Drive `playbook_json` to completion with `input` as the workload override.
@@ -210,6 +215,7 @@ fn drive_inner(
                     kind: c.tool.kind.clone(),
                     config: config.clone(),
                     context: ctx.clone(),
+                    result: None,
                 });
             }
             let data = match c.tool.kind.as_str() {
@@ -257,6 +263,9 @@ fn drive_inner(
                 Some(json!({ "status": "success", "context": { "status": "success", "command_id": cid } })),
             ));
             next_id += 3;
+            if let Some(t) = trace.as_deref_mut().and_then(|t| t.last_mut()) {
+                t.result = Some(data.clone());
+            }
             steps.insert(c.step_name.clone(), data.clone());
             last = data;
         }
@@ -493,6 +502,22 @@ mod tests {
         assert_eq!(out.steps["scale"]["scaled"], json!(50), "{out:?}");
         assert_eq!(out.result["answer"], json!(50), "{out:?}");
         assert_eq!(out.commands, 3);
+    }
+
+    /// One trace entry per command, in order, each with its own result; a
+    /// failing command is the last entry, with no result.
+    #[test]
+    fn the_trace_records_each_commands_result() {
+        let (out, trace) = drive_traced(PLAYBOOK_JSON, PLAYBOOK_DIGEST, &json!({})).unwrap();
+        assert_eq!(trace.len(), out.commands);
+        for t in &trace {
+            assert_eq!(t.result.as_ref(), Some(&out.steps[&t.step]), "{t:?}");
+        }
+        assert_eq!(trace.last().unwrap().result.as_ref(), Some(&out.result));
+        let pb = r#"{"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{"name":"e","path":"e"},"workflow":[{"step":"start","tool":{"kind":"rhai","code":"throw \"no\""}}]}"#;
+        let mut trace = Vec::new();
+        drive_trace_into(pb, "sha256:x", &json!({}), &mut trace).unwrap_err();
+        assert_eq!((trace.len(), trace[0].result.as_ref()), (1, None));
     }
 
     #[test]

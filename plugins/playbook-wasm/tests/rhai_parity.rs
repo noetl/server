@@ -18,13 +18,15 @@ fn compiled(path: &str) -> (String, String) {
 }
 
 /// Run every rhai command of `playbook` (with `workload`) through RhaiTool and
-/// compare it with the compiled step result.
+/// compare it, byte for byte, with that same command's compiled result. Per
+/// command, in execution order (`Trace::result`), not per step: a looped or
+/// revisited step is checked on every run, not just its last.
 pub fn assert_parity(playbook: &str, workload: Value) -> usize {
     let (pb, d) = compiled(playbook);
-    let (out, trace) = drive_traced(&pb, &d, &json!({ "workload": workload })).unwrap();
+    let (_, trace) = drive_traced(&pb, &d, &json!({ "workload": workload })).unwrap();
     let tool = noetl_tools::tools::RhaiTool::new();
     let mut n = 0;
-    for t in trace.iter().filter(|t| t.kind == "rhai") {
+    for (i, t) in trace.iter().enumerate().filter(|(_, t)| t.kind == "rhai") {
         let code = t.config["code"].as_str().unwrap();
         let args: HashMap<String, String> = t
             .config
@@ -44,11 +46,14 @@ pub fn assert_parity(playbook: &str, workload: Value) -> usize {
             .unwrap()
             .data
             .unwrap();
-        let mine = &out.steps[&t.step];
+        let mine = t
+            .result
+            .as_ref()
+            .unwrap_or_else(|| panic!("command {i} (step {}) has no result", t.step));
         assert_eq!(
             serde_json::to_vec(&worker).unwrap(),
             serde_json::to_vec(mine).unwrap(),
-            "step {}",
+            "command {i}, step {}",
             t.step
         );
         n += 1;
