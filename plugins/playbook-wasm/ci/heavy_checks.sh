@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # The heavy checks for plugins/playbook-wasm: native tests (incl. worker parity
 # against noetl-tools' RhaiTool, which pulls arrow/async-nats/axum/wasmtime) and
-# ci/hot_reload.sh (several release wasm32 builds, zero-import check, hot reload).
+# ci/hot_reload.sh (several release wasm32 builds, zero-import check, hot reload),
+# plus plugins/orchestrate (the system/orchestrate plug-in): a release wasm32
+# build that must have zero imports. noetl-rhai-pure 0.1.1 puts rhai in its graph
+# via orchestrate-core; without rhai's `no_time` on wasm32 the module would import
+# wasm-bindgen (web-time), which the worker host cannot satisfy.
 #
 # They run on the AMD box (MS-A2), NOT on GitHub Actions: AGENTS.md "Build
 # placement" limits Actions to lightweight checks (fmt, clippy, tests on PRs).
@@ -40,4 +44,12 @@ cd "$(dirname "$0")/.."
 start=$(date +%s)
 cargo test --all-targets --locked
 ci/hot_reload.sh
+# Built from THIS directory (--manifest-path) so rustup uses this crate's
+# rust-toolchain.toml, the one that provisions wasm32. Output goes to
+# $CARGO_TARGET_DIR if set (relative = relative to this directory, as for the
+# builds above), else plugins/orchestrate/target.
+cargo build --release --target wasm32-unknown-unknown --locked --manifest-path ../orchestrate/Cargo.toml
+orch_wasm="${CARGO_TARGET_DIR:-../orchestrate/target}/wasm32-unknown-unknown/release/noetl_orchestrate_plugin.wasm"
+python3 ci/wasm_imports.py --none "$orch_wasm" >/dev/null
+echo "plugins/orchestrate wasm32: zero imports ($(wc -c < "$orch_wasm" | tr -d ' ') bytes)"
 echo "playbook-wasm heavy checks: PASS ($(( $(date +%s) - start ))s, $(uname -m), rustc $(rustc --version | cut -d' ' -f2))"

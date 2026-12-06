@@ -768,6 +768,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "noetl-orchestrate-core",
+ "rhai",
  "serde",
  "serde_json",
  "serde_yaml",
