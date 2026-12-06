@@ -218,6 +218,24 @@ pub async fn mint(
     uses: Option<i64>,
     now_ms: i64,
 ) -> Result<Minted, String> {
+    plan_mint(label, ttl_secs, uses, now_ms)?.save(store).await
+}
+
+/// A validated, not yet stored token ([`plan_mint`]).
+pub struct MintPlan {
+    minted: Minted,
+    now_ms: i64,
+}
+
+/// Validate a mint request and draw the token, without touching the store. `Err` is bad
+/// input only (label, ttl, uses), so callers can answer it as a client error and keep
+/// store failures ([`MintPlan::save`]) apart.
+pub fn plan_mint(
+    label: &str,
+    ttl_secs: Option<i64>,
+    uses: Option<i64>,
+    now_ms: i64,
+) -> Result<MintPlan, String> {
     let label = label.trim();
     if label.is_empty() || label.len() > MAX_LABEL {
         return Err(format!("label must be 1..={MAX_LABEL} characters"));
@@ -230,17 +248,33 @@ pub async fn mint(
     if !(1..=MAX_USES).contains(&uses) {
         return Err(format!("uses must be 1..={MAX_USES}"));
     }
-    let token = new_token();
-    let expires_ms = now_ms + ttl * 1000;
-    store
-        .save_token(&token_hash(&token), label, expires_ms, uses, now_ms)
-        .await?;
-    Ok(Minted {
-        token,
-        label: label.to_string(),
-        expires_ms,
-        uses,
+    Ok(MintPlan {
+        minted: Minted {
+            token: new_token(),
+            label: label.to_string(),
+            expires_ms: now_ms + ttl * 1000,
+            uses,
+        },
+        now_ms,
     })
+}
+
+impl MintPlan {
+    /// Store the token's hash. `Err(TOO_MANY_TOKENS)` at the cap; any other `Err` is a
+    /// store failure.
+    pub async fn save(self, store: &dyn EnrollStore) -> Result<Minted, String> {
+        let m = &self.minted;
+        store
+            .save_token(
+                &token_hash(&m.token),
+                &m.label,
+                m.expires_ms,
+                m.uses,
+                self.now_ms,
+            )
+            .await?;
+        Ok(self.minted)
+    }
 }
 
 struct Token {
@@ -841,6 +875,27 @@ mod tests {
             .is_err());
         assert!(mint(&s, "x", None, Some(0), 0).await.is_err());
         assert!(mint(&s, "x", None, Some(MAX_USES + 1), 0).await.is_err());
+        assert_eq!(s.token_count(), 0, "bad input never reaches the store");
+    }
+
+    /// `plan_mint` is validation only: bad input fails before any store exists, and a good
+    /// plan is stored by `save` exactly as `mint` would.
+    #[tokio::test]
+    async fn plan_mint_validates_without_a_store() {
+        assert!(plan_mint(" ", None, None, 0).is_err());
+        assert!(plan_mint("x", Some(59), None, 0).is_err());
+        assert!(plan_mint("x", None, Some(MAX_USES + 1), 0).is_err());
+        let s = MemEnroll::default();
+        let m = plan_mint(" edge ", Some(60), Some(2), 1_000)
+            .unwrap()
+            .save(&s)
+            .await
+            .unwrap();
+        assert_eq!(
+            (m.label.as_str(), m.expires_ms, m.uses),
+            ("edge", 61_000, 2)
+        );
+        assert_eq!(s.token_count(), 1);
     }
 
     #[tokio::test]

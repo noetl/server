@@ -1546,6 +1546,13 @@ fn enroll_startup_failed(why: &str) -> ! {
 
 /// `POST /api/runtime/instances/enrollments` (operator token, [`operator_token`]): mint a
 /// token.
+///
+/// - 201: minted and stored.
+/// - 400: bad input (label, `ttl_secs`, `uses`).
+/// - 429: at the outstanding-token cap.
+/// - 503: the store failed or did not answer within [`InstanceState::store_timeout`] (the
+///   Postgres store serializes mints on an advisory lock, so this bound keeps a stuck lock
+///   from holding requests and pool connections forever).
 async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> Response {
     let Some(book) = s.enrollments.clone() else {
         return error(
@@ -1553,7 +1560,14 @@ async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> 
             "enrollment is off here (NOETL_INSTANCE_TRUST is not `enroll`)",
         );
     };
-    match enroll::mint(book.as_ref(), &b.label, b.ttl_secs, b.uses, s.now()).await {
+    let plan = match enroll::plan_mint(&b.label, b.ttl_secs, b.uses, s.now()) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    match s
+        .timed("storing an enrollment token", plan.save(book.as_ref()))
+        .await
+    {
         Ok(m) => {
             tracing::info!(label = %m.label, uses = m.uses, expires_ms = m.expires_ms, "enrollment token minted");
             (StatusCode::CREATED, Json(json!(m))).into_response()
@@ -1565,7 +1579,13 @@ async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> 
                 enroll::MAX_OUTSTANDING_TOKENS
             ),
         ),
-        Err(e) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => {
+            tracing::warn!(error = %e, "enrollment token not minted: store failed");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the enrollment token could not be stored ({e}); try again"),
+            )
+        }
     }
 }
 
