@@ -630,66 +630,12 @@ impl PeerRuntime {
     }
 
     pub(crate) fn peer_endpoint(&self, instance: &str) -> AppResult<(String, String)> {
-        let reg = self
-            .instances
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let now = crate::instances::now_ms();
-        let rec = reg
-            .get(instance)
-            .filter(|_| reg.is_live(instance, now))
-            .ok_or_else(|| {
-                AppError::NotFound(format!(
-                    "peer {instance} is not registered here (or its lease lapsed)"
-                ))
-            })?;
-        let endpoint =
-            rec.capabilities.endpoint.clone().ok_or_else(|| {
-                AppError::NotFound(format!("peer {instance} advertises no endpoint"))
-            })?;
-        let audience = rec
-            .capabilities
-            .labels
-            .get(AUDIENCE_LABEL)
-            .cloned()
-            .unwrap_or_else(|| "noetl".into());
-        Ok((endpoint.trim_end_matches('/').to_string(), audience))
+        peer_endpoint_in(&self.instances, instance)
     }
 
     /// Live distributed peers with an advert, freshest first, with their blooms.
     fn candidates(&self) -> Vec<(String, String, String, CatalogAdvert)> {
-        let reg = self
-            .instances
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let q = Query {
-            runtime_kind: Some(RuntimeKind::Distributed),
-            ..Default::default()
-        };
-        reg.query(&q, crate::instances::now_ms())
-            .into_iter()
-            .filter(|f| f.live)
-            .filter_map(|f| {
-                let c = &f.record.capabilities;
-                let advert = c.catalog.clone()?;
-                let endpoint = c.endpoint.clone()?;
-                let audience = c
-                    .labels
-                    .get(AUDIENCE_LABEL)
-                    .cloned()
-                    .unwrap_or_else(|| "noetl".into());
-                (f.record.instance_id != self.key.id()).then(|| {
-                    (
-                        f.record.instance_id.clone(),
-                        endpoint.trim_end_matches('/').to_string(),
-                        audience,
-                        advert,
-                    )
-                })
-            })
-            .collect()
+        candidates_in(&self.instances, self.key.id())
     }
 
     async fn probe(&self, r: &PlaybookRef) -> AppResult<Located> {
@@ -1025,6 +971,80 @@ pub fn object_store_for(
         other => return Err(bad(format!("'{other}://' is not an object store"))),
     };
     Ok((store, object_store::path::Path::from(key)))
+}
+
+/// `(endpoint, audience)` of a live, **trusted** registration of `instance`. Trust is the
+/// gate's ([`InstanceState::admits`]): an enrolled peer whose enrolled set has gone stale (or
+/// that was revoked and not yet swept) gets no catalog traffic, though its registration is
+/// kept until its lease lapses.
+pub(crate) fn peer_endpoint_in(
+    instances: &InstanceState,
+    instance: &str,
+) -> AppResult<(String, String)> {
+    let now = instances.now();
+    if !instances.gate.is_trusted(instance, now) {
+        return Err(AppError::NotFound(format!(
+            "peer {instance} is not trusted here (revoked, or the enrolled set is stale)"
+        )));
+    }
+    let reg = instances.registry.lock().unwrap_or_else(|p| p.into_inner());
+    let rec = reg
+        .get(instance)
+        .filter(|_| reg.is_live(instance, now))
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "peer {instance} is not registered here (or its lease lapsed)"
+            ))
+        })?;
+    let endpoint = rec
+        .capabilities
+        .endpoint
+        .clone()
+        .ok_or_else(|| AppError::NotFound(format!("peer {instance} advertises no endpoint")))?;
+    let audience = rec
+        .capabilities
+        .labels
+        .get(AUDIENCE_LABEL)
+        .cloned()
+        .unwrap_or_else(|| "noetl".into());
+    Ok((endpoint.trim_end_matches('/').to_string(), audience))
+}
+
+/// Live, trusted distributed peers other than `self_id` with an advert and an endpoint,
+/// freshest first: `(id, endpoint, audience, advert)`. Untrusted ids are left out as in
+/// [`peer_endpoint_in`].
+pub(crate) fn candidates_in(
+    instances: &InstanceState,
+    self_id: &str,
+) -> Vec<(String, String, String, CatalogAdvert)> {
+    let now = instances.now();
+    let reg = instances.registry.lock().unwrap_or_else(|p| p.into_inner());
+    let q = Query {
+        runtime_kind: Some(RuntimeKind::Distributed),
+        ..Default::default()
+    };
+    reg.query(&q, now)
+        .into_iter()
+        .filter(|f| f.live)
+        .filter(|f| f.record.instance_id != self_id)
+        .filter(|f| instances.gate.is_trusted(&f.record.instance_id, now))
+        .filter_map(|f| {
+            let c = &f.record.capabilities;
+            let advert = c.catalog.clone()?;
+            let endpoint = c.endpoint.clone()?;
+            let audience = c
+                .labels
+                .get(AUDIENCE_LABEL)
+                .cloned()
+                .unwrap_or_else(|| "noetl".into());
+            Some((
+                f.record.instance_id.clone(),
+                endpoint.trim_end_matches('/').to_string(),
+                audience,
+                advert,
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]

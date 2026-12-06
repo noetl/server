@@ -53,6 +53,11 @@ pub mod registry;
 pub mod store;
 pub mod tasks;
 
+#[cfg(test)]
+mod enroll_race_tests;
+#[cfg(test)]
+mod trust_filter_tests;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -202,13 +207,13 @@ pub struct InstanceState {
     /// ids are trusted only within `ms` of the last successful read of the set. `None`
     /// (one process, memory) never goes stale.
     pub enroll_stale_ms: Option<i64>,
-    /// Test hook, for tests only: it must stay `None` in production. When set, every
-    /// acquisition of the enroll lock sends `(site, contended)`: `contended` is `true` when
-    /// the first poll of the lock future returned `Pending` (the caller is already queued
-    /// behind the holder; sent before it waits), `false` when the lock was taken at once.
-    /// Lets integration tests prove an enroll waited on a revoke without sleeping.
-    #[doc(hidden)]
-    pub enroll_lock_probe: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, bool)>>,
+    /// Test hook (unit tests only; not in a production build). When set, every acquisition
+    /// of the enroll lock sends `(site, contended)`: `contended` is `true` when the first
+    /// poll of the lock future returned `Pending` (the caller is already queued behind the
+    /// holder; sent before it waits), `false` when the lock was taken at once. Lets a test
+    /// prove an enroll waited on a revoke without sleeping.
+    #[cfg(test)]
+    enroll_lock_probe: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, bool)>>,
 }
 
 impl InstanceState {
@@ -239,11 +244,29 @@ impl InstanceState {
             unconfirmed_revokes: Arc::default(),
             admin_token: None,
             enroll_stale_ms: None,
+            #[cfg(test)]
             enroll_lock_probe: None,
         }
     }
 
-    /// Take the enroll lock. `site` names the caller for [`InstanceState::enroll_lock_probe`].
+    /// Is `id` trusted right now: statically (allowlist or `open`), or enrolled while the
+    /// enrolled set is fresh? Every reader of the registry that lists an instance or picks
+    /// one to talk to filters by this, so a registration outliving its trust (a stale
+    /// enrolled set, or a revoke not yet swept) is neither discoverable nor contacted.
+    /// The registration itself is kept: once the set is read again the id is visible again
+    /// without re-registering.
+    pub fn admits(&self, id: &str) -> bool {
+        self.gate.is_trusted(id, self.now())
+    }
+
+    /// Take the enroll lock. `site` names the caller for the unit-test probe.
+    #[cfg(not(test))]
+    async fn lock_enroll(&self, _site: &'static str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.enroll_lock.clone().lock_owned().await
+    }
+
+    /// Take the enroll lock, reporting `(site, contended)` to the probe when one is set.
+    #[cfg(test)]
     async fn lock_enroll(&self, site: &'static str) -> tokio::sync::OwnedMutexGuard<()> {
         let fut = self.enroll_lock.clone().lock_owned();
         let Some(probe) = &self.enroll_lock_probe else {
@@ -356,7 +379,7 @@ impl InstanceState {
     /// `(endpoint, push bearer)` of `to` when it holds a live `reach: push` registration.
     fn push_target(&self, to: &str) -> Option<(String, String)> {
         let r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
-        if !r.is_live(to, self.now()) {
+        if !r.is_live(to, self.now()) || !self.admits(to) {
             return None;
         }
         let rec = r.get(to)?;
@@ -736,7 +759,8 @@ impl InstanceState {
         s
     }
 
-    fn now(&self) -> i64 {
+    /// The state's clock (ms); [`now_ms`] in production.
+    pub fn now(&self) -> i64 {
         (self.clock)()
     }
 
@@ -1277,7 +1301,7 @@ fn register_admitted(s: &InstanceState, a: Admitted) -> Response {
             .capabilities
             .known_peers
             .iter()
-            .filter(|p| r.is_live(p, now))
+            .filter(|p| r.is_live(p, now) && s.gate.is_trusted(p, now))
             .cloned()
             .collect();
         (outcome, rec, live, r.ttl_ms)
@@ -1321,12 +1345,19 @@ async fn deregister(State(s): State<InstanceState>, Json(env): Json<SignedEnvelo
     Json(json!({"instance_id": a.instance_id, "deregistered": gone})).into_response()
 }
 
+/// Registrations matching `q` whose id is trusted now (see [`InstanceState::admits`]): an
+/// enrolled id drops out while the enrolled set is stale or after a revoke, and comes back
+/// with the next successful read of the set.
 fn discovery(s: &InstanceState, q: &Query) -> Value {
-    let found = s
+    let now = s.now();
+    let found: Vec<_> = s
         .registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .query(q, s.now());
+        .query(q, now)
+        .into_iter()
+        .filter(|f| s.gate.is_trusted(&f.record.instance_id, now))
+        .collect();
     crate::metrics::record_instance("discover");
     json!({"count": found.len(), "instances": found})
 }
@@ -1426,11 +1457,12 @@ async fn submit(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
                 q.include_stale = false;
                 q.accepts_tasks = Some(true);
                 q.playbook = Some(b.playbook.path.clone());
-                match r
-                    .query(&q, now)
-                    .into_iter()
-                    .find(|f| f.record.instance_id != a.instance_id)
-                {
+                // Only trusted targets: an untrusted match (stale enrolled set, revoke not
+                // yet swept) is passed over for the next one rather than refused below.
+                match r.query(&q, now).into_iter().find(|f| {
+                    f.record.instance_id != a.instance_id
+                        && s.gate.is_trusted(&f.record.instance_id, now)
+                }) {
                     Some(f) => f.record.instance_id,
                     None => {
                         return refused(
