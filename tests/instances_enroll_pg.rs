@@ -17,7 +17,9 @@
 //! revocation tombstones (including a bare one, and that no enrollment writes over one),
 //! GC (bounded), and two `InstanceState`s sharing the tables: reconcile, revoke through the
 //! route, and enrollments racing revocations. Also: the cap is exact under concurrent mints,
-//! a revocation beats every token minted before it (and a second revoke moves it forward).
+//! a revocation beats every token minted before it (and a second revoke moves it forward),
+//! a tombstone is not collected while an older token row is unspent, and GC racing a
+//! revoke that refreshes a tombstone does not delete it.
 //! The tests share the tables and serialize on `PG_LOCK`.
 
 use std::sync::Arc;
@@ -245,18 +247,43 @@ async fn pg_enroll_sql_paths() {
     assert!(tombstoned(&pool, "ni-unknown").await);
     assert_eq!(ids(&store.list().await.unwrap()), vec!["ni-old", "ni-b"]);
 
-    // GC: young tombstones stay; spent and expired tokens go, the live one stays.
+    // Each mint clears dead tokens in its own transaction: the spent `one-use` and
+    // `two-use` went when `short` was minted.
+    assert_eq!(
+        count(
+            &pool,
+            "instance_enroll_tokens",
+            "token_sha256 IN ('one-use', 'two-use')"
+        )
+        .await,
+        0,
+        "spent tokens cleared by a later mint"
+    );
+    // GC: young tombstones stay; every dead token goes (here `short`, expired by then), the
+    // live one stays.
+    let dead_at = |t: i64| format!("uses_left <= 0 OR expires_ms <= {t}");
+    let dead = count(&pool, "instance_enroll_tokens", &dead_at(now + 5_000)).await;
+    assert_eq!(dead, 1, "`short`, expired at now + 5 s");
     assert_eq!(
         store
             .gc(enroll::REVOKE_GC_MS, now + 5_000, 500)
             .await
             .unwrap(),
-        3,
-        "one-use, two-use (spent) and short (expired)"
+        dead as u64,
+        "exactly the dead tokens, no tombstone"
+    );
+    assert_eq!(
+        count(&pool, "instance_enroll_tokens", &dead_at(now + 5_000)).await,
+        0,
+        "no dead token is left"
     );
     assert_eq!(
         count(&pool, "instance_enrolled", "deleted_at IS NOT NULL").await,
         2
+    );
+    assert_eq!(
+        count(&pool, "instance_enroll_tokens", "token_sha256 = 'live'").await,
+        1
     );
     assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
     assert!(store.spend("live", now).await.unwrap().is_some());
@@ -446,6 +473,149 @@ async fn pg_token_cap_is_exact_under_concurrency() {
         .await
         .expect("dead rows are cleared before the count");
     assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
+
+    drop_tables(&pool).await;
+}
+
+/// Tombstone GC does not depend on clocks: a tombstone older than `REVOKE_GC_MS` stays while
+/// a token row issued at or before it is unspent, and goes once that token is spent (or
+/// expired, in the same pass). A token issued after it does not hold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_tombstone_waits_for_older_unspent_tokens() {
+    let _serial = PG_LOCK.lock().await;
+    let Some(pool) = pool().await else {
+        eprintln!("NOETL_TEST_PG_URL unset: skipped");
+        return;
+    };
+    let now = now_ms();
+    let store = PgEnroll::new(pool.clone()).await.unwrap();
+    let far = now + 30 * 24 * 60 * 60 * 1000;
+    let (k, j) = (
+        "ni-00000000000000000000000000000d01",
+        "ni-00000000000000000000000000000d02",
+    );
+    assert!(!store.revoke(k, now).await.unwrap());
+    assert!(!store.revoke(j, now).await.unwrap());
+    // Both tombstones 8 days old (past the window); `older` issued 9 days ago and unspent,
+    // valid by the app clock (`far`), so it could still be redeemed. `newer` was issued
+    // after the revocations; `stale` was issued before them and has expired (app clock).
+    sqlx::query("UPDATE noetl.instance_enrolled SET deleted_at = now() - interval '8 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store.save_token("older", "o", far, 2, now).await.unwrap();
+    store.save_token("newer", "n", far, 1, now).await.unwrap();
+    sqlx::query("UPDATE noetl.instance_enroll_tokens SET created_at = now() - interval '9 days' WHERE token_sha256 = 'older'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap(),
+        0,
+        "an older token that could still be spent holds both tombstones"
+    );
+    assert!(tombstoned(&pool, k).await && tombstoned(&pool, j).await);
+
+    // One use spent, one left: still held.
+    assert!(store.spend("older", now).await.unwrap().is_some());
+    assert_eq!(store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap(), 0);
+    assert!(tombstoned(&pool, k).await);
+    // The last use: the token row is dead, and GC takes it and both tombstones (bounded).
+    assert!(store.spend("older", now).await.unwrap().is_some());
+    assert_eq!(
+        store.gc(enroll::REVOKE_GC_MS, now, 1).await.unwrap(),
+        2,
+        "the spent token and one tombstone"
+    );
+    assert_eq!(store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap(), 1);
+    assert!(!tombstoned(&pool, k).await && !tombstoned(&pool, j).await);
+    assert_eq!(
+        count(&pool, "instance_enroll_tokens", "token_sha256 = 'newer'").await,
+        1,
+        "the live, newer token stays"
+    );
+
+    // Expiry (app clock) releases a tombstone too, in the same pass as the token goes.
+    assert!(!store.revoke(k, now).await.unwrap());
+    sqlx::query("UPDATE noetl.instance_enrolled SET deleted_at = now() - interval '8 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO noetl.instance_enroll_tokens (token_sha256, label, expires_ms, uses_left, created_at) VALUES ('stale', 's', $1, 1, now() - interval '9 days')",
+    )
+    .bind(now + 1_000)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(store.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap(), 0);
+    assert!(tombstoned(&pool, k).await);
+    assert_eq!(
+        store
+            .gc(enroll::REVOKE_GC_MS, now + 1_000, 500)
+            .await
+            .unwrap(),
+        2,
+        "the expired token, then the tombstone it held"
+    );
+    assert!(!tombstoned(&pool, k).await);
+
+    drop_tables(&pool).await;
+}
+
+/// GC racing a revoke that moves an old tombstone forward: the GC's subquery picked the row
+/// from its snapshot, but the DELETE re-checks the age on the newest row version, so the
+/// refreshed tombstone survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_gc_does_not_delete_a_tombstone_a_revoke_just_refreshed() {
+    let _serial = PG_LOCK.lock().await;
+    let Some(pool) = pool().await else {
+        eprintln!("NOETL_TEST_PG_URL unset: skipped");
+        return;
+    };
+    let now = now_ms();
+    let store = Arc::new(PgEnroll::new(pool.clone()).await.unwrap());
+    let id = "ni-00000000000000000000000000000e01";
+    assert!(!store.revoke(id, now).await.unwrap());
+    sqlx::query("UPDATE noetl.instance_enrolled SET deleted_at = now() - interval '8 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // A second revoke, holding the row (uncommitted) with the tombstone dated now.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE noetl.instance_enrolled SET deleted_at = clock_timestamp() WHERE instance_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    // GC starts: its snapshot still sees the 8-day-old tombstone, and its DELETE blocks.
+    let s = store.clone();
+    let gc = tokio::spawn(async move { s.gc(enroll::REVOKE_GC_MS, now, 500).await.unwrap() });
+    let mut waited = 0;
+    loop {
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if n > 0 {
+            break;
+        }
+        waited += 1;
+        assert!(waited < 200, "GC never blocked on the row");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        gc.await.unwrap(),
+        0,
+        "the refreshed tombstone is not deleted"
+    );
+    assert!(tombstoned(&pool, id).await);
 
     drop_tables(&pool).await;
 }

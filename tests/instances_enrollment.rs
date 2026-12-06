@@ -518,6 +518,100 @@ async fn a_remote_revocation_drops_the_registration_and_fails_tasks() {
     assert_eq!(b.register(&listed_key).await.0, 200);
 }
 
+/// The remote cleanup is level-triggered: a task for a revoked id that lands on B's board
+/// after B already saw the revocation (as a task adopted from the task store would) is
+/// failed by B's next reconcile, though the id did not leave the set in that reconcile. A
+/// revoked id cannot register again on either server, and neither keeps a record of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_for_a_revoked_id_that_arrives_later_is_failed_on_the_next_reconcile() {
+    let clock = new_clock();
+    let book = Arc::new(MemEnroll::default());
+    let shared = || -> Option<Arc<dyn EnrollStore>> { Some(book.clone()) };
+    let sender = InstanceKey::from_seed([120; 32]);
+    let a = serve(
+        state_with(&clock, &[], shared(), Some(STALE_MS)),
+        clock.clone(),
+    )
+    .await;
+    let b = serve(
+        state_with(&clock, &[sender.id()], shared(), Some(STALE_MS)),
+        clock.clone(),
+    )
+    .await;
+    let k = InstanceKey::from_seed([121; 32]);
+    let token = a.mint("edge-k", None).await;
+    assert_eq!(a.enroll(&k, &token).await.0, 200);
+    b.state.reconcile_enrolled().await.unwrap();
+    assert_eq!(a.register(&k).await.0, 200);
+    assert_eq!(b.register(&k).await.0, 200);
+
+    assert_eq!(a.revoke(k.id()).await.0, 200);
+    b.state.reconcile_enrolled().await.unwrap();
+    for cp in [&a, &b] {
+        assert!(cp.state.registry.lock().unwrap().get(k.id()).is_none());
+        let (s, v) = cp.register(&k).await;
+        assert_eq!(s, 403, "a revoked id cannot register: {v}");
+        assert!(cp.state.registry.lock().unwrap().get(k.id()).is_none());
+    }
+
+    // B has already reconciled the revocation; now a task for k appears on its board.
+    let task = b
+        .state
+        .board
+        .lock()
+        .unwrap()
+        .submit(
+            NewTask {
+                from: sender.id().to_string(),
+                to: k.id().to_string(),
+                playbook: PlaybookRef {
+                    path: "edge/hello".into(),
+                    sha256: None,
+                },
+                payload: json!({}),
+                deadline_ms: Some(60_000),
+                reply: None,
+            },
+            b.now(),
+        )
+        .unwrap();
+    // And a task for the statically trusted sender, which must be left alone.
+    let kept = b
+        .state
+        .board
+        .lock()
+        .unwrap()
+        .submit(
+            NewTask {
+                from: k.id().to_string(),
+                to: sender.id().to_string(),
+                playbook: PlaybookRef {
+                    path: "edge/hello".into(),
+                    sha256: None,
+                },
+                payload: json!({}),
+                deadline_ms: Some(60_000),
+                reply: None,
+            },
+            b.now(),
+        )
+        .unwrap();
+    b.state.reconcile_enrolled().await.unwrap();
+    let board = b.state.board.lock().unwrap();
+    let t = board.get(k.id(), &task).unwrap();
+    assert_eq!(t.state, State::Failed);
+    assert!(
+        t.error.as_deref().unwrap_or_default().contains("revoked"),
+        "{:?}",
+        t.error
+    );
+    assert_eq!(
+        board.get(sender.id(), &kept).unwrap().state,
+        State::Queued,
+        "a statically trusted target's task stays"
+    );
+}
+
 /// A submit whose target is registered but no longer trusted (its revocation took the
 /// trust away; the registration has not been dropped yet) is refused, and leaves nothing
 /// on the board.

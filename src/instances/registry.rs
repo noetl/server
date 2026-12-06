@@ -375,6 +375,11 @@ impl Registry {
         self.records.remove(id).is_some()
     }
 
+    /// Every registered id, live or not.
+    pub fn ids(&self) -> impl Iterator<Item = String> + '_ {
+        self.records.keys().cloned()
+    }
+
     pub fn get(&self, id: &str) -> Option<&InstanceRecord> {
         self.records.get(id)
     }

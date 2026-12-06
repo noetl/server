@@ -571,6 +571,15 @@ impl Board {
     /// may not claim them, and nobody else can run them). Returns the ones whose submitters
     /// were acknowledged, so their callbacks can be sent; a held task's submit sees it is no
     /// longer queued and refuses it instead.
+    /// The targets of every unfinished task (held ones included).
+    pub fn unfinished_targets(&self) -> HashSet<String> {
+        self.tasks
+            .values()
+            .filter(|t| !t.state.is_terminal())
+            .map(|t| t.to.clone())
+            .collect()
+    }
+
     pub fn fail_target(&mut self, instance: &str, why: &str, now: i64) -> Vec<Task> {
         let mut out = Vec::new();
         for t in self.tasks.values_mut() {

@@ -185,11 +185,14 @@ impl InstanceState {
     /// trusted. On success, extends how long the set is trusted
     /// ([`InstanceState::enroll_stale_ms`]). Returns how many ids are enrolled.
     ///
-    /// An id that was in this server's set and is not any more (revoked on another server)
-    /// gets what `revoke_route` does locally: its registration is dropped and its unfinished
-    /// tasks here fail, with callbacks. The trust goes first (the set is replaced before the
-    /// board is touched, see `submit`), and the flush and callbacks run after the enroll lock
-    /// is released so a slow callback cannot hold up enrollments.
+    /// Every id this server holds a registration or an unfinished task for that is trusted
+    /// neither by the static allowlist nor by the set just read (revoked, here or on another
+    /// server, now or earlier) gets what `revoke_route` does locally: its registration is
+    /// dropped and its unfinished tasks here fail, with callbacks. This runs on every
+    /// successful read (level-triggered), not only for ids that just left the set. The trust
+    /// goes first (the set is replaced before the board is touched, see `submit`), and the
+    /// flush and callbacks run after the enroll lock is released so a slow callback cannot
+    /// hold up enrollments.
     pub async fn reconcile_enrolled(&self) -> Result<usize, String> {
         let Some(book) = self.enrollments.clone() else {
             return Ok(0);
@@ -243,21 +246,46 @@ impl InstanceState {
         {
             ids.remove(id);
         }
-        let before = self.gate.set_enrolled(ids.clone());
+        self.gate.set_enrolled(ids.clone());
         if let Some(ms) = self.enroll_stale_ms {
             self.gate.enrolled_fresh_until(read_at.saturating_add(ms));
         }
+        // Level-triggered, not just the ids that left the set since the last read: every id
+        // this server holds work or a registration for that is trusted neither statically
+        // nor by the set just read is dropped. That also catches a task adopted from the
+        // task store after its target's revocation was already seen here (see `sweep_once`),
+        // and a registration that slipped past a revoke.
+        //
+        // Not covered: a task adopted between two sweeps for an id that was revoked and
+        // enrolled again (with a token minted after the revoke) inside that window is not
+        // failed, and its target may run it, since by then the id is trusted again.
         let mut failed = Vec::new();
-        for id in before.difference(&ids) {
-            if self.gate.trust.admits(id) {
-                // Still trusted statically: the registration and its tasks stay.
+        for id in self.held_ids() {
+            if self.gate.trust.admits(&id) || ids.contains(&id) {
                 continue;
             }
-            let f = self.drop_revoked(id);
-            tracing::info!(instance_id = %id, failed_tasks = f.len(), "instance enrollment revoked elsewhere: registration dropped here");
+            let f = self.drop_revoked(&id);
+            tracing::info!(instance_id = %id, failed_tasks = f.len(), "instance not trusted (revoked): registration dropped and tasks failed here");
             failed.extend(f);
         }
         Ok((n, failed))
+    }
+
+    /// Every id this server holds a registration for or an unfinished task addressed to.
+    fn held_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut out: std::collections::BTreeSet<String> = self
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ids()
+            .collect();
+        out.extend(
+            self.board
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unfinished_targets(),
+        );
+        out
     }
 
     /// A revoked id (its trust already gone from the gate): drop its registration and fail
@@ -530,13 +558,6 @@ impl InstanceState {
     /// One sweep: expire overdue tasks (and send their callbacks), forget long-gone instances,
     /// and deactivate lapsed ones in the graph.
     pub async fn sweep_once(&self) {
-        if let Err(e) = self.reconcile_enrolled().await {
-            crate::metrics::record_instance("store_failed");
-            tracing::warn!(error = %e, "instance enrollment: could not re-read the enrolled set; retrying next sweep (enrolled ids stop being trusted if this persists)");
-        }
-        if let Err(e) = self.collect_enroll_garbage().await {
-            tracing::warn!(error = %e, "instance enrollment GC failed; retrying next sweep");
-        }
         let now = self.now();
         let expired = self
             .board
@@ -565,6 +586,15 @@ impl InstanceState {
             Err(e) => {
                 tracing::warn!(error = %e, "instance task store GC failed; retrying next sweep")
             }
+        }
+        // After the task-store reconcile, so a task adopted from the store in this sweep for
+        // a target that is no longer trusted is failed in this same sweep.
+        if let Err(e) = self.reconcile_enrolled().await {
+            crate::metrics::record_instance("store_failed");
+            tracing::warn!(error = %e, "instance enrollment: could not re-read the enrolled set; retrying next sweep (enrolled ids stop being trusted if this persists)");
+        }
+        if let Err(e) = self.collect_enroll_garbage().await {
+            tracing::warn!(error = %e, "instance enrollment GC failed; retrying next sweep");
         }
         let ttl = {
             let mut r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -635,6 +665,50 @@ mod sweep_tests {
     }
 }
 
+#[cfg(test)]
+mod register_tests {
+    use super::*;
+
+    fn enrolled_state(id: &str) -> InstanceState {
+        let mut gate = Gate::new(gate::Trust::Allowlist(Default::default()), "noetl", 120_000);
+        gate.enroll = true;
+        let mut s = InstanceState::new(gate, Registry::new(60_000, 100), Board::new(30_000));
+        s.enrollments = Some(Arc::new(enroll::MemEnroll::default()));
+        s.gate.enroll_id(id);
+        s
+    }
+
+    fn admitted(id: &str) -> Admitted {
+        Admitted {
+            instance_id: id.into(),
+            public_key_b64: "pk".into(),
+            body: json!({"runtime_kind": "cli", "version": "noetl-cli/6.0.0", "site": "lab"}),
+        }
+    }
+
+    /// The interleaving the gate check alone misses: admitted while trusted, then a revoke
+    /// runs completely (gate, then deregister) before the registry upsert. The re-check
+    /// under the registry lock refuses it and leaves no record.
+    #[tokio::test]
+    async fn a_register_admitted_before_a_revoke_does_not_survive_it() {
+        let id = "ni-r1";
+        let s = enrolled_state(id);
+        assert_eq!(register_admitted(&s, admitted(id)).status(), StatusCode::OK);
+        assert!(s.registry.lock().unwrap().get(id).is_some());
+
+        // A second register is admitted (trusted at the gate)...
+        let a = admitted(id);
+        // ...then the revoke: gate first, then the registry.
+        assert!(s.gate.revoke_id(id));
+        s.drop_revoked(id);
+        assert_eq!(register_admitted(&s, a).status(), StatusCode::FORBIDDEN);
+        assert!(
+            s.registry.lock().unwrap().get(id).is_none(),
+            "the re-check undid the upsert"
+        );
+    }
+}
+
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error": message.into()}))).into_response()
 }
@@ -666,6 +740,11 @@ macro_rules! tri {
 
 async fn register(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>) -> Response {
     let a = tri!(s.admit(&env, "register"));
+    register_admitted(&s, a)
+}
+
+/// The register handler after the gate. Split out so a test can revoke between the two.
+fn register_admitted(s: &InstanceState, a: Admitted) -> Response {
     let caps: Capabilities = tri!(body(&a));
     let now = s.now();
     let (outcome, rec, live_peers, ttl) = {
@@ -674,6 +753,22 @@ async fn register(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope
             Ok(o) => o,
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         };
+        // The gate admitted this request before the registry lock was taken, and a revoke
+        // may have run in between: it takes the id's trust away in the gate first, then
+        // deregisters under this lock. So trust is checked again here, after the upsert and
+        // under the same lock: if the revoke's gate step came first, this sees it and undoes
+        // the upsert; if not, its deregister comes after this lock and removes the record.
+        // Either way no registration of a revoked id survives (and nothing is projected).
+        if !s.gate.is_trusted(&a.instance_id, s.now()) {
+            r.deregister(&a.instance_id);
+            drop(r);
+            crate::metrics::record_instance("refused");
+            tracing::info!(instance_id = %a.instance_id, "instance register refused: trust revoked while it was admitted");
+            return error(
+                StatusCode::FORBIDDEN,
+                format!("instance {} is not trusted (revoked)", a.instance_id),
+            );
+        }
         let rec = r.get(&a.instance_id).cloned().expect("just upserted");
         let live: Vec<String> = rec
             .capabilities

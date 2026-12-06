@@ -30,9 +30,11 @@
 //! after the revocation (see [`EnrollStore::add`]). So an enroll racing a revoke never
 //! restores trust, and neither does a multi-use token handed out earlier: to let the key
 //! back in, the operator mints a new token after revoking. A second revoke moves the
-//! tombstone forward, so it also beats the tokens minted between the two. Tombstones are
-//! kept for [`REVOKE_GC_MS`] (longer than any token lives), so every token that could
-//! predate one has expired before it is collected (bounded).
+//! tombstone forward, so it also beats the tokens minted between the two. A tombstone is
+//! collected (bounded) only when it is older than [`REVOKE_GC_MS`] (longer than any token
+//! lives) **and** no token row issued at or before it is left unspent. The second rule needs
+//! no clock (token expiry runs on the app servers' clock, tombstones on the database's), so
+//! no clock difference can let an older token outlive its tombstone.
 //!
 //! With `NOETL_INSTANCE_STORE=postgres`, tokens (hashes) and enrolled ids live in
 //! `noetl.instance_enroll_tokens` / `noetl.instance_enrolled` and survive restarts. Spending a
@@ -59,9 +61,9 @@ pub const MAX_LABEL: usize = 128;
 /// Token rows allowed at once, counted after dead (spent or expired) ones are cleared
 /// (memory and Postgres alike).
 pub const MAX_OUTSTANDING_TOKENS: i64 = 10_000;
-/// How long a revocation's tombstone is kept: the longest a token lives, plus an hour of
-/// slack for clock differences between servers and the database. Every token minted before
-/// the revocation has expired by then, so collecting the tombstone cannot let one through.
+/// How long a revocation's tombstone is kept at least: the longest a token lives, plus an
+/// hour of slack. GC also keeps it while any token row issued at or before it is unspent
+/// (see [`EnrollStore::gc`]), so collecting it never depends on the clocks agreeing.
 pub const REVOKE_GC_MS: i64 = MAX_TTL_SECS * 1000 + 60 * 60 * 1000;
 /// A server that has not read the enrolled set for this long stops trusting enrolled ids
 /// (fail closed) until a read succeeds. Four sweeps.
@@ -134,8 +136,9 @@ pub trait EnrollStore: Send + Sync {
     async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String>;
     /// Live (not revoked) enrollments.
     async fn list(&self) -> Result<Vec<Enrolled>, String>;
-    /// Remove tombstones older than `tombstone_ms` and spent or expired tokens, at most
-    /// `limit` rows of each. Returns how many rows went.
+    /// Remove spent or expired tokens, then tombstones older than `tombstone_ms` for which no
+    /// token row issued at or before the revocation is left unspent (`uses_left > 0`); at
+    /// most `limit` rows of each. Returns how many rows went.
     async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String>;
 }
 
@@ -318,21 +321,10 @@ impl EnrollStore for MemEnroll {
     }
 
     async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
-        let mut n = 0u64;
-        {
-            let mut m = self.enrolled.lock().unwrap_or_else(|p| p.into_inner());
-            let old: Vec<String> = m
-                .iter()
-                .filter(|(_, r)| r.deleted_ms.is_some_and(|d| now_ms - d >= tombstone_ms))
-                .map(|(k, _)| k.clone())
-                .take(limit.max(0) as usize)
-                .collect();
-            for k in old {
-                m.remove(&k);
-                n += 1;
-            }
-        }
+        // Dead tokens first, so a tombstone whose last older token has just expired can go
+        // in the same pass. Lock order: tokens, then enrolled (nothing else holds both).
         let mut t = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+        let mut n = 0u64;
         let dead: Vec<String> = t
             .iter()
             .filter(|(_, v)| v.expires_ms <= now_ms || v.uses_left <= 0)
@@ -341,6 +333,24 @@ impl EnrollStore for MemEnroll {
             .collect();
         for k in dead {
             t.remove(&k);
+            n += 1;
+        }
+        // Same rule as Postgres: old enough, and no token issued at or before the
+        // revocation is left that could still be spent.
+        let mut m = self.enrolled.lock().unwrap_or_else(|p| p.into_inner());
+        let old: Vec<String> = m
+            .iter()
+            .filter(|(_, r)| {
+                r.deleted_ms.is_some_and(|d| {
+                    now_ms - d >= tombstone_ms
+                        && !t.values().any(|v| v.issued_ms <= d && v.uses_left > 0)
+                })
+            })
+            .map(|(k, _)| k.clone())
+            .take(limit.max(0) as usize)
+            .collect();
+        for k in old {
+            m.remove(&k);
             n += 1;
         }
         Ok(n)
@@ -564,17 +574,8 @@ impl EnrollStore for PgEnroll {
     }
 
     async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
-        let a = sqlx::query(
-            r#"DELETE FROM noetl.instance_enrolled WHERE instance_id IN (
-                 SELECT instance_id FROM noetl.instance_enrolled
-                  WHERE deleted_at IS NOT NULL AND deleted_at < now() - $1 * interval '1 millisecond'
-                  LIMIT $2)"#,
-        )
-        .bind(tombstone_ms as f64)
-        .bind(limit)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
+        // Dead tokens first (spent, or expired by the app clock), so a tombstone whose last
+        // older token has just gone can be collected in the same pass.
         let b = sqlx::query(
             r#"DELETE FROM noetl.instance_enroll_tokens WHERE token_sha256 IN (
                  SELECT token_sha256 FROM noetl.instance_enroll_tokens
@@ -582,6 +583,39 @@ impl EnrollStore for PgEnroll {
                   LIMIT $2)"#,
         )
         .bind(now_ms)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        // A tombstone goes only when (1) it is older than the window by the database clock
+        // (the one `deleted_at` is dated by) AND (2) no token row issued at or before it is
+        // left that could still be spent. (2) needs no clock: token rows disappear only when
+        // spent or expired, so while an older token could still enroll the id its tombstone
+        // stays, whatever the app servers' clocks say about expiry.
+        //
+        // The predicate is repeated on the outer DELETE. The subquery picks rows from its
+        // snapshot, and a concurrent revoke may move one of those tombstones forward before
+        // the DELETE reaches it. Under READ COMMITTED the DELETE waits for that update and
+        // re-evaluates its own WHERE on the newest row version (EvalPlanQual), so a refreshed
+        // (young again) tombstone, or a row re-enrolled meanwhile (`deleted_at IS NULL`), is
+        // skipped; `IN (subquery)` alone would recheck only `instance_id` and delete it.
+        let a = sqlx::query(
+            r#"DELETE FROM noetl.instance_enrolled e
+                WHERE e.instance_id IN (
+                        SELECT o.instance_id FROM noetl.instance_enrolled o
+                         WHERE o.deleted_at IS NOT NULL
+                           AND o.deleted_at < now() - $1 * interval '1 millisecond'
+                           AND NOT EXISTS (
+                               SELECT 1 FROM noetl.instance_enroll_tokens t
+                                WHERE t.created_at <= o.deleted_at AND t.uses_left > 0)
+                         LIMIT $2)
+                  AND e.deleted_at IS NOT NULL
+                  AND e.deleted_at < now() - $1 * interval '1 millisecond'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM noetl.instance_enroll_tokens t
+                       WHERE t.created_at <= e.deleted_at AND t.uses_left > 0)"#,
+        )
+        .bind(tombstone_ms as f64)
         .bind(limit)
         .execute(&self.pool)
         .await
@@ -723,9 +757,59 @@ mod tests {
             .unwrap();
         assert_eq!(t.issued_ms, 150);
         assert!(!s.add(&e, t.issued_ms).await.unwrap());
-        // GC measures the window from the newest revoke.
+        // GC measures the window from the newest revoke...
         assert_eq!(s.gc(1_000, 1_150, 10).await.unwrap(), 0);
-        assert_eq!(s.gc(1_000, 1_200, 10).await.unwrap(), 1);
+        // ...and, past it, still waits for `between` (issued before the tombstone, one use
+        // left) to go: here it expires (150 + 60 s), and both go in the same pass.
+        assert_eq!(s.gc(1_000, 1_200, 10).await.unwrap(), 0);
+        assert!(s.is_tombstoned("k"));
+        assert_eq!(s.gc(1_000, 60_150, 10).await.unwrap(), 2);
+        assert!(!s.is_tombstoned("k"));
+    }
+
+    /// Tombstone GC does not trust clocks: past the window, a tombstone stays while any token
+    /// issued at or before it could still be spent, and goes once the last one is spent or
+    /// expired. Tokens issued after it do not hold it.
+    #[tokio::test]
+    async fn a_tombstone_outlives_every_older_unspent_token() {
+        let s = MemEnroll::default();
+        let old = mint(&s, "old", Some(MAX_TTL_SECS), None, 100)
+            .await
+            .unwrap();
+        assert!(!s.revoke("k", 200).await.unwrap());
+        let same = mint(&s, "same", Some(MAX_TTL_SECS), None, 200)
+            .await
+            .unwrap();
+        mint(&s, "later", Some(MAX_TTL_SECS), None, 300)
+            .await
+            .unwrap();
+        // Far past the window (as a database clock running ahead of the app clock would
+        // see it), but `old` and `same` are unspent and unexpired by the app clock.
+        assert_eq!(s.gc(1_000, 5_000, 10).await.unwrap(), 0);
+        assert!(s.is_tombstoned("k"));
+        assert!(s
+            .spend(&token_hash(&old.token), 5_001)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            s.gc(1_000, 5_002, 10).await.unwrap(),
+            0,
+            "`same` was issued with the revoke: it holds the tombstone too"
+        );
+        assert!(s.is_tombstoned("k"));
+        assert!(s
+            .spend(&token_hash(&same.token), 5_003)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            s.gc(1_000, 5_004, 10).await.unwrap(),
+            1,
+            "`later` does not hold it"
+        );
+        assert!(!s.is_tombstoned("k"));
+        assert_eq!(s.token_count(), 1, "`later` is still live");
     }
 
     #[tokio::test]
