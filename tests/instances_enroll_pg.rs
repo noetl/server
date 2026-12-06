@@ -21,7 +21,8 @@
 //! a tombstone is not collected while an older token row is unspent, and GC racing a
 //! revoke that refreshes a tombstone does not delete it; and redeeming the final use of a
 //! pre-revocation token never resurrects the id, even racing GC. And a mint stuck behind the
-//! advisory lock is cut off by the server-side `lock_timeout`, so it cannot drain the pool.
+//! advisory lock is cut off by the server-side `lock_timeout`, so it cannot drain the pool;
+//! likewise a GC stuck on a row lock (it takes no advisory lock).
 //! The tests share the tables and serialize on `PG_LOCK`.
 
 use std::sync::Arc;
@@ -874,6 +875,115 @@ async fn pg_mint_lock_timeout_does_not_drain_the_pool() {
         .save_token("after-release", "r", far, 1, now)
         .await
         .expect("the pool recovered");
+    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
+
+    small.close().await;
+    drop_tables(&pool).await;
+}
+
+/// GC takes no advisory lock, but its DELETEs wait on row locks (a token row a redeem holds,
+/// an enrolled row a revoke holds). Those waits are bounded on the server too: with another
+/// session holding a dead token row `FOR UPDATE`, concurrent GCs on a pool of 2 each answer
+/// "timed out", dropped GC futures do not leak connections, and after the release a GC and a
+/// mint on the same pool succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_gc_lock_timeout_does_not_drain_the_pool() {
+    use std::time::{Duration, Instant};
+    let _serial = PG_LOCK.lock().await;
+    let Some(pool) = pool().await else {
+        eprintln!("NOETL_TEST_PG_URL unset: skipped");
+        return;
+    };
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&pg_url().unwrap())
+        .await
+        .expect("connect the small pool");
+    let mut store = PgEnroll::new(small.clone()).await.unwrap();
+    store.lock_timeout = Duration::from_millis(200);
+    let store = Arc::new(store);
+    let now = now_ms();
+    let exp = now + 60 * 60 * 1000;
+    // GC runs with an app clock past `exp`, so this token row is dead (expired) to it.
+    let later = exp + 1;
+    store.save_token("dead", "d", exp, 1, now).await.unwrap();
+
+    // Another session holds that row (on the big pool, outside `small`).
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM noetl.instance_enroll_tokens WHERE token_sha256 = 'dead' FOR UPDATE",
+    )
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+
+    // 4 concurrent GCs on 2 connections: each is refused with "timed out", none hangs.
+    let started = Instant::now();
+    let hs: Vec<_> = (0..4)
+        .map(|_| {
+            let s = store.clone();
+            tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    s.gc(enroll::REVOKE_GC_MS, later, 500),
+                )
+                .await
+            })
+        })
+        .collect();
+    for h in hs {
+        let e = h
+            .await
+            .unwrap()
+            .expect("the DB lock_timeout answers well within 2 s")
+            .unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // The caller drops GC futures before the DB gives up (as the sweep's Tokio timeout
+    // does): the connections still come back, so a later GC gets one and its own
+    // "timed out" rather than an acquire timeout.
+    for _ in 0..4 {
+        let r = tokio::time::timeout(
+            Duration::from_millis(30),
+            store.gc(enroll::REVOKE_GC_MS, later, 500),
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "still behind the row lock: cut off by the caller"
+        );
+    }
+    let e = tokio::time::timeout(
+        Duration::from_secs(3),
+        store.gc(enroll::REVOKE_GC_MS, later, 500),
+    )
+    .await
+    .expect("connections were freed by the server-side timeout")
+    .unwrap_err();
+    assert!(e.contains("timed out"), "{e}");
+    assert_eq!(
+        count(&pool, "instance_enroll_tokens", "true").await,
+        1,
+        "nothing was deleted while the row was held"
+    );
+
+    // Row released: GC and minting on the same pool work again.
+    holder.rollback().await.unwrap();
+    assert_eq!(
+        store
+            .gc(enroll::REVOKE_GC_MS, later, 500)
+            .await
+            .expect("the pool recovered"),
+        1,
+        "the dead token is collected"
+    );
+    store
+        .save_token("after-release", "r", exp, 1, now)
+        .await
+        .expect("minting works on the same pool");
     assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
 
     small.close().await;
