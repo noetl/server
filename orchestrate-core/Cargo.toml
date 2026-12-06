@@ -1,6 +1,6 @@
 [package]
 name = "noetl-orchestrate-core"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "Pure orchestrator drive core for NoETL — compiles to the server (native) and to a wasm32 system plug-in (the system/orchestrate kernel service). noetl/ai-meta#108."
 license = "Apache-2.0"
@@ -27,6 +27,19 @@ hex = "0.4"
 # builds for wasm32.
 serde_yaml = "0.9"
 
+# catalog::purity for `kind: rhai`: the host-only function list and the
+# build-time scanner (default-features = false drops the `engine` feature's
+# runtime: no serde_json bridge, no step scope). Since 0.1.1 the scanner walks
+# the script with rhai's own tokenizer/parser (rhai =1.26.1, `internals`), which
+# closes the raw-string bypass, so this crate links rhai. OPTIONAL, behind the
+# `rhai-purity` feature: only the compiled-playbook builder (plugins/playbook-wasm)
+# enables it, so the control plane and the wasm32 `system/orchestrate` plug-in do
+# not compile rhai. Without the feature `purity`/`compile_check` still exist but
+# refuse every `kind: rhai` step (a refusal is the safe default). noetl/tools'
+# lean member, from crates.io. A registry dependency, so
+# `cargo publish -p noetl-orchestrate-core` accepts it.
+noetl-rhai-pure = { version = "0.1.1", default-features = false, optional = true }
+
 # DSL knowledge base (ai-meta RFC `dsl-knowledge-base.md`): derive the playbook
 # JSON Schema from the authoring types below.  OPTIONAL so the wasm32
 # `system/orchestrate` plug-in (which never emits a schema) carries none of it;
@@ -35,8 +48,17 @@ schemars = { version = "1", optional = true }
 
 [features]
 json-schema = ["dep:schemars"]
+# The build-time rhai purity scanner (see the noetl-rhai-pure dependency). Not
+# default: enabled only by plugins/playbook-wasm (and by this crate's own tests,
+# through the self dev-dependency below).
+rhai-purity = ["dep:noetl-rhai-pure"]
 
 [dev-dependencies]
+# Self dev-dependency: turns `rhai-purity` on for this crate's own tests, so the
+# rhai purity tests (scanner, raw-string bypass, pure_rhai/impure_rhai fixtures)
+# run under a plain `cargo test --workspace`. No `version`, so `cargo publish`
+# strips it. Normal (non-test) builds, the server's included, do not see it.
+noetl-orchestrate-core = { path = ".", features = ["rhai-purity"] }
 # Phase 0 determinism probe (ai-meta#265): the digest under test.
 sha2 = "0.10"
 hex = "0.4"

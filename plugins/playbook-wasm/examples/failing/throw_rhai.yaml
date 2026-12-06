@@ -1,0 +1,12 @@
+# A pure playbook whose rhai step throws: the compiled module's `run` must
+# trap (a step failure on the worker), not return {"error": ...} as output.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: throw_rhai, path: compiled/failing/throw_rhai }
+workload: { reason: "no snow today" }
+workflow:
+  - step: start
+    tool:
+      kind: rhai
+      code: |
+        throw "refused: " + workload.reason;
