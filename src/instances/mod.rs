@@ -36,6 +36,8 @@
 //! Nothing is mounted unless [`REGISTRY_ENV`] is exactly `true`. When it is, the default
 //! trust admits **nobody** until their ids are listed in `NOETL_INSTANCE_TRUSTED_IDS`
 //! (or `NOETL_INSTANCE_TRUST=open`, for kind and local development).
+//!
+//! The task board survives a restart only with `NOETL_INSTANCE_STORE=postgres` ([`store`]).
 
 // The handlers return an early `Response` as their error, which is what axum hands back
 // anyway; boxing it would only add an allocation per refusal.
@@ -45,6 +47,7 @@ pub mod gate;
 pub mod graph;
 pub mod identity;
 pub mod registry;
+pub mod store;
 pub mod tasks;
 
 use std::collections::HashMap;
@@ -73,8 +76,10 @@ use tasks::{Board, Completion, NewTask, PlaybookRef};
 pub const REGISTRY_ENV: &str = noetl_orchestrate_core::dsl::INSTANCE_REGISTRY_ENV;
 /// Longest inbox long-poll the server will hold open.
 pub const MAX_WAIT_MS: u64 = 25_000;
-/// How often expiries, forgetting and the graph sweep run.
+/// How often expiries, forgetting, the store reconcile and the graph sweep run.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(15);
+/// Default [`InstanceState::store_timeout`].
+pub const STORE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn registry_enabled() -> bool {
     std::env::var(REGISTRY_ENV).ok().as_deref() == Some("true")
@@ -102,6 +107,17 @@ pub struct InstanceState {
     pub http: reqwest::Client,
     /// Overridable clock, for tests.
     pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The durable inbox, when `NOETL_INSTANCE_STORE=postgres`.
+    pub store: Option<Arc<dyn store::TaskStore>>,
+    /// Serialises [`InstanceState::flush`]: take, write and put-back run as one step, so
+    /// a flush that finds nothing to take knows every earlier write has finished.
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Longest a single store write (or reconcile read) may take while the flush lock is
+    /// held; past it the write counts as failed and its changes are kept for the next one.
+    pub store_timeout: Duration,
+    /// The store's clock at the last restore or reconcile (ms), so the next reconcile reads
+    /// only rows updated since. `i64::MIN` until the first read.
+    reconciled_at: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl InstanceState {
@@ -121,7 +137,179 @@ impl InstanceState {
                 .build()
                 .unwrap_or_default(),
             clock: Arc::new(now_ms),
+            store: None,
+            flush_lock: Arc::default(),
+            store_timeout: STORE_TIMEOUT,
+            reconciled_at: Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)),
         }
+    }
+
+    /// Write the board's changes through to the durable store. True when there is no store,
+    /// nothing changed, or the write landed; on failure the changes are kept for the next
+    /// write.
+    ///
+    /// Flushes are serialised. Without that, one flush could take a task's change and still
+    /// be writing it when a second flush found nothing to take and reported success, so a
+    /// submit was acknowledged before (or without) its row being stored. Holding the lock
+    /// across take, write and put-back means: when a flush returns, every change taken
+    /// before it is either stored or back on the board ([`Board::needs_write`]).
+    pub async fn flush(&self) -> bool {
+        self.flush_then(|_| ()).await.0
+    }
+
+    /// [`InstanceState::flush`], then `after` on the board while the flush lock is still
+    /// held, so no other write can take or put back a change in between. The submit handler
+    /// uses it to decide, per task, whether its row is durable.
+    ///
+    /// Cancellation-safe: the take, write, put-back and `after` run on their own task,
+    /// spawned before this returns, so a caller dropped mid-write (a client disconnect)
+    /// neither loses the changes it took nor leaves its submit held; the spawned task runs
+    /// to the end either way.
+    pub fn flush_then<R, F>(&self, after: F) -> impl std::future::Future<Output = (bool, R)>
+    where
+        F: FnOnce(&mut Board) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let s = self.clone();
+        let h = tokio::spawn(async move { s.flush_then_now(after).await });
+        async move {
+            match h.await {
+                Ok(v) => v,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => panic!("instance store flush task did not finish: {e}"),
+            }
+        }
+    }
+
+    async fn flush_then_now<R>(&self, after: impl FnOnce(&mut Board) -> R) -> (bool, R) {
+        let Some(store) = self.store.clone() else {
+            // Nobody takes the changes without a store: drop them so they cannot pile up.
+            let mut board = self.board.lock().unwrap_or_else(|p| p.into_inner());
+            board.clear_changes();
+            return (true, after(&mut board));
+        };
+        let _serial = self.flush_lock.lock().await;
+        let changes = self
+            .board
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_changes();
+        let ok = if changes.is_empty() {
+            true
+        } else {
+            let written =
+                match tokio::time::timeout(self.store_timeout, store.write(&changes)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(format!(
+                        "timed out after {} ms",
+                        self.store_timeout.as_millis()
+                    )),
+                };
+            match written {
+                Ok(()) => true,
+                Err(e) => {
+                    crate::metrics::record_instance("store_failed");
+                    tracing::warn!(error = %e, "instance task store write failed; retrying with the next write");
+                    self.board
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .retry_changes(&changes);
+                    false
+                }
+            }
+        };
+        let r = after(&mut self.board.lock().unwrap_or_else(|p| p.into_inner()));
+        (ok, r)
+    }
+
+    /// Pick up rows another process wrote since the last read: tasks this board has never
+    /// seen are adopted (queued ones become claimable here), and tasks it has with an older
+    /// revision and no unwritten change of its own are refreshed. Runs every sweep, so a
+    /// rolling replacement's old pod and new pod converge on the table within
+    /// [`SWEEP_EVERY`]. Holds the flush lock, so no write of ours interleaves with it.
+    /// Returns how many tasks it adopted or refreshed.
+    pub async fn reconcile(&self) -> Result<usize, String> {
+        let Some(store) = self.store.clone() else {
+            return Ok(0);
+        };
+        let _serial = self.flush_lock.lock().await;
+        let since = self.reconciled_at.load(std::sync::atomic::Ordering::SeqCst);
+        let since = (since != i64::MIN).then_some(since);
+        let loaded = match tokio::time::timeout(self.store_timeout, store.load_since(since)).await {
+            Ok(r) => r?,
+            Err(_) => return Err("reading noetl.instance_tasks timed out".into()),
+        };
+        let db_now = loaded.now_ms;
+        let (n, wake) = self
+            .board
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reconcile(loaded.rows, &loaded.deleted);
+        if db_now > 0 {
+            self.reconciled_at
+                .store(db_now, std::sync::atomic::Ordering::SeqCst);
+        }
+        for to in wake {
+            self.waker(&to).notify_waiters();
+        }
+        if n > 0 {
+            crate::metrics::instance_total()
+                .with_label_values(&["store_reconciled"])
+                .inc_by(n as u64);
+            tracing::info!(
+                tasks = n,
+                "instance inbox: picked up tasks another process wrote"
+            );
+        }
+        Ok(n)
+    }
+
+    /// Collect old tombstones and pending rows never accepted (bounded: at most
+    /// [`store::GC_BATCH`] rows). Runs every sweep. Returns how many rows went.
+    pub async fn collect_garbage(&self) -> Result<u64, String> {
+        let Some(store) = self.store.clone() else {
+            return Ok(0);
+        };
+        let gc = store.gc(
+            store::PENDING_GC_MS,
+            store::TOMBSTONE_GC_MS,
+            store::GC_BATCH,
+        );
+        match tokio::time::timeout(self.store_timeout, gc).await {
+            Ok(r) => r,
+            Err(_) => Err("collecting noetl.instance_tasks timed out".into()),
+        }
+    }
+
+    /// Rebuild the board from the durable store. Returns how many tasks came back.
+    pub async fn restore(&self) -> Result<usize, String> {
+        let Some(store) = self.store.clone() else {
+            return Ok(0);
+        };
+        let loaded = match tokio::time::timeout(self.store_timeout, store.load_since(None)).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(format!(
+                    "reading noetl.instance_tasks timed out after {} ms",
+                    self.store_timeout.as_millis()
+                ))
+            }
+        };
+        if loaded.now_ms > 0 {
+            self.reconciled_at
+                .store(loaded.now_ms, std::sync::atomic::Ordering::SeqCst);
+        }
+        let n = self
+            .board
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .restore(loaded.rows);
+        if n > 0 {
+            crate::metrics::instance_total()
+                .with_label_values(&["store_restored"])
+                .inc_by(n as u64);
+        }
+        Ok(n)
     }
 
     pub fn from_env() -> Self {
@@ -203,6 +391,21 @@ impl InstanceState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .prune(now);
+        self.flush().await;
+        if let Err(e) = self.reconcile().await {
+            crate::metrics::record_instance("store_failed");
+            tracing::warn!(error = %e, "instance task store reconcile failed; retrying next sweep");
+        }
+        match self.collect_garbage().await {
+            Ok(0) => {}
+            Ok(n) => tracing::debug!(
+                rows = n,
+                "instance task store: collected old tombstones and pending rows"
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "instance task store GC failed; retrying next sweep")
+            }
+        }
         let ttl = {
             let mut r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
             r.forget_expired(now);
@@ -486,17 +689,22 @@ async fn submit(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
         },
     };
     let token = reply.as_ref().map(|(_, t)| t.clone());
-    let submitted = s.board.lock().unwrap_or_else(|p| p.into_inner()).submit(
-        NewTask {
-            from: a.instance_id.clone(),
-            to: to.clone(),
-            playbook: b.playbook.clone(),
-            payload: b.payload,
-            deadline_ms: b.deadline_ms,
-            reply,
-        },
-        now,
-    );
+    // Held: not claimable until its row is durable (or at once, with no store).
+    let submitted = s
+        .board
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .submit_held(
+            NewTask {
+                from: a.instance_id.clone(),
+                to: to.clone(),
+                playbook: b.playbook.clone(),
+                payload: b.payload,
+                deadline_ms: b.deadline_ms,
+                reply,
+            },
+            now,
+        );
     let task_id = match submitted {
         Ok(id) => id,
         Err(e) => {
@@ -506,6 +714,19 @@ async fn submit(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
             )
         }
     };
+    // Accept in two writes (see `accept_submit`), on its own task so a client that
+    // disconnects mid-way cannot leave the task held or half-accepted.
+    let s2 = s.clone();
+    let id = task_id.clone();
+    let durable = tokio::spawn(async move { accept_submit(&s2, id).await })
+        .await
+        .unwrap_or(false);
+    if !durable {
+        return refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the task could not be stored; retry".into(),
+        );
+    }
     crate::metrics::record_instance("task_submitted");
     tracing::info!(%task_id, from = %a.instance_id, %to, playbook = %b.playbook.path, "instance task queued");
     s.waker(&to).notify_waiters();
@@ -554,6 +775,9 @@ async fn inbox(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>) 
                 .unwrap_or_else(|p| p.into_inner())
                 .claim(&a.instance_id, max, s.now());
         if !claimed.is_empty() || tokio::time::Instant::now() >= until {
+            if !claimed.is_empty() {
+                s.flush().await;
+            }
             for _ in &claimed {
                 crate::metrics::record_instance("task_claimed");
             }
@@ -577,6 +801,69 @@ struct ResultBody {
     error: Option<String>,
 }
 
+/// How many times the accepting write of a submit is tried before the submit is refused.
+const ACCEPT_ATTEMPTS: usize = 3;
+
+/// Make a held submit durable and claimable, or refuse it.
+///
+/// 1. Its pending row must be stored. Per task, not per write: a concurrent flush may have
+///    stored it already (then ours finds nothing to take), or ours may fail on someone
+///    else's row after this one landed, so the board is asked under the flush lock. Then
+///    it is marked accepted (a new revision without the pending flag).
+/// 2. The accepted row must be stored; its write is retried (idempotent by `rev`, so a
+///    write that committed but reported an error just confirms). Only then is the task
+///    released to claims and the submit acknowledged.
+///
+/// On any refusal the task is dropped and tombstoned: a pending row is never adopted by
+/// another process, and the tombstone retires any accepted copy everywhere.
+async fn accept_submit(s: &InstanceState, id: String) -> bool {
+    let clock = s.clock.clone();
+    let (i, c) = (id.clone(), clock.clone());
+    let (_, staged) = s
+        .flush_then(move |b| {
+            if !b.needs_write(&i) && b.accept(&i, c()) {
+                true
+            } else {
+                // Not stored, or its deadline passed while it waited: refuse it.
+                b.discard(&i);
+                false
+            }
+        })
+        .await;
+    if !staged {
+        return false;
+    }
+    for attempt in 1..=ACCEPT_ATTEMPTS {
+        let last = attempt == ACCEPT_ATTEMPTS;
+        let (i, c) = (id.clone(), clock.clone());
+        let (_, done) = s
+            .flush_then(move |b| {
+                if !b.needs_write(&i) {
+                    if b.unhold(&i, c()) {
+                        return Some(true);
+                    }
+                    b.discard(&i);
+                    return Some(false);
+                }
+                if last {
+                    b.discard(&i);
+                    return Some(false);
+                }
+                None
+            })
+            .await;
+        if let Some(v) = done {
+            return v;
+        }
+    }
+    false
+}
+
+/// Record a target's result. Delivery is at-least-once: the result is answered `recorded`
+/// once it is on the board, even if its store write failed (the write is retried with the
+/// next one). If the server restarts before that retry lands, the task comes back claimed,
+/// its lease lapses and it is redelivered, and the first attempt's late result is `stale`;
+/// that is the same contract as a target dying mid-run.
 async fn result(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>) -> Response {
     let a = tri!(s.admit(&env, "task.result"));
     let b: ResultBody = tri!(body(&a));
@@ -602,6 +889,7 @@ async fn result(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
     );
     match done {
         Ok(Completion::Recorded) => {
+            s.flush().await;
             crate::metrics::record_instance(if failed {
                 "task_failed"
             } else {
@@ -648,6 +936,21 @@ async fn status(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
     }
 }
 
+/// `NOETL_INSTANCE_STORE` asked for durability the server cannot give. Starting anyway would
+/// accept tasks that a restart loses (and hide the tasks already stored), so refuse to start.
+fn store_startup_failed(why: &str) -> ! {
+    tracing::error!(
+        error = %why,
+        "instance inbox: {}=postgres is set but the durable store is unavailable; refusing to start (unset it to run the inbox in memory)",
+        store::STORE_ENV
+    );
+    eprintln!(
+        "noetl-server: {}: {why}; refusing to start (unset it to run the instance inbox in memory)",
+        store::STORE_ENV
+    );
+    std::process::exit(1)
+}
+
 /// The signed instance routes. Their own authentication; see the module docs.
 pub fn routes_for(state: InstanceState) -> Router {
     Router::new()
@@ -682,11 +985,39 @@ pub fn spawn_sweeper(state: InstanceState) {
 /// `(signed routes, gated routes, state)` when [`REGISTRY_ENV`] is on, else two
 /// empty routers and no state. The state is handed to catalog discovery
 /// (noetl/ai-meta#548), which reuses this gate and this registry.
-pub fn routes() -> (Router, Router, Option<InstanceState>) {
+/// With `NOETL_INSTANCE_STORE=postgres` the board is restored from `noetl.instance_tasks`
+/// before the routes are returned, so the first claim already sees the old tasks. Needs the
+/// multi-threaded runtime (the server's `#[tokio::main]`).
+pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState>) {
     if !registry_enabled() {
         return (Router::new(), Router::new(), None);
     }
-    let state = InstanceState::from_env();
+    let mut state = InstanceState::from_env();
+    let mode = match store::store_mode(std::env::var(store::STORE_ENV).ok().as_deref()) {
+        Ok(m) => m,
+        Err(e) => store_startup_failed(&e),
+    };
+    if mode == store::StoreMode::Postgres {
+        let pool = pool.clone();
+        let opened = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(store::PgTaskStore::new(pool))
+        });
+        let st = match opened {
+            Ok(st) => st,
+            Err(e) => store_startup_failed(&format!("the table could not be prepared: {e}")),
+        };
+        state.store = Some(Arc::new(st));
+        let s2 = state.clone();
+        match tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(s2.restore())
+        }) {
+            Ok(n) => tracing::info!(
+                restored = n,
+                "instance inbox: durable (noetl.instance_tasks)"
+            ),
+            Err(e) => store_startup_failed(&format!("noetl.instance_tasks could not be read: {e}")),
+        }
+    }
     if matches!(state.gate.trust, gate::Trust::Open) {
         tracing::warn!("NOETL_INSTANCE_TRUST=open: any instance with a valid key can register. Development only.");
     }
