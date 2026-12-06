@@ -131,6 +131,10 @@ pub const MAX_WAIT_MS: u64 = 25_000;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(15);
 /// Default [`InstanceState::store_timeout`].
 pub const STORE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The body of every 503 the enrollment admin routes answer for a store failure (mint, list,
+/// a revoke whose tombstone did not land). Fixed on purpose: the store's own error (Postgres
+/// text, constraint and table names, SQLSTATEs) is logged server-side, never sent back.
+pub const STORE_UNAVAILABLE: &str = "instance store unavailable; retry";
 /// A revocation tombstone that has failed to write this many sweeps in a row (one minute at
 /// [`SWEEP_EVERY`]) is logged once at ERROR; every failed retry is also counted as
 /// `noetl_instance_total{outcome="revoke_retry_failed"}`.
@@ -1946,11 +1950,13 @@ fn enroll_startup_failed(why: &str) -> ! {
 /// - 201: minted and stored.
 /// - 400: bad input (label, `ttl_secs`, `uses`).
 /// - 429: at the outstanding-token cap.
-/// - 503: the store failed or did not answer within [`InstanceState::store_timeout`]. The
-///   Postgres store serializes mints on an advisory lock and bounds that wait on the
-///   server (`PgEnroll::lock_timeout`, the same length): that is what frees the pool
-///   connection when the lock is stuck. The Tokio timeout here is the backstop bounding
-///   the request; on its own it drops the future but leaves the query waiting on the lock.
+/// - 503 ([`STORE_UNAVAILABLE`]; the store's error is logged, not returned): the store
+///   failed or did not answer within [`InstanceState::store_timeout`]. The Postgres store
+///   serializes mints on an advisory lock and bounds that wait on the server
+///   (`PgEnroll::lock_timeout`, a little shorter, see [`enroll::lock_timeout_for`]): that is
+///   what frees the pool connection when the lock is stuck. The Tokio timeout here is the
+///   backstop bounding the request; on its own it drops the future but leaves the query
+///   waiting on the lock.
 async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> Response {
     let Some(book) = s.enrollments.clone() else {
         return error(
@@ -1979,22 +1985,23 @@ async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> 
         ),
         Err(e) => {
             tracing::warn!(error = %e, "enrollment token not minted: store failed");
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("the enrollment token could not be stored ({e}); try again"),
-            )
+            error(StatusCode::SERVICE_UNAVAILABLE, STORE_UNAVAILABLE)
         }
     }
 }
 
-/// `GET /api/runtime/instances/enrolled` (operator token, [`operator_token`]).
+/// `GET /api/runtime/instances/enrolled` (operator token, [`operator_token`]). 503
+/// ([`STORE_UNAVAILABLE`]) when the store cannot be read.
 async fn enrolled_route(State(s): State<InstanceState>) -> Response {
     let Some(book) = s.enrollments.clone() else {
         return Json(json!({"enroll": false, "enrolled": []})).into_response();
     };
     match s.timed("reading the enrolled instances", book.list()).await {
         Ok(v) => Json(json!({"enroll": true, "enrolled": v})).into_response(),
-        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e),
+        Err(e) => {
+            tracing::warn!(error = %e, "enrolled instances not listed: store failed");
+            error(StatusCode::SERVICE_UNAVAILABLE, STORE_UNAVAILABLE)
+        }
     }
 }
 
@@ -2017,8 +2024,16 @@ async fn enrolled_route(State(s): State<InstanceState>) -> Response {
 ///   enrollment still in flight for it, or a token minted before now, cannot land afterwards.
 /// - 409: the id is trusted by the static allowlist (or `NOETL_INSTANCE_TRUST=open`);
 ///   revoking an enrollment would not take its trust away. Nothing is changed.
-/// - 503: revoked on this server, but the tombstone write failed. It is retried every
-///   sweep; until it lands, other servers keep trusting the id.
+/// - 503 ([`STORE_UNAVAILABLE`]; the store's error is logged, not returned): revoked on
+///   this server (registration dropped, tasks failed), but the tombstone write failed. It
+///   is retried every sweep; until it lands, other servers keep trusting the id.
+///
+/// The enroll lock is held from the trust change through the local cleanup (deregister and
+/// `fail_target`), so a re-enrollment of the same id (with a token minted after the
+/// tombstone) cannot start until that cleanup is done, and the cleanup can never drop the
+/// new enrollment's registration or fail its tasks. Only the slow part (the board flush and
+/// the submitters' callbacks) runs after the lock is released, and it touches only the tasks
+/// failed under the lock.
 async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) -> Response {
     let Some(book) = s.enrollments.clone() else {
         return error(StatusCode::CONFLICT, "enrollment is off here");
@@ -2050,12 +2065,14 @@ async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) ->
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
     }
-    drop(_serial);
     let was = live || matches!(stored, Ok(true));
     if !was && stored.is_ok() {
         return error(StatusCode::NOT_FOUND, "not enrolled");
     }
+    // Still under the enroll lock: the id is untrusted here and no enroll can run, so this
+    // drops only what belonged to the revoked enrollment.
     let failed = s.drop_revoked(&id);
+    drop(_serial);
     let n_failed = failed.len();
     s.finish_failed(failed).await;
     crate::metrics::record_instance("revoked");
@@ -2068,10 +2085,7 @@ async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) ->
         Err(e) => {
             crate::metrics::record_instance("store_failed");
             tracing::warn!(instance_id = %id, error = %e, "instance enrollment revoked here, but the tombstone was not stored; retrying every sweep");
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("revoked on this server, but the revocation could not be stored ({e}); it is retried every sweep, and other servers keep trusting the id until it lands"),
-            )
+            error(StatusCode::SERVICE_UNAVAILABLE, STORE_UNAVAILABLE)
         }
     }
 }
@@ -2176,8 +2190,10 @@ pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState
                 tokio::runtime::Handle::current().block_on(enroll::PgEnroll::new(pool))
             }) {
                 Ok(mut p) => {
-                    // The DB-side bound on the mint's lock wait matches the route's.
-                    p.lock_timeout = state.store_timeout;
+                    // The DB-side bound on lock waits (mint, redeem, revoke) is a little
+                    // shorter than the route's Tokio timeout, so PostgreSQL gives up (and
+                    // frees the connection) before the route does.
+                    p.lock_timeout = enroll::lock_timeout_for(state.store_timeout);
                     Arc::new(p)
                 }
                 // Same rule as the task store: postgres was asked for, so no silent

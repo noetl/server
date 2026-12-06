@@ -1,0 +1,19 @@
+# A rhai step under `loop:`. The drive injects the iterator variable, `_index`
+# and `_total` into the command's `config.args` (orchestrate-core
+# commands.rs build_iteration_command), so loop parity with the worker's rhai
+# tool depends on how both sides read non-string args (tests/rhai_parity.rs).
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: loop_rhai, path: compiled/loop/loop_rhai }
+workload: { cities: ["Mount Shasta", "Weed", "Dunsmuir"] }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: [ { step: greet } ]
+  - step: greet
+    loop: { in: "{{ workload.cities }}", iterator: city }
+    tool:
+      kind: rhai
+      args: { greeting: "hello" }
+      code: |
+        #{ line: greeting + " " + city, index: _index }

@@ -1,0 +1,12 @@
+# A pure playbook whose rhai step never ends. The purity gate admits it; the
+# module's rhai operations rail (RhaiLimits) stops it, and `run` traps.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: loop_forever, path: compiled/failing/loop_forever }
+workflow:
+  - step: start
+    tool:
+      kind: rhai
+      code: |
+        let n = 0;
+        loop { n += 1; }
