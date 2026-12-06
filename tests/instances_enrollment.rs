@@ -3,36 +3,58 @@
 //! single use and bound to the request that spent it, and revocation takes trust away again.
 //! Real router on TCP, real ML-DSA-87 envelopes.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use noetl_server::instances::enroll::MemEnroll;
+use async_trait::async_trait;
+use noetl_server::instances::enroll::{self, EnrollStore, Enrolled, MemEnroll};
 use noetl_server::instances::gate::{payload, Gate, Trust};
 use noetl_server::instances::identity::{InstanceKey, SignedEnvelope};
 use noetl_server::instances::registry::Registry;
-use noetl_server::instances::tasks::Board;
+use noetl_server::instances::tasks::{Board, NewTask, PlaybookRef, State};
 use noetl_server::instances::{admin_routes_for, routes_for, InstanceState};
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 
 const AUDIENCE: &str = "noetl";
+/// Freshness window for servers that share an enrolled set (as with Postgres).
+const STALE_MS: i64 = 60_000;
 
+#[derive(Clone)]
 struct Cp {
     base: String,
     http: reqwest::Client,
     clock: Arc<AtomicI64>,
+    state: InstanceState,
 }
 
-async fn start(enroll: bool) -> Cp {
-    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
-    let mut gate = Gate::new(Trust::Allowlist(Default::default()), AUDIENCE, 120_000);
-    gate.enroll = enroll;
+fn new_clock() -> Arc<AtomicI64> {
+    Arc::new(AtomicI64::new(noetl_server::instances::now_ms()))
+}
+
+/// A server state on `clock`, trusting `trusted` statically, with enrollment on when `book`
+/// is given, and enrolled ids trusted only within `stale_ms` of a read of the set.
+fn state_with(
+    clock: &Arc<AtomicI64>,
+    trusted: &[&str],
+    book: Option<Arc<dyn EnrollStore>>,
+    stale_ms: Option<i64>,
+) -> InstanceState {
+    let ids = trusted.iter().map(|s| s.to_string()).collect();
+    let mut gate = Gate::new(Trust::Allowlist(ids), AUDIENCE, 120_000);
+    gate.enroll = book.is_some();
     let mut state = InstanceState::new(gate, Registry::new(60_000, 100), Board::new(30_000));
     let c = clock.clone();
     state.clock = Arc::new(move || c.load(Ordering::SeqCst));
-    if enroll {
-        state.enrollments = Some(Arc::new(MemEnroll::default()));
-    }
-    let app = routes_for(state.clone()).merge(admin_routes_for(state));
+    state.enrollments = book;
+    state.enroll_stale_ms = stale_ms;
+    state
+}
+
+/// Serve `state` on its own TCP listener.
+async fn serve(state: InstanceState, clock: Arc<AtomicI64>) -> Cp {
+    let app = routes_for(state.clone()).merge(admin_routes_for(state.clone()));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -40,7 +62,103 @@ async fn start(enroll: bool) -> Cp {
         base,
         http: reqwest::Client::new(),
         clock,
+        state,
     }
+}
+
+async fn start(enroll: bool) -> Cp {
+    let clock = new_clock();
+    let book: Option<Arc<dyn EnrollStore>> = if enroll {
+        Some(Arc::new(MemEnroll::default()))
+    } else {
+        None
+    };
+    serve(state_with(&clock, &[], book, None), clock).await
+}
+
+/// A [`MemEnroll`] whose `list` can be made to fail (a store that cannot be read).
+#[derive(Default)]
+struct FlakyList {
+    inner: MemEnroll,
+    fail_list: AtomicBool,
+}
+
+/// A [`MemEnroll`] whose next `add`, once armed, signals `entered` and then waits for
+/// `release` before writing: an enrollment caught between spending its token and storing.
+#[derive(Default)]
+struct StalledAdd {
+    inner: MemEnroll,
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+/// Everything but `add` and `list` goes straight to `inner`.
+macro_rules! delegate_store {
+    ($t:ty, |$s:ident, $e:ident| add $add:block list $list:block) => {
+        #[async_trait]
+        impl EnrollStore for $t {
+            async fn save_token(
+                &self,
+                hash: &str,
+                label: &str,
+                expires_ms: i64,
+                uses: i64,
+                now_ms: i64,
+            ) -> Result<(), String> {
+                self.inner
+                    .save_token(hash, label, expires_ms, uses, now_ms)
+                    .await
+            }
+            async fn spend(&self, hash: &str, now_ms: i64) -> Result<Option<String>, String> {
+                self.inner.spend(hash, now_ms).await
+            }
+            async fn add(&self, $e: &Enrolled) -> Result<bool, String> {
+                let $s = self;
+                $add
+            }
+            async fn revoke(&self, instance_id: &str, now_ms: i64) -> Result<bool, String> {
+                self.inner.revoke(instance_id, now_ms).await
+            }
+            async fn list(&self) -> Result<Vec<Enrolled>, String> {
+                let $s = self;
+                $list
+            }
+            async fn gc(&self, tombstone_ms: i64, now_ms: i64, limit: i64) -> Result<u64, String> {
+                self.inner.gc(tombstone_ms, now_ms, limit).await
+            }
+        }
+    };
+}
+
+delegate_store!(FlakyList, |s, e| add {
+    s.inner.add(e).await
+} list {
+    if s.fail_list.load(Ordering::SeqCst) {
+        return Err("connection refused".into());
+    }
+    s.inner.list().await
+});
+
+delegate_store!(StalledAdd, |s, e| add {
+    if s.armed.swap(false, Ordering::SeqCst) {
+        s.entered.notify_one();
+        s.release.notified().await;
+    }
+    s.inner.add(e).await
+} list {
+    s.inner.list().await
+});
+
+/// Wait for a signal, but never hang the suite.
+async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), f)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+fn listed(v: &[Enrolled], id: &str) -> bool {
+    v.iter().any(|e| e.instance_id == id)
 }
 
 impl Cp {
@@ -83,6 +201,36 @@ impl Cp {
         assert_eq!(s, 201, "{v}");
         assert_eq!(v["label"], label);
         v["token"].as_str().unwrap().to_string()
+    }
+    async fn enroll(&self, k: &InstanceKey, token: &str) -> (u16, Value) {
+        let env = self.sign(k, "enroll", json!({"token": token}));
+        self.post("/api/instances/enroll", &env).await
+    }
+    async fn revoke(&self, id: &str) -> (u16, Value) {
+        let r = self
+            .http
+            .delete(format!("{}/api/runtime/instances/enrolled/{id}", self.base))
+            .send()
+            .await
+            .unwrap();
+        let s = r.status().as_u16();
+        (s, r.json().await.unwrap_or(Value::Null))
+    }
+    async fn get(&self, route: &str) -> (u16, Value) {
+        let r = self
+            .http
+            .get(format!("{}{route}", self.base))
+            .send()
+            .await
+            .unwrap();
+        let s = r.status().as_u16();
+        (s, r.json().await.unwrap_or(Value::Null))
+    }
+    fn now(&self) -> i64 {
+        self.clock.load(Ordering::SeqCst)
+    }
+    fn advance(&self, ms: i64) {
+        self.clock.fetch_add(ms, Ordering::SeqCst);
     }
 }
 
@@ -181,4 +329,337 @@ async fn enrollment_is_off_unless_trust_is_enroll() {
         .post("/api/runtime/instances/enrollments", &json!({"label": "x"}))
         .await;
     assert_eq!(s, 409);
+}
+
+/// Two servers behind one shared enrolled set (what Postgres gives): an enrollment or a
+/// revocation made on one reaches the other on its next reconcile, a tombstone keeps the
+/// key out until it is collected, and then a new token enrolls it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_servers_share_enrollment_and_revocation() {
+    let clock = new_clock();
+    let book = Arc::new(MemEnroll::default());
+    let shared = || -> Option<Arc<dyn EnrollStore>> { Some(book.clone()) };
+    let a = serve(
+        state_with(&clock, &[], shared(), Some(STALE_MS)),
+        clock.clone(),
+    )
+    .await;
+    let b = serve(
+        state_with(&clock, &[], shared(), Some(STALE_MS)),
+        clock.clone(),
+    )
+    .await;
+    assert_eq!(a.state.reconcile_enrolled().await.unwrap(), 0);
+    assert_eq!(b.state.reconcile_enrolled().await.unwrap(), 0);
+    let k = InstanceKey::from_seed([50; 32]);
+
+    // Enrolled on A: A trusts it at once, B only after it re-reads the set.
+    let token = a.mint("edge-k", None).await;
+    let (s, v) = a.enroll(&k, &token).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(a.register(&k).await.0, 200);
+    let (s, v) = b.register(&k).await;
+    assert_eq!(s, 403, "B has not read the set yet: {v}");
+    assert_eq!(b.state.reconcile_enrolled().await.unwrap(), 1);
+    let (s, v) = b.register(&k).await;
+    assert_eq!(s, 200, "B picked up A's enrollment: {v}");
+
+    // Revoked on A: A refuses at once; B keeps its last read until it reconciles.
+    let (s, v) = a.revoke(k.id()).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["revoked"], true);
+    assert_eq!(v["failed_tasks"], 0);
+    let (s, v) = a.register(&k).await;
+    assert_eq!(s, 403, "A stopped trusting at once: {v}");
+    assert!(b.state.gate.is_trusted(k.id(), b.now()));
+    assert_eq!(b.register(&k).await.0, 200, "B has not reconciled yet");
+    b.state.sweep_once().await;
+    assert!(!b.state.gate.is_enrolled(k.id()));
+    let (s, v) = b.register(&k).await;
+    assert_eq!(s, 403, "B stopped trusting after its sweep: {v}");
+    assert!(book.is_tombstoned(k.id()), "the revocation is a tombstone");
+    assert!(!listed(&book.list().await.unwrap(), k.id()));
+
+    // While the tombstone lives, a new token does not bring the key back (on either server).
+    let fresh = b.mint("edge-k-again", None).await;
+    let (s, v) = b.enroll(&k, &fresh).await;
+    assert_eq!(s, 403, "the tombstone wins: {v}");
+    assert!(v["error"].as_str().unwrap().contains("revoked"), "{v}");
+    assert_eq!(b.register(&k).await.0, 403);
+    assert!(book.is_tombstoned(k.id()));
+    // Not yet old enough to collect.
+    b.advance(enroll::REVOKE_GC_MS - 1_000);
+    b.state.collect_enroll_garbage().await.unwrap();
+    assert!(book.is_tombstoned(k.id()), "a young tombstone stays");
+
+    // Past the window it is collected, and a new token enrolls the key again.
+    b.advance(2_000);
+    assert!(b.state.collect_enroll_garbage().await.unwrap() >= 1);
+    assert!(!book.is_tombstoned(k.id()));
+    let again = b.mint("edge-k-third", None).await;
+    let (s, v) = b.enroll(&k, &again).await;
+    assert_eq!(s, 200, "{v}");
+    // An hour passed without a sweep, so both servers' sets are stale (fail closed) until
+    // they read the set again.
+    let (s, v) = b.register(&k).await;
+    assert_eq!(s, 503, "no sweep for an hour: B fails closed: {v}");
+    assert_eq!(a.state.reconcile_enrolled().await.unwrap(), 1);
+    assert_eq!(b.state.reconcile_enrolled().await.unwrap(), 1);
+    assert_eq!(b.register(&k).await.0, 200);
+    assert_eq!(a.register(&k).await.0, 200);
+}
+
+/// A server that cannot re-read a shared enrolled set stops trusting enrolled ids once its
+/// last read is older than the window (503, retryable), but the static allowlist is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_cannot_read_the_enrolled_set_fails_closed() {
+    let clock = new_clock();
+    let book = Arc::new(FlakyList::default());
+    let listed_key = InstanceKey::from_seed([60; 32]);
+    let k = InstanceKey::from_seed([61; 32]);
+    let cp = serve(
+        state_with(
+            &clock,
+            &[listed_key.id()],
+            Some(book.clone()),
+            Some(STALE_MS),
+        ),
+        clock.clone(),
+    )
+    .await;
+    cp.state.reconcile_enrolled().await.unwrap();
+    let token = cp.mint("edge-k", None).await;
+    assert_eq!(cp.enroll(&k, &token).await.0, 200);
+    assert_eq!(cp.register(&k).await.0, 200);
+    assert_eq!(cp.register(&listed_key).await.0, 200);
+
+    // The store cannot be read: the reconcile fails, and the sweep survives it.
+    book.fail_list.store(true, Ordering::SeqCst);
+    assert!(cp.state.reconcile_enrolled().await.is_err());
+    cp.state.sweep_once().await;
+    // Still inside the window of the last good read.
+    cp.advance(STALE_MS - 1_000);
+    assert_eq!(cp.register(&k).await.0, 200, "inside the window");
+
+    // Past it: enrolled ids are not trusted (503), allowlisted ones are.
+    cp.advance(2_000);
+    assert!(cp.state.gate.is_enrolled(k.id()));
+    assert!(!cp.state.gate.is_trusted(k.id(), cp.now()));
+    let (s, v) = cp.register(&k).await;
+    assert_eq!(s, 503, "fail closed: {v}");
+    assert!(v["error"].as_str().unwrap().contains("enrolled"), "{v}");
+    let (s, v) = cp.register(&listed_key).await;
+    assert_eq!(
+        s, 200,
+        "the static allowlist does not depend on the store: {v}"
+    );
+    assert!(cp.state.gate.is_trusted(listed_key.id(), cp.now()));
+    assert!(
+        cp.state.reconcile_enrolled().await.is_err(),
+        "still failing"
+    );
+    assert_eq!(cp.register(&k).await.0, 503);
+
+    // The store is back: one good read restores trust.
+    book.fail_list.store(false, Ordering::SeqCst);
+    assert_eq!(cp.state.reconcile_enrolled().await.unwrap(), 1);
+    assert!(cp.state.gate.is_trusted(k.id(), cp.now()));
+    let (s, v) = cp.register(&k).await;
+    assert_eq!(s, 200, "trusted again: {v}");
+}
+
+/// An enrollment that spent its token but has not stored yet, racing a revocation of the
+/// same key: across servers the tombstone decides, and on one server the revoke waits for
+/// the enroll (enroll lock) and then removes it. Either way the key ends untrusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enroll_racing_a_revoke_never_restores_trust() {
+    // Across servers: A's enroll is held in `add` while B revokes the key.
+    let clock = new_clock();
+    let book = Arc::new(StalledAdd::default());
+    let shared = || -> Option<Arc<dyn EnrollStore>> { Some(book.clone()) };
+    let a = serve(
+        state_with(&clock, &[], shared(), Some(STALE_MS)),
+        clock.clone(),
+    )
+    .await;
+    let b = serve(
+        state_with(&clock, &[], shared(), Some(STALE_MS)),
+        clock.clone(),
+    )
+    .await;
+    a.state.reconcile_enrolled().await.unwrap();
+    b.state.reconcile_enrolled().await.unwrap();
+    let k = InstanceKey::from_seed([70; 32]);
+    let token = a.mint("edge-k", None).await;
+    book.armed.store(true, Ordering::SeqCst);
+    let enrolling = {
+        let (a, k, token) = (a.clone(), InstanceKey::from_seed([70; 32]), token.clone());
+        tokio::spawn(async move { a.enroll(&k, &token).await })
+    };
+    within("A's enroll to reach the store", book.entered.notified()).await;
+    let (s, v) = b.revoke(k.id()).await;
+    assert_eq!(s, 404, "nothing was enrolled yet: {v}");
+    assert_eq!(v["error"], "not enrolled");
+    assert!(
+        book.inner.is_tombstoned(k.id()),
+        "a tombstone is written anyway"
+    );
+    book.release.notify_one();
+    let (s, v) = within("A's enroll", enrolling).await.unwrap();
+    assert_eq!(s, 403, "the revocation wins: {v}");
+    assert!(v["error"].as_str().unwrap().contains("revoked"), "{v}");
+    assert!(!a.state.gate.is_enrolled(k.id()));
+    assert_eq!(a.register(&k).await.0, 403);
+    assert!(!listed(&book.list().await.unwrap(), k.id()));
+    a.state.reconcile_enrolled().await.unwrap();
+    b.state.reconcile_enrolled().await.unwrap();
+    assert_eq!(a.register(&k).await.0, 403);
+    assert_eq!(b.register(&k).await.0, 403);
+
+    // One server: the DELETE waits for the enroll in flight, then revokes what it stored.
+    let clock = new_clock();
+    let book = Arc::new(StalledAdd::default());
+    let cp = serve(
+        state_with(&clock, &[], Some(book.clone()), None),
+        clock.clone(),
+    )
+    .await;
+    let k = InstanceKey::from_seed([71; 32]);
+    let token = cp.mint("edge-k", None).await;
+    book.armed.store(true, Ordering::SeqCst);
+    let enrolling = {
+        let (cp, k, token) = (cp.clone(), InstanceKey::from_seed([71; 32]), token.clone());
+        tokio::spawn(async move { cp.enroll(&k, &token).await })
+    };
+    within("the enroll to reach the store", book.entered.notified()).await;
+    let revoking = {
+        let (cp, id) = (cp.clone(), k.id().to_string());
+        tokio::spawn(async move { cp.revoke(&id).await })
+    };
+    // Give the DELETE ample time to run if it did not wait; it must not have touched the
+    // store or answered.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!revoking.is_finished(), "the revoke waits for the enroll");
+    assert!(!book.inner.is_tombstoned(k.id()));
+    book.release.notify_one();
+    let (s, v) = within("the enroll", enrolling).await.unwrap();
+    assert_eq!(s, 200, "stored before the revoke ran: {v}");
+    let (s, v) = within("the revoke", revoking).await.unwrap();
+    assert_eq!(s, 200, "it revoked the enrollment that landed: {v}");
+    assert_eq!(v["revoked"], true);
+    assert!(!cp.state.gate.is_enrolled(k.id()));
+    assert_eq!(cp.register(&k).await.0, 403);
+    assert!(book.inner.is_tombstoned(k.id()));
+    assert!(!listed(&book.list().await.unwrap(), k.id()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_static_allowlisted_id_is_refused_and_keeps_its_registration() {
+    let clock = new_clock();
+    let book = Arc::new(MemEnroll::default());
+    let k = InstanceKey::from_seed([80; 32]);
+    let cp = serve(
+        state_with(&clock, &[k.id()], Some(book.clone()), None),
+        clock.clone(),
+    )
+    .await;
+    let (s, v) = cp.register(&k).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["registered"], true);
+
+    let (s, v) = cp.revoke(k.id()).await;
+    assert_eq!(s, 409, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("NOETL_INSTANCE_TRUSTED_IDS"),
+        "{v}"
+    );
+    assert!(!book.is_tombstoned(k.id()), "nothing changed in the store");
+
+    let (s, v) = cp.get("/api/runtime/instances").await;
+    assert_eq!(s, 200);
+    assert_eq!(v["count"], 1, "still registered: {v}");
+    assert_eq!(v["instances"][0]["instance_id"], k.id());
+    let (s, v) = cp.register(&k).await;
+    assert_eq!(s, 200, "still trusted: {v}");
+    assert_eq!(v["renewed"], true, "the old registration was kept: {v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_fails_the_tasks_addressed_to_the_instance() {
+    let cp = start(true).await;
+    let k = InstanceKey::from_seed([90; 32]);
+    let other = InstanceKey::from_seed([91; 32]);
+    let token = cp.mint("edge-k", None).await;
+    assert_eq!(cp.enroll(&k, &token).await.0, 200);
+    assert_eq!(cp.register(&k).await.0, 200);
+
+    let task = |to: &str| NewTask {
+        from: other.id().to_string(),
+        to: to.to_string(),
+        playbook: PlaybookRef {
+            path: "edge/hello".into(),
+            sha256: None,
+        },
+        payload: json!({"n": 1}),
+        deadline_ms: Some(60_000),
+        reply: None,
+    };
+    let (to_k, to_other) = {
+        let mut b = cp.state.board.lock().unwrap();
+        (
+            b.submit(task(k.id()), cp.now()).unwrap(),
+            b.submit(task(other.id()), cp.now()).unwrap(),
+        )
+    };
+
+    let (s, v) = cp.revoke(k.id()).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["failed_tasks"], 1, "{v}");
+    {
+        let b = cp.state.board.lock().unwrap();
+        let t = b.get(k.id(), &to_k).unwrap();
+        assert_eq!(t.state, State::Failed);
+        assert!(
+            t.error.as_deref().unwrap_or_default().contains("revoked"),
+            "{:?}",
+            t.error
+        );
+        assert_eq!(
+            b.get(other.id(), &to_other).unwrap().state,
+            State::Queued,
+            "tasks for other instances are untouched"
+        );
+    }
+    let (s, v) = cp.get("/api/runtime/instances").await;
+    assert_eq!(s, 200);
+    assert_eq!(v["count"], 0, "the registration was dropped: {v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn minting_over_the_token_cap_is_429() {
+    let clock = new_clock();
+    // `..Default::default()` cannot fill the private fields from outside the crate.
+    let mut book = MemEnroll::default();
+    book.max_tokens = 1;
+    let book = Arc::new(book);
+    let cp = serve(state_with(&clock, &[], Some(book.clone()), None), clock).await;
+    cp.mint("one", None).await;
+    let (s, v) = cp
+        .post(
+            "/api/runtime/instances/enrollments",
+            &json!({"label": "two", "ttl_secs": 600}),
+        )
+        .await;
+    assert_eq!(s, 429, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains(enroll::TOO_MANY_TOKENS),
+        "{v}"
+    );
+    assert_eq!(book.token_count(), 1);
 }
