@@ -394,6 +394,58 @@ impl Board {
         out
     }
 
+    /// Lease one specific task to `instance` (push delivery). `None` if it is not claimable.
+    pub fn claim_one(&mut self, instance: &str, task_id: &str, now: i64) -> Option<Claimed> {
+        let t = self.tasks.get_mut(task_id)?;
+        let free =
+            t.state == State::Queued || (t.state == State::Claimed && t.lease_until_ms <= now);
+        // A held task (its submit is not durable yet) is never pushed either.
+        if t.held || t.to != instance || !free || now >= t.deadline_ms {
+            return None;
+        }
+        let claim = new_id("claim");
+        t.state = State::Claimed;
+        t.attempts += 1;
+        t.claim_id = Some(claim.clone());
+        t.lease_until_ms = (now + self.visibility_ms).min(t.deadline_ms);
+        t.rev += 1;
+        self.changed.insert(t.task_id.clone());
+        Some(Claimed {
+            task_id: t.task_id.clone(),
+            claim_id: claim,
+            from: t.from.clone(),
+            playbook: t.playbook.clone(),
+            payload: t.payload.clone(),
+            deadline_ms: t.deadline_ms,
+            attempt: t.attempts,
+        })
+    }
+
+    /// Give a claim back (a push that was not accepted): the task is queued again at once,
+    /// instead of waiting for the lease to lapse. No-op unless `claim_id` is still current.
+    pub fn release(&mut self, task_id: &str, claim_id: &str) -> bool {
+        let Some(t) = self.tasks.get_mut(task_id) else {
+            return false;
+        };
+        if t.state != State::Claimed || t.claim_id.as_deref() != Some(claim_id) {
+            return false;
+        }
+        t.state = State::Queued;
+        t.claim_id = None;
+        t.lease_until_ms = 0;
+        t.rev += 1;
+        self.changed.insert(task_id.to_string());
+        true
+    }
+
+    /// Is `claim_id` still the live claim on `task_id` (not completed, failed, expired,
+    /// released or re-claimed since)?
+    pub fn claim_is_current(&self, task_id: &str, claim_id: &str) -> bool {
+        self.tasks
+            .get(task_id)
+            .is_some_and(|t| t.state == State::Claimed && t.claim_id.as_deref() == Some(claim_id))
+    }
+
     /// Does `instance` have anything claimable now?
     pub fn has_work(&self, instance: &str, now: i64) -> bool {
         self.inbox.get(instance).is_some_and(|q| {
@@ -736,6 +788,66 @@ mod tests {
                 now,
             )
             .unwrap()
+    }
+
+    /// Push claims: only the named target's, only a free and unheld task; a lapsed lease is
+    /// free again.
+    #[test]
+    fn claim_one_takes_only_a_free_task_for_its_target() {
+        let mut b = Board::new(10_000);
+        let id = new(&mut b, 0);
+        assert!(b.claim_one(A, &id, 1).is_none(), "wrong target");
+        assert!(b.claim_one(B, "task-nope", 1).is_none(), "unknown task");
+        let c = b.claim_one(B, &id, 1).expect("claimed");
+        assert_eq!((c.task_id.as_str(), c.attempt), (id.as_str(), 1));
+        assert!(b.claim_is_current(&id, &c.claim_id));
+        assert!(b.claim_one(B, &id, 2).is_none(), "already claimed");
+        assert!(b.claim(B, 4, 2).is_empty(), "nothing left to pull");
+        let again = b.claim_one(B, &id, 10_001).expect("lease lapsed");
+        assert_ne!(again.claim_id, c.claim_id);
+        assert!(!b.claim_is_current(&id, &c.claim_id), "stale claim");
+
+        let held = b
+            .submit_held(
+                NewTask {
+                    from: A.into(),
+                    to: B.into(),
+                    playbook: PlaybookRef {
+                        path: "edge/probe".into(),
+                        sha256: None,
+                    },
+                    payload: json!({}),
+                    deadline_ms: Some(60_000),
+                    reply: None,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(
+            b.claim_one(B, &held, 1).is_none(),
+            "a held task is never pushed"
+        );
+        let late = new(&mut b, 0);
+        assert!(b.claim_one(B, &late, 60_000).is_none(), "past its deadline");
+    }
+
+    /// Release gives the task back to the inbox, but only for the current claim.
+    #[test]
+    fn release_needs_the_current_claim() {
+        let mut b = Board::new(10_000);
+        let id = new(&mut b, 0);
+        let c = b.claim_one(B, &id, 1).unwrap();
+        assert!(!b.release(&id, "claim-stale"), "wrong claim id");
+        assert!(!b.release("task-nope", &c.claim_id), "unknown task");
+        assert!(b.claim_is_current(&id, &c.claim_id), "untouched");
+        assert!(b.release(&id, &c.claim_id));
+        assert!(!b.claim_is_current(&id, &c.claim_id));
+        assert!(!b.release(&id, &c.claim_id), "twice is a no-op");
+        let pulled = b.claim(B, 4, 2);
+        assert_eq!(pulled.len(), 1, "back in the inbox at once");
+        // The old push claim cannot release the pull's claim.
+        assert!(!b.release(&id, &c.claim_id));
+        assert!(b.claim_is_current(&id, &pulled[0].claim_id));
     }
 
     /// A task that landed on the board and was then failed by a revocation of its target

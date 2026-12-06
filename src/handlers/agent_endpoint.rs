@@ -234,26 +234,55 @@ impl CallbackPolicy {
 
     /// The URL to call, when its origin is allowed.
     pub fn check(&self, url: &str) -> Result<reqwest::Url, String> {
-        let u = reqwest::Url::parse(url).map_err(|e| format!("callback_url is not a URL: {e}"))?;
+        self.check_as(url, "callback_url", CALLBACK_ORIGINS_ENV)
+            .map_err(|e| match e {
+                PolicyError::Empty => format!(
+                    "callbacks are not enabled on this server ({CALLBACK_ORIGINS_ENV} is empty); poll the task instead"
+                ),
+                PolicyError::Other(m) => m,
+            })
+    }
+
+    /// [`CallbackPolicy::check`] for another use of the same rules: `what` names the URL
+    /// and `env` the variable that lists the allowed origins in the diagnostics.
+    pub fn check_named(&self, url: &str, what: &str, env: &str) -> Result<reqwest::Url, String> {
+        self.check_as(url, what, env).map_err(|e| match e {
+            PolicyError::Empty => {
+                format!("no {what} origin is allowed on this server ({env} is empty)")
+            }
+            PolicyError::Other(m) => m,
+        })
+    }
+
+    fn check_as(&self, url: &str, what: &str, env: &str) -> Result<reqwest::Url, PolicyError> {
+        let other = |m: String| PolicyError::Other(m);
+        let u = reqwest::Url::parse(url).map_err(|e| other(format!("{what} is not a URL: {e}")))?;
         if !matches!(u.scheme(), "https" | "http") {
-            return Err("callback_url must be http(s)".into());
+            return Err(other(format!("{what} must be http(s)")));
         }
         if !u.username().is_empty() || u.password().is_some() {
-            return Err("callback_url must not carry credentials".into());
+            return Err(other(format!("{what} must not carry credentials")));
         }
         if self.origins.is_empty() {
-            return Err(format!(
-                "callbacks are not enabled on this server ({CALLBACK_ORIGINS_ENV} is empty); poll the task instead"
-            ));
+            return Err(PolicyError::Empty);
         }
         let origin = u.origin().ascii_serialization();
         if !self.origins.contains(&origin) {
-            return Err(format!(
-                "callback_url origin {origin} is not in {CALLBACK_ORIGINS_ENV}"
-            ));
+            return Err(other(format!("{what} origin {origin} is not in {env}")));
         }
         Ok(u)
     }
+
+    /// The allowed origins (`scheme://host[:port]`).
+    pub fn origins(&self) -> &[String] {
+        &self.origins
+    }
+}
+
+enum PolicyError {
+    /// No origin is allowed at all.
+    Empty,
+    Other(String),
 }
 
 /// A random 256-bit token, URL-safe.

@@ -7421,7 +7421,7 @@ mod tests {
 // tells "this build has it and nothing happened" apart from "this build predates it".
 // ---------------------------------------------------------------------------
 
-pub const INSTANCE_OUTCOMES: [&str; 23] = [
+pub const INSTANCE_OUTCOMES: [&str; 26] = [
     "registered",
     "renewed",
     "deregistered",
@@ -7442,6 +7442,11 @@ pub const INSTANCE_OUTCOMES: [&str; 23] = [
     "store_restored",
     "enrolled",
     "revoked",
+    "task_pushed",
+    "push_failed",
+    // A push not attempted (every push slot busy) or not sent (the target changed while
+    // its claim was stored); the task stays in the pull inbox.
+    "push_deferred",
     "store_unreadable",
     "store_reconciled",
     // A revocation tombstone that failed to write on a sweep retry; other servers keep
