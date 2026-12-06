@@ -1468,10 +1468,15 @@ impl EnrollStore for HeldRevoke {
 }
 
 /// A re-enrollment (with a token minted after the tombstone) started while a revoke of the
-/// same id is still inside its handler waits for the revoke's local cleanup (deregister,
-/// `fail_target`), which runs under the enroll lock. So the cleanup fails only the OLD task,
-/// and the new enrollment, its registration and a task sent to it afterwards survive, also
-/// across the next reconcile.
+/// same id is in its local cleanup (deregister, `fail_target`), after the store call has
+/// returned, waits for that cleanup: the enroll lock is held through it. So the cleanup
+/// fails only the OLD task, and the new enrollment, its registration and a task sent to it
+/// afterwards survive, also across the next reconcile.
+///
+/// The cleanup is held by the test holding the board lock (a `std` mutex, from its own OS
+/// thread) after the revoke's store call has finished, so the revoke is parked at
+/// `fail_target`, past the point where it used to release the enroll lock. Code that
+/// released the lock before the cleanup lets the re-enroll finish here, and fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_enroll_racing_a_revoke_survives_the_revoke_cleanup() {
     let clock = new_clock();
@@ -1514,22 +1519,49 @@ async fn a_re_enroll_racing_a_revoke_survives_the_revoke_cleanup() {
     within("the revoke to store its tombstone", book.entered.notified()).await;
     assert!(book.inner.is_tombstoned(k.id()));
 
-    // A token minted after the tombstone, redeemed while the revoke is still running.
+    // Hold the board lock on a plain OS thread (it is a std mutex), then let the store call
+    // finish: the revoke's cleanup deregisters, then parks on the board lock in `fail_target`.
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (free_tx, free_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let board = cp.state.board.clone();
+        std::thread::spawn(move || {
+            let _g = board.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = free_rx.recv_timeout(Duration::from_secs(30));
+        })
+    };
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    book.release.notify_one();
+    let registered = || cp.state.registry.lock().unwrap().ids().any(|i| i == k.id());
+    within("the revoke's cleanup to start (deregistered)", async {
+        while registered() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        !revoking.is_finished(),
+        "the revoke is parked in its cleanup"
+    );
+
+    // A token minted after the tombstone, redeemed while the revoke's cleanup is held.
     cp.advance(1_000);
     let fresh = cp.mint("edge-k-again", None).await;
     let enrolling = {
         let (cp, k, fresh) = (cp.clone(), InstanceKey::from_seed([135; 32]), fresh.clone());
         tokio::spawn(async move { cp.enroll(&k, &fresh).await })
     };
-    // Give the enroll ample time to land if it did not wait for the revoke.
+    // Give the enroll ample time to land if it did not wait for the revoke's cleanup.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !enrolling.is_finished(),
-        "the re-enroll waits for the revoke's cleanup"
+        "the re-enroll waits for the revoke's cleanup (enroll lock held through it)"
     );
     assert!(!cp.state.gate.is_enrolled(k.id()));
 
-    book.release.notify_one();
+    free_tx.send(()).unwrap();
+    holder.join().unwrap();
     let (s, v) = within("the revoke", revoking).await.unwrap();
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["failed_tasks"], 1, "only the old task: {v}");
