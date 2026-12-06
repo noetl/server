@@ -54,4 +54,11 @@ echo "$TYPO refused under NOETL_PBC_STRICT=1 as expected"
 build examples/pure_rhai.yaml "$OUT/pure_rhai.wasm"
 python3 ci/wasm_imports.py --none "$OUT/pure_rhai.wasm"
 refuse examples/impure_rhai.yaml
-PBC_V1="$OUT/sum_v1.wasm" PBC_V2="$OUT/sum_v2.wasm" PBC_RHAI="$OUT/pure_rhai.wasm" cargo test -q --test hot_reload -- --nocapture
+# Pure playbooks that fail at run time: `run` must trap (a step failure), not
+# return {"error": ...} bytes the worker would report as success.
+build examples/failing/throw_rhai.yaml "$OUT/throw_rhai.wasm"
+python3 ci/wasm_imports.py --none "$OUT/throw_rhai.wasm"
+build examples/failing/loop_forever.yaml "$OUT/loop_forever.wasm"
+PBC_V1="$OUT/sum_v1.wasm" PBC_V2="$OUT/sum_v2.wasm" PBC_RHAI="$OUT/pure_rhai.wasm" \
+  PBC_THROW="$OUT/throw_rhai.wasm" PBC_LOOP="$OUT/loop_forever.wasm" \
+  cargo test -q --test hot_reload -- --nocapture

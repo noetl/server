@@ -21,7 +21,12 @@
 //! - `alloc(len) -> ptr`
 //! - `run(ptr, len) -> (out_ptr << 32) | out_len`. Input is JSON
 //!   `{"workload": {...}}` (or the workload object itself). Output is JSON
-//!   [`Outcome`], or `{"error": "..."}`.
+//!   [`Outcome`]. A drive error (a rhai error or rail, a stalled graph, ...)
+//!   **traps** (`unreachable`): the worker ABI has no error channel and treats
+//!   any returned bytes as success, so only a trap makes it a step failure.
+//! - `last_error() -> packed ptr/len`: the message of the error that made the
+//!   last `run` trap, e.g. `step 'x': Rhai error: ...` (empty if none). A host
+//!   that keeps the instance after the trap can read the reason here.
 //! - `digest() -> packed ptr/len`: the embedded playbook's `sha256:` digest,
 //!   so a host can check a module against the catalog before running it.
 
@@ -379,17 +384,31 @@ fn run_rhai(step: &str, kind: &str, config: &Value, ctx: &HashMap<String, Value>
 }
 
 /// The JSON round-trip the `run` export performs; native-callable for tests.
-pub fn run_bytes(input: &[u8]) -> Vec<u8> {
+/// `Ok` is the serialized [`Outcome`]; `Err` is the drive error (e.g.
+/// "step 'x': Rhai error: ..."), which the wasm `run` export turns into a trap.
+pub fn try_run_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
+    try_run_playbook_bytes(PLAYBOOK_JSON, PLAYBOOK_DIGEST, input)
+}
+
+/// [`try_run_bytes`] for any playbook (canonical JSON), not just the embedded one.
+pub fn try_run_playbook_bytes(playbook_json: &str, digest: &str, input: &[u8]) -> Result<Vec<u8>, String> {
     let input: Value = if input.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(input).unwrap_or(json!({}))
     };
-    let out = match drive(PLAYBOOK_JSON, PLAYBOOK_DIGEST, &input) {
-        Ok(o) => serde_json::to_value(o).unwrap_or(json!({ "error": "unserialisable outcome" })),
-        Err(e) => json!({ "error": e, "digest": PLAYBOOK_DIGEST }),
-    };
-    serde_json::to_vec(&out).unwrap_or_default()
+    let out = drive(playbook_json, digest, &input)?;
+    // Through `Value`: sorted keys, the module's output format.
+    serde_json::to_value(out)
+        .and_then(|v| serde_json::to_vec(&v))
+        .map_err(|e| format!("unserialisable outcome: {e}"))
+}
+
+// The last `run` failure's message (empty after a successful `run`), for the
+// `last_error` export.
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static LAST_ERROR: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -417,13 +436,29 @@ pub extern "C" fn run(input_ptr: *const u8, input_len: usize) -> i64 {
     } else {
         unsafe { std::slice::from_raw_parts(input_ptr, input_len) }
     };
-    pack(run_bytes(input))
+    match try_run_bytes(input) {
+        Ok(out) => {
+            LAST_ERROR.with(|l| l.borrow_mut().clear());
+            pack(out)
+        }
+        Err(e) => {
+            LAST_ERROR.with(|l| *l.borrow_mut() = e.into_bytes());
+            // The worker ABI has no error channel: only a trap is a failure.
+            core::arch::wasm32::unreachable()
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
 pub extern "C" fn digest() -> i64 {
     pack(PLAYBOOK_DIGEST.as_bytes().to_vec())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn last_error() -> i64 {
+    pack(LAST_ERROR.with(|l| l.borrow().clone()))
 }
 
 #[cfg(test)]
@@ -640,8 +675,20 @@ mod tests {
 
     #[test]
     fn the_same_input_gives_the_same_bytes() {
-        let a = run_bytes(br#"{"workload":{"a":7}}"#);
-        let b = run_bytes(br#"{"workload":{"a":7}}"#);
+        let a = try_run_bytes(br#"{"workload":{"a":7}}"#).unwrap();
+        let b = try_run_bytes(br#"{"workload":{"a":7}}"#).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// A drive error is an `Err` (the wasm `run` traps on it), never an `Ok`
+    /// carrying `{"error": ...}` that a worker would report as success.
+    #[test]
+    fn a_failing_drive_is_an_err_not_output() {
+        let (_, pb) = one_rhai_step("throw \"no\"");
+        let e = try_run_playbook_bytes(&pb, "sha256:x", b"{}").unwrap_err();
+        assert!(e.contains("step 'start'") && e.contains("Rhai error"), "{e}");
+        let (_, ok) = one_rhai_step("40 + 2");
+        let out: Value = serde_json::from_slice(&try_run_playbook_bytes(&ok, "sha256:x", b"{}").unwrap()).unwrap();
+        assert_eq!(out["result"], json!(42), "{out}");
     }
 }

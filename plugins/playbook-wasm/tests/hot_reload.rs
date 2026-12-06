@@ -191,6 +191,74 @@ fn compile_load_run_and_hot_reload() {
     );
 }
 
+/// The worker's default plug-in fuel (`worker/src/plugin.rs`, `NOETL_WASM_FUEL`).
+const WORKER_DEFAULT_FUEL: u64 = 10_000_000_000;
+
+/// Call `run` the way the worker does, then (on the SAME instance, as a host
+/// that keeps it would) read `last_error`. Returns the `run` result with its
+/// wasmtime error intact, and the `last_error` text.
+fn run_then_last_error(host: &Host, module: &Module, input: &[u8], fuel: u64) -> (Result<Vec<u8>, wasmtime::Error>, String, u64) {
+    let mut store = Store::new(&host.engine, ());
+    store.set_fuel(fuel).unwrap();
+    let instance = Linker::new(&host.engine).instantiate(&mut store, module).unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let alloc = instance.get_typed_func::<u32, u32>(&mut store, "alloc").unwrap();
+    let ptr = alloc.call(&mut store, input.len() as u32).unwrap();
+    memory.write(&mut store, ptr as usize, input).unwrap();
+    let run = instance.get_typed_func::<(u32, u32), i64>(&mut store, "run").unwrap();
+    let read = |store: &Store<()>, packed: i64| {
+        let (p, l) = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
+        let mut out = vec![0u8; l];
+        memory.read(store, p, &mut out).unwrap();
+        out
+    };
+    let result = run.call(&mut store, (ptr, input.len() as u32)).map(|packed| read(&store, packed));
+    let used = fuel - store.get_fuel().unwrap();
+    // Enough fuel to copy a message out, whatever `run` left.
+    store.set_fuel(100_000_000).unwrap();
+    let last = instance.get_typed_func::<(), i64>(&mut store, "last_error").unwrap();
+    let packed = last.call(&mut store, ()).unwrap();
+    (result, String::from_utf8(read(&store, packed)).unwrap(), used)
+}
+
+/// A pure playbook that fails at run time traps `run` (the worker sees a step
+/// failure), instead of returning `{"error": ...}` bytes it would report as
+/// success; `last_error` then names the reason. ci/hot_reload.sh sets
+/// PBC_THROW / PBC_LOOP.
+#[test]
+fn a_failing_compiled_playbook_traps() {
+    let (Ok(throw), Ok(looping)) = (std::env::var("PBC_THROW"), std::env::var("PBC_LOOP")) else {
+        eprintln!("skipped: PBC_THROW/PBC_LOOP not set (run ci/hot_reload.sh)");
+        return;
+    };
+    let mut host = Host::new();
+
+    let m = host.ensure("compiled/failing/throw_rhai", 1, &std::fs::read(&throw).unwrap()).clone();
+    let (r, last, used) = run_then_last_error(&host, &m, b"{}", WORKER_DEFAULT_FUEL);
+    let err = r.expect_err("a throwing rhai step must trap, not return output");
+    assert_eq!(err.downcast_ref::<wasmtime::Trap>(), Some(&wasmtime::Trap::UnreachableCodeReached), "{err:#}");
+    assert!(last.contains("step 'start'") && last.contains("Rhai error") && last.contains("refused: no snow today"), "{last}");
+    eprintln!("throw_rhai: trap ({used} fuel), last_error = {last}");
+
+    let m =host.ensure("compiled/failing/loop_forever", 1, &std::fs::read(&looping).unwrap()).clone();
+    let t = std::time::Instant::now();
+    let (r, last, used) = run_then_last_error(&host, &m, b"{}", WORKER_DEFAULT_FUEL);
+    let took = t.elapsed();
+    let err = r.expect_err("an endless rhai loop must trap, not return output");
+    let trap = err.downcast_ref::<wasmtime::Trap>().copied();
+    eprintln!("loop_forever: {trap:?} after {took:?} ({used} fuel), last_error = {last}");
+    // Under the worker's default fuel, the module's own operations rail stops
+    // it first: a deterministic rhai error, not fuel exhaustion.
+    assert_eq!(trap, Some(wasmtime::Trap::UnreachableCodeReached), "{err:#}");
+    assert!(last.contains("Rhai error") && last.contains("Too many operations"), "{last}");
+    assert!(took < std::time::Duration::from_secs(30), "loop_forever took {took:?}");
+
+    // Starved of fuel, the same module still traps (the host's line of defence).
+    let (r, _, _) = run_then_last_error(&host, &m, b"{}", 10_000_000);
+    let err = r.expect_err("starved run must trap");
+    assert_eq!(err.downcast_ref::<wasmtime::Trap>(), Some(&wasmtime::Trap::OutOfFuel), "{err:#}");
+}
+
 /// The pure-rhai module (ci/hot_reload.sh sets PBC_RHAI) gives, in the
 /// worker-shaped host, byte-for-byte what the native drive gives.
 #[test]
