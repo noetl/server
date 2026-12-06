@@ -1336,10 +1336,9 @@ mod tests {
     }
 
     /// Codex r6 P1: noetl-rhai-pure 0.1.0 does not lex Rhai raw strings, so
-    /// `let s = #"a" b"#; sleep(30)` bypasses the purity scan. 0.1.1 fixes
-    /// this; keep the case ignored until that crate is on crates.io.
+    /// `let s = #"a" b"#; sleep(30)` bypasses the purity scan. Fixed in 0.1.1,
+    /// which this crate now pins.
     #[test]
-    #[ignore = "needs noetl-rhai-pure 0.1.1 raw-string fix"]
     fn compile_check_refuses_a_raw_string_that_hides_sleep() {
         let yaml = concat!(
             "apiVersion: noetl.io/v2\nkind: Playbook\n",

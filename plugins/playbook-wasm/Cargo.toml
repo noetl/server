@@ -36,7 +36,7 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "std"
 # noetl-tools below still brings a git copy of it (the worker's, for parity).
 # The worker's rhai, exactly (noetl/worker Cargo.lock): parity is per version.
 rhai = { version = "=1.26.1", default-features = false }
-noetl-rhai-pure = "0.1.0"
+noetl-rhai-pure = "0.1.1"
 
 # wasm32: no clock. rhai's own `timestamp` (the only path to web-time /
 # wasm-bindgen) is removed, so the module keeps zero imports. Pure scripts
