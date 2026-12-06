@@ -6,6 +6,7 @@
 //! proves the caller holds the key, and the log line is about a real instance.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use serde::Deserialize;
@@ -103,6 +104,11 @@ pub struct Gate {
     /// `NOETL_INSTANCE_TRUST=enroll`: ids that redeemed an enrollment token are trusted too.
     pub enroll: bool,
     enrolled: RwLock<HashSet<String>>,
+    /// Enrolled ids are trusted only before this time (ms). `i64::MAX` (the default) for a
+    /// single process whose set cannot go stale; with a shared store each successful read
+    /// pushes it [`super::enroll::ENROLL_STALE_MS`] ahead, so a server that cannot read the
+    /// set stops trusting enrolled ids (fail closed) instead of trusting a revoked one.
+    enrolled_fresh_until: AtomicI64,
 }
 
 #[derive(Default)]
@@ -120,10 +126,11 @@ impl Gate {
             nonces: Mutex::new(Nonces::default()),
             enroll: false,
             enrolled: RwLock::default(),
+            enrolled_fresh_until: AtomicI64::new(i64::MAX),
         }
     }
 
-    /// Trust these ids in addition to the allowlist (enrollment mode).
+    /// Trust this id in addition to the allowlist (enrollment mode).
     pub fn enroll_id(&self, id: &str) {
         self.enrolled
             .write()
@@ -138,14 +145,33 @@ impl Gate {
             .remove(id)
     }
 
-    pub fn is_trusted(&self, id: &str) -> bool {
+    /// Replace the enrolled set with what the store holds (the sweep's reconcile). Returns
+    /// the set it replaced, so the caller can tell which ids were revoked elsewhere.
+    pub fn set_enrolled(&self, ids: HashSet<String>) -> HashSet<String> {
+        std::mem::replace(
+            &mut *self.enrolled.write().unwrap_or_else(|p| p.into_inner()),
+            ids,
+        )
+    }
+
+    /// Trust enrolled ids until `until_ms` (see `enrolled_fresh_until`).
+    pub fn enrolled_fresh_until(&self, until_ms: i64) {
+        self.enrolled_fresh_until.store(until_ms, Ordering::SeqCst);
+    }
+
+    /// Is this id in the enrolled set (ignoring staleness)? For the admin routes and tests.
+    pub fn is_enrolled(&self, id: &str) -> bool {
+        self.enrolled
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id)
+    }
+
+    pub fn is_trusted(&self, id: &str, now_ms: i64) -> bool {
         self.trust.admits(id)
             || (self.enroll
-                && self
-                    .enrolled
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .contains(id))
+                && now_ms < self.enrolled_fresh_until.load(Ordering::SeqCst)
+                && self.is_enrolled(id))
     }
 
     pub fn from_env() -> Self {
@@ -174,7 +200,18 @@ impl Gate {
         now_ms: i64,
     ) -> Result<Admitted, Refusal> {
         let a = self.admit_untrusted(env, purpose, now_ms)?;
-        if !self.is_trusted(&a.instance_id) {
+        if !self.is_trusted(&a.instance_id, now_ms) {
+            if self.enroll
+                && self.is_enrolled(&a.instance_id)
+                && now_ms >= self.enrolled_fresh_until.load(Ordering::SeqCst)
+            {
+                // Fail closed: the enrolled set could not be re-read, so a revocation made
+                // on another server may be missing from it.
+                return Err(refuse(
+                    503,
+                    "enrolled instances cannot be checked right now (the enrolled set has not been read recently); retry",
+                ));
+            }
             let how = if self.enroll {
                 "enroll it with a token (POST /api/instances/enroll) or add it to"
             } else {
