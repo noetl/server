@@ -20,7 +20,8 @@
 //! a revocation beats every token minted before it (and a second revoke moves it forward),
 //! a tombstone is not collected while an older token row is unspent, and GC racing a
 //! revoke that refreshes a tombstone does not delete it; and redeeming the final use of a
-//! pre-revocation token never resurrects the id, even racing GC.
+//! pre-revocation token never resurrects the id, even racing GC. And a mint stuck behind the
+//! advisory lock is cut off by the server-side `lock_timeout`, so it cannot drain the pool.
 //! The tests share the tables and serialize on `PG_LOCK`.
 
 use std::sync::Arc;
@@ -790,5 +791,91 @@ async fn pg_revocation_beats_older_tokens() {
     let t = store.spend("last", now).await.unwrap().unwrap();
     assert!(store.add(&rec(id, now), t.issued_ms).await.unwrap());
 
+    drop_tables(&pool).await;
+}
+
+/// A mint stuck behind the advisory lock gives up on the SERVER (`lock_timeout`), so its
+/// pool connection comes back even when the caller's Tokio timeout dropped the future
+/// first: a pool of 2 survives repeated stuck mints, and minting works once the lock goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_mint_lock_timeout_does_not_drain_the_pool() {
+    use std::time::{Duration, Instant};
+    let _serial = PG_LOCK.lock().await;
+    let Some(pool) = pool().await else {
+        eprintln!("NOETL_TEST_PG_URL unset: skipped");
+        return;
+    };
+    let small = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&pg_url().unwrap())
+        .await
+        .expect("connect the small pool");
+    let mut store = PgEnroll::new(small.clone()).await.unwrap();
+    store.lock_timeout = Duration::from_millis(200);
+    let store = Arc::new(store);
+    let now = now_ms();
+    let far = now + 60 * 60 * 1000;
+
+    // Another session holds the mint lock (on the big pool, outside `small`).
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('noetl.instance_enroll_tokens'))")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    // 4 concurrent mints on 2 connections: each is refused with "timed out", none hangs.
+    let started = Instant::now();
+    let hs: Vec<_> = (0..4)
+        .map(|i| {
+            let s = store.clone();
+            tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    s.save_token(&format!("stuck-{i}"), "s", far, 1, now),
+                )
+                .await
+            })
+        })
+        .collect();
+    for h in hs {
+        let e = h
+            .await
+            .unwrap()
+            .expect("the DB lock_timeout answers well within 2 s")
+            .unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // The Codex case: the caller drops the futures (as the route's Tokio timeout does)
+    // before the DB gives up. The connections still come back: a later mint, with the lock
+    // still held, gets a connection and its own "timed out" rather than an acquire timeout.
+    for i in 0..4 {
+        let r = tokio::time::timeout(
+            Duration::from_millis(30),
+            store.save_token(&format!("dropped-{i}"), "d", far, 1, now),
+        )
+        .await;
+        assert!(r.is_err(), "still behind the lock: cut off by the caller");
+    }
+    let e = tokio::time::timeout(
+        Duration::from_secs(3),
+        store.save_token("after-drop", "a", far, 1, now),
+    )
+    .await
+    .expect("connections were freed by the server-side timeout")
+    .unwrap_err();
+    assert!(e.contains("timed out"), "{e}");
+
+    // Lock released: minting on the same pool works again.
+    holder.rollback().await.unwrap();
+    store
+        .save_token("after-release", "r", far, 1, now)
+        .await
+        .expect("the pool recovered");
+    assert_eq!(count(&pool, "instance_enroll_tokens", "true").await, 1);
+
+    small.close().await;
     drop_tables(&pool).await;
 }

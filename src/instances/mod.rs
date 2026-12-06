@@ -1550,9 +1550,11 @@ fn enroll_startup_failed(why: &str) -> ! {
 /// - 201: minted and stored.
 /// - 400: bad input (label, `ttl_secs`, `uses`).
 /// - 429: at the outstanding-token cap.
-/// - 503: the store failed or did not answer within [`InstanceState::store_timeout`] (the
-///   Postgres store serializes mints on an advisory lock, so this bound keeps a stuck lock
-///   from holding requests and pool connections forever).
+/// - 503: the store failed or did not answer within [`InstanceState::store_timeout`]. The
+///   Postgres store serializes mints on an advisory lock and bounds that wait on the
+///   server (`PgEnroll::lock_timeout`, the same length): that is what frees the pool
+///   connection when the lock is stuck. The Tokio timeout here is the backstop bounding
+///   the request; on its own it drops the future but leaves the query waiting on the lock.
 async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> Response {
     let Some(book) = s.enrollments.clone() else {
         return error(
@@ -1777,7 +1779,11 @@ pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState
             match tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(enroll::PgEnroll::new(pool))
             }) {
-                Ok(p) => Arc::new(p),
+                Ok(mut p) => {
+                    // The DB-side bound on the mint's lock wait matches the route's.
+                    p.lock_timeout = state.store_timeout;
+                    Arc::new(p)
+                }
                 // Same rule as the task store: postgres was asked for, so no silent
                 // fall-back to memory (enrolled ids would vanish on the next restart).
                 Err(e) => store_startup_failed(&format!(
