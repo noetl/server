@@ -12,7 +12,7 @@ use std::time::Duration;
 use noetl_server::instances::gate::{payload, Gate, Trust};
 use noetl_server::instances::identity::InstanceKey;
 use noetl_server::instances::registry::Registry;
-use noetl_server::instances::store::{MemStore, TaskStore};
+use noetl_server::instances::store::{Loaded, MemStore, TaskStore};
 use noetl_server::instances::tasks::{Board, Changes, NewTask, PlaybookRef, Stored};
 use noetl_server::instances::{admin_routes_for, routes_for, InstanceState};
 use serde_json::{json, Value};
@@ -220,6 +220,9 @@ struct TestStore {
     fail_next: AtomicUsize,
     /// Store the rows of the next N writes, then report failure.
     lose_ack_next: AtomicUsize,
+    /// Store the rows of write number N (1-based, counted from when it is set) and then
+    /// report failure; 0 = off.
+    lose_ack_at: AtomicUsize,
 }
 
 fn take_one(n: &AtomicUsize) -> bool {
@@ -249,6 +252,15 @@ impl TaskStore for TestStore {
         if take_one(&self.fail_next) {
             return Err("injected store failure".into());
         }
+        let at = self.lose_ack_at.load(Ordering::SeqCst);
+        if at > 0 {
+            if at == 1 {
+                self.lose_ack_at.store(0, Ordering::SeqCst);
+                self.inner.write(changes).await?;
+                return Err("injected lost acknowledgement".into());
+            }
+            self.lose_ack_at.store(at - 1, Ordering::SeqCst);
+        }
         if take_one(&self.lose_ack_next) {
             self.inner.write(changes).await?;
             return Err("injected lost acknowledgement".into());
@@ -258,6 +270,31 @@ impl TaskStore for TestStore {
 
     async fn load(&self) -> Result<Vec<Stored>, String> {
         self.inner.load().await
+    }
+
+    async fn load_since(&self, since_ms: Option<i64>) -> Result<Loaded, String> {
+        self.inner.load_since(since_ms).await
+    }
+
+    async fn gc(&self, pending_ms: i64, tombstone_ms: i64, limit: i64) -> Result<u64, String> {
+        self.inner.gc(pending_ms, tombstone_ms, limit).await
+    }
+}
+
+impl TestStore {
+    /// Ids of rows that are not tombstones, pending ones included.
+    fn raw_ids(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .inner
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.deleted_ms.is_none())
+            .map(|r| r.stored.task_id.clone())
+            .collect();
+        v.sort();
+        v
     }
 }
 
@@ -348,10 +385,10 @@ async fn a_refused_submit_leaves_no_orphan_row_across_a_restart() {
         )
         .await;
     assert_eq!(s, 503, "{v}");
-    assert_eq!(
-        store.load().await.unwrap().len(),
-        1,
-        "the lost-ack write did land"
+    assert_eq!(store.raw_ids().len(), 1, "the lost-ack write did land");
+    assert!(
+        store.load().await.unwrap().is_empty(),
+        "but only as a pending row, which nobody restores"
     );
     assert!(cp1.state.flush().await, "the next write carries the delete");
     assert!(store.load().await.unwrap().is_empty());
@@ -441,17 +478,9 @@ async fn a_concurrent_flush_does_not_confirm_a_write_still_in_flight() {
         (false, false),
         "both rows durable when flush 2 returns"
     );
-    let mut ids: Vec<String> = store
-        .load()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| r.task_id)
-        .collect();
-    ids.sort();
     let mut want = vec![t1, t2];
     want.sort();
-    assert_eq!(ids, want);
+    assert_eq!(store.raw_ids(), want);
 }
 
 /// Finding 2, end to end: submits whose writes overlap are each acknowledged only once their
@@ -565,9 +594,7 @@ async fn a_flush_whose_caller_is_aborted_mid_write_loses_nothing() {
     let (ok, pending) = waiter.await.unwrap();
     assert!(ok);
     assert!(!pending, "durable only because the row really was written");
-    let rows = store.load().await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].task_id, t1);
+    assert_eq!(store.raw_ids(), vec![t1]);
 }
 
 /// Round 5, cancellation end to end: a submit whose client disconnects mid-write does not
@@ -602,7 +629,8 @@ async fn a_submit_aborted_mid_write_does_not_leave_its_task_held() {
         .await;
     assert!(sent.is_err(), "the client timed out");
     assert_eq!(store.calls.load(Ordering::SeqCst), 1, "it was mid-write");
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    // Two writes (pending, then accepted), 1.5 s each.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
     store.delay_ms.store(0, Ordering::SeqCst);
     assert_eq!(store.load().await.unwrap().len(), 1, "the write finished");
     let (_, v) = cp
@@ -683,7 +711,7 @@ async fn a_hung_store_write_times_out_and_keeps_its_changes() {
     );
     store.delay_ms.store(0, Ordering::SeqCst);
     assert!(state.flush().await);
-    assert_eq!(store.load().await.unwrap().len(), 1);
+    assert_eq!(store.raw_ids().len(), 1);
 }
 
 /// Round 5, rolling replacement: the new process restored before the old one accepted a
@@ -776,4 +804,195 @@ async fn reconcile_picks_up_what_the_old_process_wrote_after_the_new_one_restore
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["state"], "completed");
     assert_eq!(v["result"]["ok"], 1);
+}
+
+/// Round 6: a submit whose first write committed but reported an error is refused (503).
+/// Another process reconciling at any point never adopts it: the row is pending until
+/// accepted, and then tombstoned. A restart does not bring it back either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_submit_whose_write_committed_never_runs_on_another_process() {
+    let a = InstanceKey::from_seed([50; 32]);
+    let b = InstanceKey::from_seed([51; 32]);
+    let store: Arc<TestStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let old = start(&[&a, &b], store.clone(), clock.clone()).await;
+    let new = start(&[&a, &b], store.clone(), clock.clone()).await;
+    for cp in [&old, &new] {
+        cp.register(&a, false).await;
+        cp.register(&b, true).await;
+    }
+    store.lose_ack_next.store(1, Ordering::SeqCst);
+    let (s, v) = old
+        .call(
+            &a,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            submit_body(&b),
+        )
+        .await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(
+        store.raw_ids().len(),
+        1,
+        "the write did commit (as pending)"
+    );
+
+    // The other process reconciles before the refusing one has written its tombstone.
+    assert_eq!(
+        new.state.reconcile().await.unwrap(),
+        0,
+        "a pending row is not adopted"
+    );
+    let (_, v) = new
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+        .await;
+    assert_eq!(task_count(&v), 0, "{v}");
+
+    // The tombstone lands; reconcile, a restart: still nothing to run anywhere.
+    assert!(old.state.flush().await);
+    assert!(store.raw_ids().is_empty(), "tombstoned");
+    new.state.reconcile().await.unwrap();
+    let third = start(&[&a, &b], store.clone(), clock).await;
+    third.register(&a, false).await;
+    third.register(&b, true).await;
+    for cp in [&old, &new, &third] {
+        let (_, v) = cp
+            .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+            .await;
+        assert_eq!(task_count(&v), 0, "{v}");
+    }
+}
+
+/// Round 6: if the accepting write committed but reported an error, its retry confirms it
+/// (same revision, idempotent), so the submit is acknowledged and the task runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepting_write_with_a_lost_ack_is_confirmed_by_its_retry() {
+    let a = InstanceKey::from_seed([52; 32]);
+    let b = InstanceKey::from_seed([53; 32]);
+    let store: Arc<TestStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let cp = start(&[&a, &b], store.clone(), clock).await;
+    cp.register(&a, false).await;
+    cp.register(&b, true).await;
+    store.lose_ack_at.store(2, Ordering::SeqCst); // the pending write lands; the accept "fails"
+    let (s, v) = cp
+        .call(
+            &a,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            submit_body(&b),
+        )
+        .await;
+    assert_eq!(s, 202, "{v}");
+    let rows = store.load().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].pending);
+    let (_, v) = cp
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+        .await;
+    assert_eq!(task_count(&v), 1, "{v}");
+}
+
+/// Round 6: a tombstone written by one process removes the task from another process's
+/// board on its next reconcile, and no later upsert (from a process that still has the
+/// task) writes over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tombstone_propagates_and_is_never_written_over() {
+    let a = InstanceKey::from_seed([54; 32]);
+    let b = InstanceKey::from_seed([55; 32]);
+    let store: Arc<TestStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let one = start(&[&a, &b], store.clone(), clock.clone()).await;
+    let two = start(&[&a, &b], store.clone(), clock.clone()).await;
+    for cp in [&one, &two] {
+        cp.register(&a, false).await;
+        cp.register(&b, true).await;
+    }
+    let (s, v) = one
+        .call(
+            &a,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            submit_body(&b),
+        )
+        .await;
+    assert_eq!(s, 202, "{v}");
+    let id = v["task_id"].as_str().unwrap().to_string();
+    assert_eq!(two.state.reconcile().await.unwrap(), 1, "adopted");
+
+    // Process one retires it (refusal or prune: both are a discard + tombstone).
+    one.state.board.lock().unwrap().discard(&id);
+    assert!(one.state.flush().await);
+    assert!(store.load().await.unwrap().is_empty());
+
+    // Process two still has it and claims it: that write must not resurrect the row.
+    let (_, v) = two
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+        .await;
+    assert_eq!(task_count(&v), 1, "two had not reconciled yet: {v}");
+    assert!(two.state.flush().await);
+    assert!(store.load().await.unwrap().is_empty(), "the tombstone held");
+    let row = store.inner.row(&id).unwrap();
+    assert!(row.deleted_ms.is_some());
+
+    // Two's reconcile drops it: unknown there now.
+    assert!(two.state.reconcile().await.unwrap() >= 1);
+    let (s, _) = two
+        .call(
+            &a,
+            "/api/instances/tasks/status",
+            "task.status",
+            json!({"task_id": id}),
+        )
+        .await;
+    assert_eq!(s, 404);
+}
+
+/// Round 6: a pending row never accepted (its process died mid-submit) is never restored or
+/// adopted and is collected after `PENDING_GC_MS`; tombstones are collected after
+/// `TOMBSTONE_GC_MS`, at most `GC_BATCH` rows per pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_pending_rows_and_old_tombstones_are_collected_in_bounded_batches() {
+    use noetl_server::instances::store::{GC_BATCH, PENDING_GC_MS, TOMBSTONE_GC_MS};
+    let store: Arc<MemStore> = Arc::default();
+    let t0 = 1_000_000_000_000i64;
+    store.clock_ms.store(t0, Ordering::SeqCst);
+
+    // A process writes a pending submit and dies before accepting it.
+    let mut dead = bare_state();
+    dead.store = Some(store.clone());
+    let orphan = held_task(&dead, "ni-0000000000000000000000000000000b");
+    assert!(dead.flush().await);
+    assert!(store.row(&orphan).unwrap().stored.pending);
+    drop(dead);
+
+    let mut live = bare_state();
+    live.store = Some(store.clone());
+    assert_eq!(live.restore().await.unwrap(), 0, "not restored");
+    assert_eq!(live.reconcile().await.unwrap(), 0, "not adopted");
+    assert_eq!(live.collect_garbage().await.unwrap(), 0, "too young");
+    store
+        .clock_ms
+        .store(t0 + PENDING_GC_MS + 1, Ordering::SeqCst);
+    assert_eq!(live.collect_garbage().await.unwrap(), 1);
+    assert!(store.row(&orphan).is_none(), "collected, never run");
+
+    // Tombstones: more than one batch of them.
+    let n = GC_BATCH as usize + 5;
+    for i in 0..n {
+        live.board.lock().unwrap().discard(&format!("rt-gone-{i}"));
+    }
+    assert!(live.flush().await);
+    assert_eq!(store.rows.lock().unwrap().len(), n);
+    assert_eq!(live.collect_garbage().await.unwrap(), 0, "too young");
+    store
+        .clock_ms
+        .store(t0 + PENDING_GC_MS + TOMBSTONE_GC_MS + 2, Ordering::SeqCst);
+    assert_eq!(
+        live.collect_garbage().await.unwrap(),
+        GC_BATCH as u64,
+        "bounded"
+    );
+    assert_eq!(live.collect_garbage().await.unwrap(), 5);
+    assert!(store.rows.lock().unwrap().is_empty());
 }
