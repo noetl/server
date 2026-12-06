@@ -275,6 +275,7 @@ workflow:
             events,
             playbook,
             trigger_event_type: trigger,
+            atomic_item_context: false,
         };
         let input_bytes = serde_json::to_vec(&input).expect("encode input");
         let output_bytes = orchestrate(&input_bytes);
@@ -347,6 +348,7 @@ workflow:
             latest_ts,
             playbook,
             trigger_event_type: None,
+            atomic_item_context: false,
         };
         let out = orchestrate_state(&serde_json::to_vec(&input).unwrap());
         let plugin: OrchestrationResult =
