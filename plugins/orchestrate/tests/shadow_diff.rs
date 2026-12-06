@@ -160,6 +160,7 @@ workflow:
         events: vec![e_started, e_issued, e_done, e_completed],
         playbook,
         trigger_event_type: Some("command.completed".to_string()),
+        atomic_item_context: false,
     }
 }
 
@@ -195,6 +196,7 @@ workflow:
         events: vec![e],
         playbook,
         trigger_event_type: None,
+        atomic_item_context: false,
     }
 }
 
