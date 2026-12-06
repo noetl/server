@@ -1,0 +1,14 @@
+# A pure playbook whose rhai step doubles a string forever. The purity gate
+# admits it and the module sets no rhai size rail (see RhaiLimits), so the
+# host's memory cap stops it: memory growth is refused, the allocation fails,
+# and `run` traps.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: grow_forever, path: compiled/failing/grow_forever }
+workflow:
+  - step: start
+    tool:
+      kind: rhai
+      code: |
+        let s = "x";
+        loop { s += s; }

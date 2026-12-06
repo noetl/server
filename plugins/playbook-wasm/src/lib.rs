@@ -290,34 +290,28 @@ pub const COMPILED_SERVER_URL: &str = "";
 /// **A deliberate, documented divergence from the worker.** The worker's rhai
 /// tool (noetl-tools `RhaiTool`) builds `Engine::new()` with NO limits, so there
 /// is nothing to match. A compiled module must not run away on a script the
-/// purity gate admits (`loop {}`, unbounded string or array growth, deep
-/// recursion are all pure), so the module sets generous rails, far above
-/// anything a real pure step does. A script past a rail FAILS the step here
-/// ("Rhai error: Too many operations", "Stack overflow", "... too large") while
-/// the same script would keep running on a worker.
+/// purity gate admits (`loop {}` and deep recursion are pure), so the module
+/// sets generous rails, far above anything a real pure step does. A script past
+/// a rail FAILS the step here ("Rhai error: Too many operations", "Stack
+/// overflow") while the same script keeps running on a worker.
 ///
 /// Operation counts are deterministic: the same script and input fail at the
 /// same operation on every host and build, unlike a wall-clock timeout, so the
-/// module stays a pure function of its input.
+/// module stays a pure function of its input. The operations, call-level and
+/// expression-depth checks are O(1) per check.
 ///
-/// Cost of the size rails (rhai 1.26.1, `eval/data_check.rs`): once any size
-/// limit is set, rhai re-measures the whole container after every mutating
-/// method call (`push`, `+=` on an array, ...). Growing an array to n elements
-/// is then O(n²) element visits: cheap for the sizes a pure step builds
-/// (1_000 elements is ~500k visits), but a runaway `loop { a.push(1) }` would
-/// take minutes to reach 1_000_000. That is why the array rail is 100_000, not
-/// higher: a runaway push loop fails with a clear "Size of array too large"
-/// error far sooner (~5·10⁹ visits instead of ~5·10¹¹), and no pure
-/// deterministic step needs more than 100_000 elements. If a loop still runs
-/// long, the host's fuel/epoch stops it first.
-/// Also, `m[key] = v` on a map checks only the stored value, so the map rail
-/// does not stop that form of growth; the operations rail does. The
-/// operations, call-level and expression-depth checks are O(1).
-///
-/// The host's own limits are the second line of defence: the worker plug-in
-/// host (`worker/src/plugin.rs`) runs every module with wasmtime fuel
-/// (default 10_000_000_000), a 30 s epoch timeout and a 1 GiB memory cap
+/// **No size rails.** `max_string_size` / `max_array_size` / `max_map_size` are
+/// deliberately NOT set. In rhai 1.26.1 (`eval/data_check.rs`), once any size
+/// limit is set rhai re-measures the whole container after every mutating call
+/// (`push`, `+=`, ...), so building an array element by element costs O(n²)
+/// element visits; and the map cap is bypassed by `m[k] = v` growth (only the
+/// stored value is checked). They cost legitimate scripts and do not protect.
+/// Data size is bounded instead by the host: the worker plug-in host
+/// (`worker/src/plugin.rs`) runs every module with wasmtime fuel (default
+/// 10_000_000_000), a 30 s epoch timeout and a 1 GiB memory cap
 /// (`NOETL_WASM_FUEL`, `NOETL_WASM_TIMEOUT_MS`, `NOETL_WASM_MAX_MEMORY_MB`).
+/// A runaway `s += s` therefore traps the module (memory growth refused) instead
+/// of failing with a rhai error; `tests/hot_reload.rs` pins that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RhaiLimits {
     /// `Engine::set_max_operations`.
@@ -326,12 +320,6 @@ pub struct RhaiLimits {
     pub max_call_levels: usize,
     /// `Engine::set_max_expr_depths`: (global expressions, function bodies).
     pub max_expr_depths: (usize, usize),
-    /// `Engine::set_max_string_size`, in bytes.
-    pub max_string_size: usize,
-    /// `Engine::set_max_array_size`, in elements.
-    pub max_array_size: usize,
-    /// `Engine::set_max_map_size`, in entries.
-    pub max_map_size: usize,
 }
 
 impl RhaiLimits {
@@ -340,9 +328,6 @@ impl RhaiLimits {
         max_operations: 10_000_000,
         max_call_levels: 64,
         max_expr_depths: (64, 32),
-        max_string_size: 16 * 1024 * 1024,
-        max_array_size: 100_000,
-        max_map_size: 100_000,
     };
 
     /// Set these rails on `engine`.
@@ -350,10 +335,7 @@ impl RhaiLimits {
         engine
             .set_max_operations(self.max_operations)
             .set_max_call_levels(self.max_call_levels)
-            .set_max_expr_depths(self.max_expr_depths.0, self.max_expr_depths.1)
-            .set_max_string_size(self.max_string_size)
-            .set_max_array_size(self.max_array_size)
-            .set_max_map_size(self.max_map_size);
+            .set_max_expr_depths(self.max_expr_depths.0, self.max_expr_depths.1);
     }
 }
 
@@ -601,30 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn unbounded_string_growth_hits_the_string_rail() {
-        admitted_but_railed("let s = \"x\"; loop { s += s }", &["string"]);
-    }
-
-    #[test]
-    fn a_huge_pad_hits_the_array_rail() {
-        admitted_but_railed("let a = []; a.pad(100000000, 0); a.len()", &["array"]);
-    }
-
-    /// `loop { a.push(1) }` is admitted by the gate and stopped by the array
-    /// rail. Shown on an engine with a small array rail: even with the default
-    /// 100_000 the same loop is O(n²) (see [`RhaiLimits`]) and takes far too
-    /// long in a debug build for a unit test before it trips.
-    #[test]
-    fn unbounded_push_hits_the_array_rail() {
-        let code = "let a = []; loop { a.push(1) }";
-        noetl_orchestrate_core::catalog::compile_check(&one_rhai_step(code).0).unwrap();
-        let mut e = noetl_rhai_pure::pure_engine();
-        RhaiLimits { max_array_size: 1_000, ..RhaiLimits::DEFAULT }.apply(&mut e);
-        let err = noetl_rhai_pure::eval(&e, &mut noetl_rhai_pure::rhai::Scope::new(), code).unwrap_err();
-        assert!(err.contains("Rhai error") && err.contains("array"), "{err}");
-    }
-
-    #[test]
     fn deep_recursion_hits_the_call_level_rail() {
         // Debug-build rhai frames are large: give the recursion room so the
         // rail, not the native stack, is what stops it.
@@ -653,9 +611,8 @@ mod tests {
         assert_eq!(e.max_operations(), l.max_operations);
         assert_eq!(e.max_call_levels(), l.max_call_levels);
         assert_eq!((e.max_expr_depth(), e.max_function_expr_depth()), l.max_expr_depths);
-        assert_eq!(e.max_string_size(), l.max_string_size);
-        assert_eq!(e.max_array_size(), l.max_array_size);
-        assert_eq!(e.max_map_size(), l.max_map_size);
+        // No size rails (see [`RhaiLimits`]): 0 is rhai's "unlimited".
+        assert_eq!((e.max_string_size(), e.max_array_size(), e.max_map_size()), (0, 0, 0));
     }
 
     /// `args` are read as the worker reads them (`HashMap<String, String>`):

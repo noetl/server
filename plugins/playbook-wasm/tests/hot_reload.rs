@@ -4,7 +4,9 @@
 //! limit of its own (RFC §7.2). The worker's plug-in host also bounds every
 //! call, by default with 10_000_000_000 fuel, a 30 s epoch timeout and a 1 GiB
 //! memory cap (`NOETL_WASM_FUEL` / `NOETL_WASM_TIMEOUT_MS` /
-//! `NOETL_WASM_MAX_MEMORY_MB`); the tests here pick their own fuel.
+//! `NOETL_WASM_MAX_MEMORY_MB`); the tests here pick their own fuel, and a
+//! host built with [`Host::with_memory_cap`] caps linear memory the way the
+//! worker does (a `StoreLimits` resource limiter).
 //!
 //! Needs two built modules; `ci/hot_reload.sh` builds them and sets
 //! `PBC_V1` / `PBC_V2`. Skipped otherwise.
@@ -12,12 +14,14 @@
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
-use wasmtime::{Config, Engine, Instance, Linker, Module, Store};
+use wasmtime::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 struct Host {
     engine: Engine,
     cache: HashMap<(String, u32), (String, Module)>,
     reloads: usize,
+    /// Linear-memory cap per store, in bytes (`None`: unlimited).
+    memory_cap: Option<usize>,
 }
 
 /// The worker keys a module by the SHA-256 of its bytes (`PluginKey.digest`).
@@ -34,7 +38,26 @@ impl Host {
             engine: Engine::new(&cfg).unwrap(),
             cache: HashMap::new(),
             reloads: 0,
+            memory_cap: None,
         }
+    }
+
+    /// A host whose stores cap linear memory at `bytes`, like the worker's
+    /// `NOETL_WASM_MAX_MEMORY_MB` (a refused `memory.grow` returns -1).
+    fn with_memory_cap(bytes: usize) -> Self {
+        Host { memory_cap: Some(bytes), ..Host::new() }
+    }
+
+    /// A store with `fuel` and this host's memory cap.
+    fn store(&self, fuel: u64) -> Store<StoreLimits> {
+        let mut limits = StoreLimitsBuilder::new();
+        if let Some(cap) = self.memory_cap {
+            limits = limits.memory_size(cap);
+        }
+        let mut store = Store::new(&self.engine, limits.build());
+        store.limiter(|l| l);
+        store.set_fuel(fuel).unwrap();
+        store
     }
 
     /// The worker's `ensure_loaded_by_ref`: same (path, version), new digest → reload.
@@ -68,8 +91,7 @@ impl Host {
         input: &[u8],
         fuel: u64,
     ) -> Result<Vec<u8>, String> {
-        let mut store = Store::new(&self.engine, ());
-        store.set_fuel(fuel).unwrap();
+        let mut store = self.store(fuel);
         let instance = Linker::new(&self.engine)
             .instantiate(&mut store, module)
             .map_err(|e| e.to_string())?;
@@ -78,7 +100,7 @@ impl Host {
 }
 
 fn call_packed(
-    store: &mut Store<()>,
+    store: &mut Store<StoreLimits>,
     instance: &Instance,
     entry: &str,
     input: &[u8],
@@ -198,15 +220,14 @@ const WORKER_DEFAULT_FUEL: u64 = 10_000_000_000;
 /// that keeps it would) read `last_error`. Returns the `run` result with its
 /// wasmtime error intact, and the `last_error` text.
 fn run_then_last_error(host: &Host, module: &Module, input: &[u8], fuel: u64) -> (Result<Vec<u8>, wasmtime::Error>, String, u64) {
-    let mut store = Store::new(&host.engine, ());
-    store.set_fuel(fuel).unwrap();
+    let mut store = host.store(fuel);
     let instance = Linker::new(&host.engine).instantiate(&mut store, module).unwrap();
     let memory = instance.get_memory(&mut store, "memory").unwrap();
     let alloc = instance.get_typed_func::<u32, u32>(&mut store, "alloc").unwrap();
     let ptr = alloc.call(&mut store, input.len() as u32).unwrap();
     memory.write(&mut store, ptr as usize, input).unwrap();
     let run = instance.get_typed_func::<(u32, u32), i64>(&mut store, "run").unwrap();
-    let read = |store: &Store<()>, packed: i64| {
+    let read = |store: &Store<StoreLimits>, packed: i64| {
         let (p, l) = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
         let mut out = vec![0u8; l];
         memory.read(store, p, &mut out).unwrap();
@@ -240,7 +261,7 @@ fn a_failing_compiled_playbook_traps() {
     assert!(last.contains("step 'start'") && last.contains("Rhai error") && last.contains("refused: no snow today"), "{last}");
     eprintln!("throw_rhai: trap ({used} fuel), last_error = {last}");
 
-    let m =host.ensure("compiled/failing/loop_forever", 1, &std::fs::read(&looping).unwrap()).clone();
+    let m = host.ensure("compiled/failing/loop_forever", 1, &std::fs::read(&looping).unwrap()).clone();
     let t = std::time::Instant::now();
     let (r, last, used) = run_then_last_error(&host, &m, b"{}", WORKER_DEFAULT_FUEL);
     let took = t.elapsed();
@@ -283,4 +304,53 @@ fn a_compiled_rhai_playbook_matches_the_native_drive() {
         assert_eq!(String::from_utf8(wasm).unwrap(), String::from_utf8(native).unwrap(), "{input}");
     }
     eprintln!("pure_rhai.wasm == native drive ({digest})");
+}
+
+/// The memory cap the grow test uses: the worker's cap is 1 GiB
+/// (`NOETL_WASM_MAX_MEMORY_MB`); a smaller one keeps the test fast.
+const TEST_MEMORY_CAP: usize = 256 << 20;
+
+/// A runaway `s += s` (examples/failing/grow_forever.yaml, ci/hot_reload.sh
+/// sets PBC_GROW). The module sets no rhai size rail (`RhaiLimits`), so the
+/// host's memory cap is what stops it: `memory.grow` is refused, the
+/// allocation fails, the module aborts, and `run` TRAPS (a step failure), fast.
+#[test]
+fn unbounded_growth_traps_under_the_host_memory_cap() {
+    let Ok(grow) = std::env::var("PBC_GROW") else {
+        eprintln!("skipped: PBC_GROW not set (run ci/hot_reload.sh)");
+        return;
+    };
+    let mut host = Host::with_memory_cap(TEST_MEMORY_CAP);
+    let m = host.ensure("compiled/failing/grow_forever", 1, &std::fs::read(&grow).unwrap()).clone();
+    let t = std::time::Instant::now();
+    let mut store = host.store(WORKER_DEFAULT_FUEL);
+    let instance = Linker::new(&host.engine).instantiate(&mut store, &m).unwrap();
+    let r = call_packed_raw(&mut store, &instance, b"{}");
+    let took = t.elapsed();
+    let err = r.expect_err("unbounded growth must trap, not return output");
+    let trap = err.downcast_ref::<wasmtime::Trap>().copied();
+    let fuel_left = store.get_fuel().unwrap();
+    eprintln!(
+        "grow_forever: {trap:?} after {took:?} ({} fuel), {err:#}",
+        WORKER_DEFAULT_FUEL - fuel_left
+    );
+    assert!(
+        matches!(trap, Some(wasmtime::Trap::UnreachableCodeReached | wasmtime::Trap::OutOfFuel)),
+        "expected an abort (unreachable) or fuel trap: {err:#}"
+    );
+    assert!(took < std::time::Duration::from_secs(5), "grow_forever took {took:?}");
+    // It was the cap that stopped it: memory grew to near the cap, not past it.
+    let mem = instance.get_memory(&mut store, "memory").unwrap().data_size(&store);
+    eprintln!("grow_forever: linear memory {} MiB at the trap (cap {} MiB)", mem >> 20, TEST_MEMORY_CAP >> 20);
+    assert!(mem >= TEST_MEMORY_CAP / 2 && mem <= TEST_MEMORY_CAP, "memory {mem} vs cap {TEST_MEMORY_CAP}");
+}
+
+/// `alloc` + `run` on `instance`, keeping the wasmtime error (to inspect the trap).
+fn call_packed_raw(store: &mut Store<StoreLimits>, instance: &Instance, input: &[u8]) -> Result<i64, wasmtime::Error> {
+    let memory = instance.get_memory(&mut *store, "memory").unwrap();
+    let alloc = instance.get_typed_func::<u32, u32>(&mut *store, "alloc")?;
+    let ptr = alloc.call(&mut *store, input.len() as u32)?;
+    memory.write(&mut *store, ptr as usize, input)?;
+    let run = instance.get_typed_func::<(u32, u32), i64>(&mut *store, "run")?;
+    run.call(&mut *store, (ptr, input.len() as u32))
 }

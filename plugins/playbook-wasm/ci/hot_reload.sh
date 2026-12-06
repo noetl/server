@@ -59,6 +59,9 @@ refuse examples/impure_rhai.yaml
 build examples/failing/throw_rhai.yaml "$OUT/throw_rhai.wasm"
 python3 ci/wasm_imports.py --none "$OUT/throw_rhai.wasm"
 build examples/failing/loop_forever.yaml "$OUT/loop_forever.wasm"
+build examples/failing/grow_forever.yaml "$OUT/grow_forever.wasm"
+python3 ci/wasm_imports.py --none "$OUT/grow_forever.wasm"
 PBC_V1="$OUT/sum_v1.wasm" PBC_V2="$OUT/sum_v2.wasm" PBC_RHAI="$OUT/pure_rhai.wasm" \
   PBC_THROW="$OUT/throw_rhai.wasm" PBC_LOOP="$OUT/loop_forever.wasm" \
+  PBC_GROW="$OUT/grow_forever.wasm" \
   cargo test -q --test hot_reload -- --nocapture
