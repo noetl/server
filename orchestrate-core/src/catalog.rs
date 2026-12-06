@@ -1301,7 +1301,7 @@ mod tests {
             std::fs::read_to_string(format!("{COMPILE_CHECK_FIXTURES}/{f}"))
                 .unwrap_or_else(|e| panic!("{f}: {e}"))
         };
-        for ok in ["sum.yaml", "sum_v2.yaml"] {
+        for ok in ["sum.yaml", "sum_v2.yaml", "pure_rhai.yaml"] {
             let yaml = read(ok);
             let c = compile_check(&yaml).unwrap_or_else(|e| panic!("{ok}: {e}"));
             assert_eq!(
@@ -1326,11 +1326,29 @@ mod tests {
             err.contains("step 'fetch'") && err.contains("not pure"),
             "{err}"
         );
+        let err = compile_check(&read("impure_rhai.yaml")).unwrap_err();
+        assert!(err.contains("http_get"), "{err}");
         // Inline: a parse-clean pure playbook passes; an unknown step does not.
         compile_check(PB).expect("pure and valid");
         let dangling = format!("{PB}    next: nowhere\n");
         let err = compile_check(&dangling).unwrap_err();
         assert!(err.contains("unknown step 'nowhere'"), "{err}");
+    }
+
+    /// Codex r6 P1: noetl-rhai-pure 0.1.0 does not lex Rhai raw strings, so
+    /// `let s = #"a" b"#; sleep(30)` bypasses the purity scan. 0.1.1 fixes
+    /// this; keep the case ignored until that crate is on crates.io.
+    #[test]
+    #[ignore = "needs noetl-rhai-pure 0.1.1 raw-string fix"]
+    fn compile_check_refuses_a_raw_string_that_hides_sleep() {
+        let yaml = concat!(
+            "apiVersion: noetl.io/v2\nkind: Playbook\n",
+            "metadata: { name: raw, path: compiled/raw }\n",
+            "workflow:\n  - step: start\n    tool:\n      kind: rhai\n",
+            "      code: |\n        let s = #\"a\" b\"#; sleep(30)\n",
+        );
+        let err = compile_check(yaml).unwrap_err();
+        assert!(err.contains("sleep"), "{err}");
     }
 
     /// Review r14: a playbook the parser accepts with warnings still compiles,

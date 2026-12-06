@@ -39,5 +39,5 @@ fi
 cd "$(dirname "$0")/.."
 start=$(date +%s)
 cargo test --all-targets --locked
-CARGO_TERM_COLOR=always ci/hot_reload.sh
+ci/hot_reload.sh
 echo "playbook-wasm heavy checks: PASS ($(( $(date +%s) - start ))s, $(uname -m), rustc $(rustc --version | cut -d' ' -f2))"
