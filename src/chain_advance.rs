@@ -49,16 +49,9 @@ pub const CHAIN_ADVANCE_ENV: &str = "NOETL_CHAIN_ADVANCE";
 /// Whether chain-following advance is enabled.
 ///
 /// ⚠ Fail-safe: anything unrecognised is `false`. A typo must not move the
-/// execution-advance path.
+/// execution-advance path. Parsed by [`crate::env_flag::CHAIN_ADVANCE`].
 pub fn chain_advance_enabled() -> bool {
-    matches!(
-        std::env::var(CHAIN_ADVANCE_ENV)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    crate::env_flag::CHAIN_ADVANCE.enabled()
 }
 
 /// One event as the advance decision needs to see it — the four ids plus

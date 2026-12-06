@@ -115,16 +115,6 @@ const DEFAULT_DRAIN_MAX: usize = 64;
 pub const FLUSH_TIMEOUT_ENV: &str = "NOETL_EHDB_PROJECTION_MIRROR_FLUSH_TIMEOUT_MS";
 const DEFAULT_FLUSH_TIMEOUT_MS: u64 = 10_000;
 
-fn env_bool(name: &str) -> bool {
-    matches!(
-        std::env::var(name)
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
-}
-
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -183,7 +173,7 @@ pub fn refusal_reason(async_requested: bool, lag_tolerance_secs: u64) -> Option<
 /// make "armed" depend on traffic, so the gauge saying whether this process is
 /// async would read 0 on an idle server that is in fact configured for it.
 pub fn init(lag_tolerance_secs: u64) {
-    let requested = env_bool(ASYNC_ENV);
+    let requested = crate::env_flag::EHDB_PROJECTION_MIRROR_ASYNC.enabled();
 
     if let Some(reason) = refusal_reason(requested, lag_tolerance_secs) {
         // Loud, and NOT fatal. The process is correct on the inline path, just

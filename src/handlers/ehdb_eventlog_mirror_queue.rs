@@ -155,16 +155,6 @@ pub fn configured_retry_lanes() -> usize {
 pub const FLUSH_TIMEOUT_ENV: &str = "NOETL_EHDB_EVENTLOG_MIRROR_FLUSH_TIMEOUT_MS";
 const DEFAULT_FLUSH_TIMEOUT_MS: u64 = 10_000;
 
-fn env_bool(name: &str) -> bool {
-    matches!(
-        std::env::var(name)
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
-}
-
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -215,7 +205,7 @@ fn queue() -> Option<&'static mpsc::Sender<MirrorBatch>> {
 /// this process is async would read 0 on an idle server that is in fact
 /// configured for it.
 pub fn init() {
-    let armed = env_bool(ASYNC_ENV);
+    let armed = crate::env_flag::EHDB_EVENTLOG_MIRROR_ASYNC.enabled();
     crate::metrics::ehdb_eventlog_mirror_async_enabled().set(i64::from(armed));
     if !armed {
         let _ = QUEUE.set(None);

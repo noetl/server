@@ -55,6 +55,7 @@ pub mod crypto;
 pub mod db;
 pub mod ehgraph_embedded;
 pub mod engine;
+pub mod env_flag;
 pub mod error;
 pub mod event_bus;
 pub mod execution_wait;
