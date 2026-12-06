@@ -274,9 +274,91 @@ pub fn rhai_scope_vars(ctx: &HashMap<String, Value>, kind: &str, step: &str) -> 
 pub const COMPILED_EXECUTION_ID: i64 = 1;
 pub const COMPILED_SERVER_URL: &str = "";
 
+/// Resource rails for the rhai engine a compiled playbook runs.
+///
+/// **A deliberate, documented divergence from the worker.** The worker's rhai
+/// tool (noetl-tools `RhaiTool`) builds `Engine::new()` with NO limits, so there
+/// is nothing to match. A compiled module must not run away on a script the
+/// purity gate admits (`loop {}`, unbounded string or array growth, deep
+/// recursion are all pure), so the module sets generous rails, far above
+/// anything a real pure step does. A script past a rail FAILS the step here
+/// ("Rhai error: Too many operations", "Stack overflow", "... too large") while
+/// the same script would keep running on a worker.
+///
+/// Operation counts are deterministic: the same script and input fail at the
+/// same operation on every host and build, unlike a wall-clock timeout, so the
+/// module stays a pure function of its input.
+///
+/// Cost of the size rails (rhai 1.26.1, `eval/data_check.rs`): once any size
+/// limit is set, rhai re-measures the whole container after every mutating
+/// method call (`push`, `+=` on an array, ...). Growing an array to n elements
+/// is then O(n²) element visits: cheap for the sizes a pure step builds
+/// (1_000 elements is ~500k visits), but a runaway `loop { a.push(1) }` takes
+/// minutes to reach 1_000_000; there the host's fuel/epoch stops it first.
+/// Also, `m[key] = v` on a map checks only the stored value, so the map rail
+/// does not stop that form of growth; the operations rail does. The
+/// operations, call-level and expression-depth checks are O(1).
+///
+/// The host's own limits are the second line of defence: the worker plug-in
+/// host (`worker/src/plugin.rs`) runs every module with wasmtime fuel
+/// (default 10_000_000_000), a 30 s epoch timeout and a 1 GiB memory cap
+/// (`NOETL_WASM_FUEL`, `NOETL_WASM_TIMEOUT_MS`, `NOETL_WASM_MAX_MEMORY_MB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RhaiLimits {
+    /// `Engine::set_max_operations`.
+    pub max_operations: u64,
+    /// `Engine::set_max_call_levels` (function-call depth).
+    pub max_call_levels: usize,
+    /// `Engine::set_max_expr_depths`: (global expressions, function bodies).
+    pub max_expr_depths: (usize, usize),
+    /// `Engine::set_max_string_size`, in bytes.
+    pub max_string_size: usize,
+    /// `Engine::set_max_array_size`, in elements.
+    pub max_array_size: usize,
+    /// `Engine::set_max_map_size`, in entries.
+    pub max_map_size: usize,
+}
+
+impl RhaiLimits {
+    /// The rails every compiled module uses.
+    pub const DEFAULT: RhaiLimits = RhaiLimits {
+        max_operations: 10_000_000,
+        max_call_levels: 64,
+        max_expr_depths: (64, 32),
+        max_string_size: 16 * 1024 * 1024,
+        max_array_size: 1_000_000,
+        max_map_size: 100_000,
+    };
+
+    /// Set these rails on `engine`.
+    pub fn apply(&self, engine: &mut noetl_rhai_pure::rhai::Engine) {
+        engine
+            .set_max_operations(self.max_operations)
+            .set_max_call_levels(self.max_call_levels)
+            .set_max_expr_depths(self.max_expr_depths.0, self.max_expr_depths.1)
+            .set_max_string_size(self.max_string_size)
+            .set_max_array_size(self.max_array_size)
+            .set_max_map_size(self.max_map_size);
+    }
+}
+
+impl Default for RhaiLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The engine a compiled rhai step runs on: noetl-rhai-pure's pure engine
+/// (the worker's pure functions) plus [`RhaiLimits::DEFAULT`].
+pub fn compiled_engine() -> noetl_rhai_pure::rhai::Engine {
+    let mut e = noetl_rhai_pure::pure_engine();
+    RhaiLimits::DEFAULT.apply(&mut e);
+    e
+}
+
 fn run_rhai(step: &str, kind: &str, config: &Value, ctx: &HashMap<String, Value>) -> Result<Value, String> {
     thread_local! {
-        static ENGINE: noetl_rhai_pure::rhai::Engine = noetl_rhai_pure::pure_engine();
+        static ENGINE: noetl_rhai_pure::rhai::Engine = compiled_engine();
     }
     let code = config
         .get("code")
@@ -428,6 +510,98 @@ mod tests {
         let pb = r#"{"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{"name":"e","path":"e"},"workflow":[{"step":"start","tool":{"kind":"rhai","code":"throw \"no\""}}]}"#;
         let e = drive(pb, "sha256:x", &json!({})).unwrap_err();
         assert!(e.contains("step 'start'") && e.contains("Rhai error"), "{e}");
+    }
+
+    /// A one-step rhai playbook: (YAML for the gate, canonical JSON for drive).
+    fn one_rhai_step(code: &str) -> (String, String) {
+        let yaml = format!(
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{ name: r, path: r }}\nworkflow:\n  - step: start\n    tool:\n      kind: rhai\n      code: {}\n",
+            serde_json::to_string(code).unwrap()
+        );
+        let v = noetl_orchestrate_core::catalog::playbook_value(&yaml).unwrap();
+        (yaml, noetl_orchestrate_core::dsl::canonical_json(&v))
+    }
+
+    /// The gate admits `code` (so only the rails stop it) and the drive fails
+    /// with a rhai error containing every `needles` (any case), quickly.
+    fn admitted_but_railed(code: &str, needles: &[&str]) -> std::time::Duration {
+        let (yaml, pb) = one_rhai_step(code);
+        noetl_orchestrate_core::catalog::compile_check(&yaml)
+            .unwrap_or_else(|e| panic!("the gate must admit {code:?}: {e}"));
+        let t = std::time::Instant::now();
+        let e = drive(&pb, "sha256:x", &json!({})).unwrap_err();
+        let took = t.elapsed();
+        let lower = e.to_lowercase();
+        assert!(e.contains("step 'start'") && e.contains("Rhai error"), "{code:?}: {e}");
+        for n in needles {
+            assert!(lower.contains(&n.to_lowercase()), "{code:?}: {e} (wanted {n:?})");
+        }
+        eprintln!("{code:?} -> {e} in {took:?}");
+        took
+    }
+
+    #[test]
+    fn an_endless_loop_hits_the_operations_rail() {
+        let took = admitted_but_railed("loop {}", &["operations"]);
+        assert!(took < std::time::Duration::from_secs(10), "loop {{}} took {took:?}");
+    }
+
+    #[test]
+    fn unbounded_string_growth_hits_the_string_rail() {
+        admitted_but_railed("let s = \"x\"; loop { s += s }", &["string"]);
+    }
+
+    #[test]
+    fn a_huge_pad_hits_the_array_rail() {
+        admitted_but_railed("let a = []; a.pad(100000000, 0); a.len()", &["array"]);
+    }
+
+    /// `loop { a.push(1) }` is admitted by the gate and stopped by the array
+    /// rail. Shown on an engine with a small array rail: with the default
+    /// 1_000_000 the same loop is O(n²) (see [`RhaiLimits`]) and takes minutes
+    /// in a debug build before it trips.
+    #[test]
+    fn unbounded_push_hits_the_array_rail() {
+        let code = "let a = []; loop { a.push(1) }";
+        noetl_orchestrate_core::catalog::compile_check(&one_rhai_step(code).0).unwrap();
+        let mut e = noetl_rhai_pure::pure_engine();
+        RhaiLimits { max_array_size: 1_000, ..RhaiLimits::DEFAULT }.apply(&mut e);
+        let err = noetl_rhai_pure::eval(&e, &mut noetl_rhai_pure::rhai::Scope::new(), code).unwrap_err();
+        assert!(err.contains("Rhai error") && err.contains("array"), "{err}");
+    }
+
+    #[test]
+    fn deep_recursion_hits_the_call_level_rail() {
+        // Debug-build rhai frames are large: give the recursion room so the
+        // rail, not the native stack, is what stops it.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| admitted_but_railed("fn f(n) { f(n + 1) } f(0)", &["stack overflow"]))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn the_rails_leave_a_normal_pure_script_alone() {
+        let (yaml, pb) = one_rhai_step(
+            "fn fib(n) { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } } let a = []; for i in 0..1000 { a.push(i) } let s = \"ab\"; s.pad(10000, \"c\"); #{ fib: fib(15), n: a.len(), s: s.len() }",
+        );
+        noetl_orchestrate_core::catalog::compile_check(&yaml).unwrap();
+        let out = drive(&pb, "sha256:x", &json!({})).unwrap();
+        assert_eq!(out.result, json!({"fib": 610, "n": 1000, "s": 10000}), "{out:?}");
+    }
+
+    #[test]
+    fn the_compiled_engine_carries_the_rails() {
+        let e = compiled_engine();
+        let l = RhaiLimits::DEFAULT;
+        assert_eq!(e.max_operations(), l.max_operations);
+        assert_eq!(e.max_call_levels(), l.max_call_levels);
+        assert_eq!((e.max_expr_depth(), e.max_function_expr_depth()), l.max_expr_depths);
+        assert_eq!(e.max_string_size(), l.max_string_size);
+        assert_eq!(e.max_array_size(), l.max_array_size);
+        assert_eq!(e.max_map_size(), l.max_map_size);
     }
 
     /// The purity gate (`orchestrate-core`'s `catalog::purity`) and the engine

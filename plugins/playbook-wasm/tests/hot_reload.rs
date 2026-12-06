@@ -1,7 +1,10 @@
 //! Compile → load → run → hot-reload, in a wasmtime host shaped like the
 //! worker's (`worker/src/plugin.rs`): a module cache keyed by
-//! `(path, version)` that reloads when the bytes' digest changes, plus the
-//! fuel limit the worker does not set yet (RFC §7.2).
+//! `(path, version)` that reloads when the bytes' digest changes, plus a fuel
+//! limit of its own (RFC §7.2). The worker's plug-in host also bounds every
+//! call, by default with 10_000_000_000 fuel, a 30 s epoch timeout and a 1 GiB
+//! memory cap (`NOETL_WASM_FUEL` / `NOETL_WASM_TIMEOUT_MS` /
+//! `NOETL_WASM_MAX_MEMORY_MB`); the tests here pick their own fuel.
 //!
 //! Needs two built modules; `ci/hot_reload.sh` builds them and sets
 //! `PBC_V1` / `PBC_V2`. Skipped otherwise.
