@@ -102,6 +102,10 @@ pub struct Task {
     /// Held back from claims until its submit is durable ([`Board::submit_held`]).
     #[serde(skip)]
     pub held: bool,
+    /// Stored as pending: its submit has not been accepted yet ([`Board::accept`]). No
+    /// process restores or adopts a pending row, and one never accepted is collected.
+    #[serde(skip)]
+    pub pending: bool,
 }
 
 /// A task as the durable store keeps it: everything but the callback token.
@@ -122,6 +126,9 @@ pub struct Stored {
     pub error: Option<String>,
     pub ended_ms: Option<i64>,
     pub rev: u64,
+    /// The submit has not been accepted yet: not restorable, not adoptable.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 impl From<&Task> for Stored {
@@ -142,6 +149,7 @@ impl From<&Task> for Stored {
             error: t.error.clone(),
             ended_ms: t.ended_ms,
             rev: t.rev,
+            pending: t.pending,
         }
     }
 }
@@ -165,8 +173,10 @@ impl From<Stored> for Task {
             ended_ms: s.ended_ms,
             reply: None,
             rev: s.rev,
-            // A stored row was durable, so it is claimable again.
+            // A stored row was durable, so it is claimable again. Pending rows are never
+            // turned into tasks (restore and reconcile skip them).
             held: false,
+            pending: false,
         }
     }
 }
@@ -267,7 +277,11 @@ impl Board {
     /// Queue a task that is claimable at once (no durable store to wait for).
     pub fn submit(&mut self, t: NewTask, now: i64) -> Result<String, BoardError> {
         let id = self.submit_held(t, now)?;
-        self.unhold(&id, now);
+        if let Some(t) = self.tasks.get_mut(&id) {
+            // Accepted at once: one revision, nothing to wait for.
+            t.pending = false;
+            t.held = false;
+        }
         Ok(id)
     }
 
@@ -335,6 +349,7 @@ impl Board {
                 reply: t.reply,
                 rev: 1,
                 held: true,
+                pending: true,
             },
         );
         self.changed.insert(id.clone());
@@ -559,12 +574,30 @@ impl Board {
         self.removed.extend(c.removed.iter().cloned());
     }
 
-    /// Make a held task claimable. False (and the task stays held) unless it is on the
-    /// board, still queued and before its deadline: a submit must not acknowledge work that
-    /// can never be claimed.
+    /// Mark a held submit accepted: its row is rewritten without the pending flag (a new
+    /// revision), which is what lets restore and other processes see it. It stays held
+    /// (not claimable here) until [`Board::unhold`], after that write is durable. False
+    /// unless it is on the board, held, still queued and before its deadline.
+    pub fn accept(&mut self, task_id: &str, now: i64) -> bool {
+        match self.tasks.get_mut(task_id) {
+            Some(t) if t.held && t.state == State::Queued && now < t.deadline_ms => {
+                if t.pending {
+                    t.pending = false;
+                    t.rev += 1;
+                    self.changed.insert(task_id.to_string());
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Make a held, accepted task claimable. False (and the task stays held) unless it is
+    /// on the board, accepted, still queued and before its deadline: a submit must not
+    /// acknowledge work that can never be claimed.
     pub fn unhold(&mut self, task_id: &str, now: i64) -> bool {
         match self.tasks.get_mut(task_id) {
-            Some(t) if t.state == State::Queued && now < t.deadline_ms => {
+            Some(t) if !t.pending && t.state == State::Queued && now < t.deadline_ms => {
                 t.held = false;
                 true
             }
@@ -578,9 +611,9 @@ impl Board {
         self.changed.contains(task_id)
     }
 
-    /// Forget a task outright (a submit whose write failed). Recorded as a delete, so a row
-    /// a write did land (an acknowledgement lost after commit) is removed with the next
-    /// write rather than coming back as an orphan after a restart.
+    /// Forget a task outright (a submit whose write failed). Recorded as a delete, written
+    /// as a tombstone, so a row a write did land (an acknowledgement lost after commit) is
+    /// retired with the next write, and every other process drops it too (reconcile).
     pub fn discard(&mut self, task_id: &str) {
         if let Some(t) = self.tasks.remove(task_id) {
             if let Some(q) = self.inbox.get_mut(&t.to) {
@@ -608,7 +641,7 @@ impl Board {
     pub fn restore(&mut self, rows: Vec<Stored>) -> usize {
         let mut rows: Vec<Stored> = rows
             .into_iter()
-            .filter(|r| !self.tasks.contains_key(&r.task_id))
+            .filter(|r| !r.pending && !self.tasks.contains_key(&r.task_id))
             .collect();
         rows.sort_by_key(|r| (r.created_ms, r.task_id.clone()));
         let n = rows.len();
@@ -627,14 +660,25 @@ impl Board {
     /// Merge rows another process wrote (see `InstanceState::reconcile`). A row for a task
     /// not on the board is adopted (queued ones join their target's inbox); a row with a
     /// higher revision than the board's copy replaces it, keeping the callback token.
-    /// Skipped: tasks with an unwritten change or a pending delete here, and held tasks.
-    /// Returns how many tasks changed and the targets with new claimable work.
-    pub fn reconcile(&mut self, mut rows: Vec<Stored>) -> (usize, Vec<String>) {
-        rows.sort_by_key(|r| (r.created_ms, r.task_id.clone()));
+    /// Skipped: pending rows (a submit not accepted yet), tasks with an unwritten change or
+    /// a pending delete here, and held tasks. `deleted` are tombstoned ids: those tasks are
+    /// dropped from the board (another process refused or retired them), and a tombstone
+    /// always wins. Returns how many tasks changed and the targets with new claimable work.
+    pub fn reconcile(&mut self, mut rows: Vec<Stored>, deleted: &[String]) -> (usize, Vec<String>) {
         let mut n = 0;
+        for id in deleted {
+            if let Some(t) = self.tasks.remove(id) {
+                if let Some(q) = self.inbox.get_mut(&t.to) {
+                    q.retain(|x| x != id);
+                }
+                self.changed.remove(id);
+                n += 1;
+            }
+        }
+        rows.sort_by_key(|r| (r.created_ms, r.task_id.clone()));
         let mut wake: Vec<String> = Vec::new();
         for r in rows {
-            if self.removed.contains(&r.task_id) || self.changed.contains(&r.task_id) {
+            if r.pending || self.removed.contains(&r.task_id) || self.changed.contains(&r.task_id) {
                 continue;
             }
             let (id, to, terminal) = (r.task_id.clone(), r.to.clone(), r.state.is_terminal());
@@ -946,6 +990,12 @@ mod tests {
         let ch = b.take_changes();
         assert_eq!(ch.upserts.len(), 1, "but its row is written");
         assert!(!b.needs_write(&t));
+        assert!(!b.unhold(&t, 2), "still pending: not accepted yet");
+        assert!(b.accept(&t, 2));
+        assert!(b.needs_write(&t), "the accepted row is a new write");
+        assert!(b.claim(B, 4, 2).is_empty(), "accepted but still held");
+        let ch = b.take_changes();
+        assert!(!ch.upserts[0].pending);
         assert!(b.unhold(&t, 2));
         assert!(b.has_work(B, 2));
         assert_eq!(b.claim(B, 4, 2).len(), 1);
@@ -1001,6 +1051,7 @@ mod tests {
         assert!(!b.unhold(&t, deadline), "past its deadline: not claimable");
         assert!(b.claim(B, 1, deadline).is_empty());
         let t2 = held(&mut b, 0);
+        assert!(b.accept(&t2, 1));
         assert!(b.unhold(&t2, 1));
         assert!(!b.unhold("rt-nope", 1), "unknown task");
     }
@@ -1026,7 +1077,7 @@ mod tests {
         let c = other.claim(B, 4, 1);
         assert_eq!(c.len(), 2);
         let rows: Vec<Stored> = other.tasks.values().map(Stored::from).collect();
-        let (n, wake) = here.reconcile(rows.clone());
+        let (n, wake) = here.reconcile(rows.clone(), &[]);
         assert_eq!(n, 2);
         assert_eq!(wake, vec![B.to_string()]);
         assert_eq!(here.get(A, &fresh).unwrap().state, State::Claimed);
@@ -1036,7 +1087,7 @@ mod tests {
             "refreshed"
         );
         // The same rows again change nothing.
-        assert_eq!(here.reconcile(rows.clone()).0, 0);
+        assert_eq!(here.reconcile(rows.clone(), &[]).0, 0);
         // A local unwritten change or a pending delete wins over the table.
         let mut older = rows.clone();
         for r in older.iter_mut() {
@@ -1046,9 +1097,43 @@ mod tests {
         let _ = here.take_changes();
         here.discard(&shared);
         assert_eq!(
-            here.reconcile(older).0,
+            here.reconcile(older, &[]).0,
             1,
             "only the id whose delete was written comes back"
+        );
+    }
+
+    #[test]
+    fn pending_rows_are_never_restored_or_adopted_and_tombstones_win() {
+        let mut other = Board::new(1000);
+        let pending = held(&mut other, 0);
+        let accepted = held(&mut other, 0);
+        assert!(other.accept(&accepted, 1));
+        let rows: Vec<Stored> = other.tasks.values().map(Stored::from).collect();
+        assert!(rows.iter().any(|r| r.task_id == pending && r.pending));
+
+        let mut fresh = Board::new(1000);
+        assert_eq!(
+            fresh.restore(rows.clone()),
+            1,
+            "the pending row is not restored"
+        );
+        assert!(fresh.get(A, &pending).is_err());
+
+        let mut here = Board::new(1000);
+        let (n, _) = here.reconcile(rows, &[]);
+        assert_eq!(n, 1, "only the accepted row is adopted");
+        assert!(here.get(A, &pending).is_err());
+        assert_eq!(here.claim(B, 4, 2).len(), 1);
+
+        // Another process tombstones it: it leaves this board, claimed or not.
+        let (n, _) = here.reconcile(vec![], std::slice::from_ref(&accepted));
+        assert_eq!(n, 1);
+        assert!(here.get(A, &accepted).is_err());
+        assert!(here.claim(B, 4, 3).is_empty());
+        assert!(
+            here.take_changes().is_empty(),
+            "a tombstone is not written back"
         );
     }
 }

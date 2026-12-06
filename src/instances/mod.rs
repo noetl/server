@@ -323,16 +323,16 @@ impl InstanceState {
         let _serial = self.flush_lock.lock().await;
         let since = self.reconciled_at.load(std::sync::atomic::Ordering::SeqCst);
         let since = (since != i64::MIN).then_some(since);
-        let (rows, db_now) =
-            match tokio::time::timeout(self.store_timeout, store.load_since(since)).await {
-                Ok(r) => r?,
-                Err(_) => return Err("reading noetl.instance_tasks timed out".into()),
-            };
+        let loaded = match tokio::time::timeout(self.store_timeout, store.load_since(since)).await {
+            Ok(r) => r?,
+            Err(_) => return Err("reading noetl.instance_tasks timed out".into()),
+        };
+        let db_now = loaded.now_ms;
         let (n, wake) = self
             .board
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .reconcile(rows);
+            .reconcile(loaded.rows, &loaded.deleted);
         if db_now > 0 {
             self.reconciled_at
                 .store(db_now, std::sync::atomic::Ordering::SeqCst);
@@ -352,21 +352,46 @@ impl InstanceState {
         Ok(n)
     }
 
+    /// Collect old tombstones and pending rows never accepted (bounded: at most
+    /// [`store::GC_BATCH`] rows). Runs every sweep. Returns how many rows went.
+    pub async fn collect_garbage(&self) -> Result<u64, String> {
+        let Some(store) = self.store.clone() else {
+            return Ok(0);
+        };
+        let gc = store.gc(
+            store::PENDING_GC_MS,
+            store::TOMBSTONE_GC_MS,
+            store::GC_BATCH,
+        );
+        match tokio::time::timeout(self.store_timeout, gc).await {
+            Ok(r) => r,
+            Err(_) => Err("collecting noetl.instance_tasks timed out".into()),
+        }
+    }
+
     /// Rebuild the board from the durable store. Returns how many tasks came back.
     pub async fn restore(&self) -> Result<usize, String> {
         let Some(store) = self.store.clone() else {
             return Ok(0);
         };
-        let (rows, db_now) = store.load_since(None).await?;
-        if db_now > 0 {
+        let loaded = match tokio::time::timeout(self.store_timeout, store.load_since(None)).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(format!(
+                    "reading noetl.instance_tasks timed out after {} ms",
+                    self.store_timeout.as_millis()
+                ))
+            }
+        };
+        if loaded.now_ms > 0 {
             self.reconciled_at
-                .store(db_now, std::sync::atomic::Ordering::SeqCst);
+                .store(loaded.now_ms, std::sync::atomic::Ordering::SeqCst);
         }
         let n = self
             .board
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .restore(rows);
+            .restore(loaded.rows);
         if n > 0 {
             crate::metrics::instance_total()
                 .with_label_values(&["store_restored"])
@@ -463,6 +488,16 @@ impl InstanceState {
         if let Err(e) = self.reconcile().await {
             crate::metrics::record_instance("store_failed");
             tracing::warn!(error = %e, "instance task store reconcile failed; retrying next sweep");
+        }
+        match self.collect_garbage().await {
+            Ok(0) => {}
+            Ok(n) => tracing::debug!(
+                rows = n,
+                "instance task store: collected old tombstones and pending rows"
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "instance task store GC failed; retrying next sweep")
+            }
         }
         let ttl = {
             let mut r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -775,28 +810,13 @@ async fn submit(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
             )
         }
     };
-    // Per task, not per write: a concurrent flush may have stored this row already (then
-    // ours finds nothing to take), or ours may fail on someone else's row after this one
-    // landed. So ask the board, per task, once our flush has run.
-    // The check runs under the flush lock, so no other write is in flight when it looks.
-    let (id, clock) = (task_id.clone(), s.clock.clone());
-    let (_, durable) = s
-        .flush_then(move |board| {
-            if board.needs_write(&id) {
-                // Not durable, so not accepted. It was never claimable; drop it and record
-                // a delete, in case a write landed but its acknowledgement was lost.
-                board.discard(&id);
-                false
-            } else if board.unhold(&id, clock()) {
-                true
-            } else {
-                // Stored, but its deadline passed while it waited for the write: it could
-                // never be claimed, so refuse it (retryable) and delete the row.
-                board.discard(&id);
-                false
-            }
-        })
-        .await;
+    // Accept in two writes (see `accept_submit`), on its own task so a client that
+    // disconnects mid-way cannot leave the task held or half-accepted.
+    let s2 = s.clone();
+    let id = task_id.clone();
+    let durable = tokio::spawn(async move { accept_submit(&s2, id).await })
+        .await
+        .unwrap_or(false);
     if !durable {
         return refused(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -879,6 +899,64 @@ struct ResultBody {
     result: Value,
     #[serde(default)]
     error: Option<String>,
+}
+
+/// How many times the accepting write of a submit is tried before the submit is refused.
+const ACCEPT_ATTEMPTS: usize = 3;
+
+/// Make a held submit durable and claimable, or refuse it.
+///
+/// 1. Its pending row must be stored. Per task, not per write: a concurrent flush may have
+///    stored it already (then ours finds nothing to take), or ours may fail on someone
+///    else's row after this one landed, so the board is asked under the flush lock. Then
+///    it is marked accepted (a new revision without the pending flag).
+/// 2. The accepted row must be stored; its write is retried (idempotent by `rev`, so a
+///    write that committed but reported an error just confirms). Only then is the task
+///    released to claims and the submit acknowledged.
+///
+/// On any refusal the task is dropped and tombstoned: a pending row is never adopted by
+/// another process, and the tombstone retires any accepted copy everywhere.
+async fn accept_submit(s: &InstanceState, id: String) -> bool {
+    let clock = s.clock.clone();
+    let (i, c) = (id.clone(), clock.clone());
+    let (_, staged) = s
+        .flush_then(move |b| {
+            if !b.needs_write(&i) && b.accept(&i, c()) {
+                true
+            } else {
+                // Not stored, or its deadline passed while it waited: refuse it.
+                b.discard(&i);
+                false
+            }
+        })
+        .await;
+    if !staged {
+        return false;
+    }
+    for attempt in 1..=ACCEPT_ATTEMPTS {
+        let last = attempt == ACCEPT_ATTEMPTS;
+        let (i, c) = (id.clone(), clock.clone());
+        let (_, done) = s
+            .flush_then(move |b| {
+                if !b.needs_write(&i) {
+                    if b.unhold(&i, c()) {
+                        return Some(true);
+                    }
+                    b.discard(&i);
+                    return Some(false);
+                }
+                if last {
+                    b.discard(&i);
+                    return Some(false);
+                }
+                None
+            })
+            .await;
+        if let Some(v) = done {
+            return v;
+        }
+    }
+    false
 }
 
 /// Record a target's result. Delivery is at-least-once: the result is answered `recorded`

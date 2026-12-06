@@ -7,16 +7,25 @@
 //! - every change is upserted as one row per task: the whole task as JSONB plus a `rev`
 //!   counter. An upsert never replaces a row with a higher `rev`, so two writes that race
 //!   out of order cannot roll a task back;
-//! - a pruned task's row is deleted;
+//! - a submit is written first as a **pending** row (`pending = true`) and rewritten as
+//!   accepted (`pending = false`) once its first write is durable; only then is it
+//!   acknowledged and claimable. No process restores or adopts a pending row, so a submit
+//!   that was refused (or whose process died) can never run anywhere; pending rows never
+//!   accepted are collected after [`PENDING_GC_MS`];
+//! - a refused submit and a pruned task are retired with a **tombstone** (`deleted_at`),
+//!   not a bare delete: other processes drop the task when they reconcile, and no upsert
+//!   ever writes over a tombstone. Tombstones are collected after [`TOMBSTONE_GC_MS`], at
+//!   most [`GC_BATCH`] rows per sweep;
 //! - at start the rows are read back and the board rebuilt ([`super::tasks::Board::restore`]):
 //!   queued tasks stay queued, a claimed task keeps its claim (the target's result still
 //!   lands, and a lapsed lease redelivers as before), finished tasks stay readable until
 //!   pruned.
 //!
-//! A submit is acknowledged only after its row is written, and its task is held back from
-//! claims until then; if the write fails the task is dropped (never having been claimable),
-//! its row is deleted in case the write landed anyway, and the submitter gets 503
-//! (retryable). Writes are serialised, so "written" means stored, not merely taken by a
+//! A submit is acknowledged only after its accepted row is written, and its task is held
+//! back from claims until then; if a write fails the task is dropped (never having been
+//! claimable), tombstoned in case the write landed anyway, and the submitter gets 503
+//! (retryable). If the accepting write's outcome is unknown it is retried (idempotent, by
+//! `rev`) before giving up. Writes are serialised, so "written" means stored, not merely taken by a
 //! write still in flight. Any other change whose write fails is
 //! retried with the next write, and counted (`noetl_instance_total{outcome="store_failed"}`).
 //!
@@ -28,6 +37,8 @@
 //! it in memory), so a task can run twice in that window: the same at-least-once contract
 //! as a lapsed lease. Several replicas serving one table permanently would do that all the
 //! time, so run one replica (or drain the old pod before the new one serves) with this on.
+//! A refused submit never runs on another process: its row was pending until accepted,
+//! and its tombstone outranks any copy.
 //!
 //! Callback tokens are never written: a callback still due across a restart is not sent, and
 //! the submitter falls back to polling the task, which is the documented contract anyway.
@@ -66,18 +77,40 @@ pub fn store_mode(v: Option<&str>) -> Result<StoreMode, String> {
 /// transaction's start time, so a write that commits after our read can carry an earlier
 /// stamp; re-reading this window (idempotent: rows are merged by `rev`) catches it.
 pub const RECONCILE_OVERLAP_MS: i64 = 60_000;
+/// A pending row (a submit never accepted: its process crashed or refused it) older than
+/// this is collected. Far above the longest a submit can take (a few store timeouts).
+pub const PENDING_GC_MS: i64 = 10 * 60 * 1000;
+/// A tombstone older than this is collected. It must outlive every other process's next
+/// reconcile (every sweep, re-reading [`RECONCILE_OVERLAP_MS`]), with a wide margin.
+pub const TOMBSTONE_GC_MS: i64 = 60 * 60 * 1000;
+/// At most this many rows are collected per sweep, so a backlog never makes one sweep long.
+pub const GC_BATCH: i64 = 500;
+
+/// What a [`TaskStore::load_since`] read returns.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Loaded {
+    /// Accepted, live rows (no pending row, no tombstone).
+    pub rows: Vec<Stored>,
+    /// Tombstoned ids: refused or retired tasks every process must drop.
+    pub deleted: Vec<String>,
+    /// The store's clock (ms) taken before the read, for the next call; 0 when the store
+    /// has no clock (then every call reads everything).
+    pub now_ms: i64,
+}
 
 #[async_trait]
 pub trait TaskStore: Send + Sync {
+    /// Upsert changed tasks (never over a higher `rev`, never over a tombstone) and write
+    /// tombstones for removed ids.
     async fn write(&self, changes: &Changes) -> Result<(), String>;
+    /// Accepted, live rows: what a restart rebuilds the board from.
     async fn load(&self) -> Result<Vec<Stored>, String>;
-    /// Rows updated at or after `since_ms` (minus [`RECONCILE_OVERLAP_MS`]); all rows when
-    /// `None`. Also returns the store's clock (ms) taken before the read, for the next call;
-    /// 0 when the store has no clock (then every call reads everything).
-    async fn load_since(&self, since_ms: Option<i64>) -> Result<(Vec<Stored>, i64), String> {
-        let _ = since_ms;
-        Ok((self.load().await?, 0))
-    }
+    /// Accepted rows and tombstones updated at or after `since_ms` (minus
+    /// [`RECONCILE_OVERLAP_MS`]); everything when `None`. Pending rows are never returned.
+    async fn load_since(&self, since_ms: Option<i64>) -> Result<Loaded, String>;
+    /// Delete tombstones older than `tombstone_ms` and pending rows older than `pending_ms`,
+    /// at most `limit` rows. Returns how many went.
+    async fn gc(&self, pending_ms: i64, tombstone_ms: i64, limit: i64) -> Result<u64, String>;
 }
 
 /// Decode stored records. A record that does not decode is not dropped silently: each one
@@ -96,6 +129,12 @@ pub fn decode_rows(rows: Vec<(String, serde_json::Value)>) -> (Vec<Stored>, Vec<
             }
         }
     }
+    if !bad.is_empty() {
+        tracing::error!(
+            unreadable = bad.len(),
+            "noetl.instance_tasks: rows skipped as unreadable"
+        );
+    }
     (out, bad)
 }
 
@@ -105,27 +144,46 @@ pub struct PgTaskStore {
 
 impl PgTaskStore {
     pub async fn new(pool: DbPool) -> Result<Self, String> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS noetl.instance_tasks (
-                task_id    TEXT PRIMARY KEY,
-                target     TEXT NOT NULL,
-                state      TEXT NOT NULL,
-                rev        BIGINT NOT NULL,
-                record     JSONB NOT NULL,
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-            )
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| format!("create noetl.instance_tasks: {e}"))?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS instance_tasks_target_state ON noetl.instance_tasks (target, state)",
-        )
-        .execute(&pool)
-        .await
-        .map_err(|e| format!("index noetl.instance_tasks: {e}"))?;
+        for (what, sql) in [
+            (
+                "create noetl.instance_tasks",
+                r#"
+                CREATE TABLE IF NOT EXISTS noetl.instance_tasks (
+                    task_id    TEXT PRIMARY KEY,
+                    target     TEXT NOT NULL,
+                    state      TEXT NOT NULL,
+                    rev        BIGINT NOT NULL,
+                    pending    BOOLEAN NOT NULL DEFAULT false,
+                    deleted_at TIMESTAMPTZ,
+                    record     JSONB NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                "#,
+            ),
+            // A database that ran an earlier revision of this branch: bring it up to date.
+            (
+                "add noetl.instance_tasks.pending",
+                "ALTER TABLE noetl.instance_tasks ADD COLUMN IF NOT EXISTS pending BOOLEAN NOT NULL DEFAULT false",
+            ),
+            (
+                "add noetl.instance_tasks.deleted_at",
+                "ALTER TABLE noetl.instance_tasks ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            ),
+            // Reconcile and GC read by `updated_at`; nothing reads by (target, state).
+            (
+                "index noetl.instance_tasks",
+                "CREATE INDEX IF NOT EXISTS instance_tasks_updated_at ON noetl.instance_tasks (updated_at)",
+            ),
+            (
+                "drop the unused (target, state) index",
+                "DROP INDEX IF EXISTS noetl.instance_tasks_target_state",
+            ),
+        ] {
+            sqlx::query(sql)
+                .execute(&pool)
+                .await
+                .map_err(|e| format!("{what}: {e}"))?;
+        }
         Ok(PgTaskStore { pool })
     }
 }
@@ -146,53 +204,74 @@ impl TaskStore for PgTaskStore {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         for s in &changes.upserts {
             let record = serde_json::to_value(s).map_err(|e| e.to_string())?;
+            // Never over a higher `rev` (two writes racing out of order cannot roll a task
+            // back) and never over a tombstone (a refused or retired task stays retired,
+            // whichever process still has it in memory).
             sqlx::query(
                 r#"
-                INSERT INTO noetl.instance_tasks (task_id, target, state, rev, record, updated_at)
-                VALUES ($1, $2, $3, $4, $5, now())
+                INSERT INTO noetl.instance_tasks
+                       (task_id, target, state, rev, pending, record, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, now())
                 ON CONFLICT (task_id) DO UPDATE
                    SET target = EXCLUDED.target, state = EXCLUDED.state, rev = EXCLUDED.rev,
-                       record = EXCLUDED.record, updated_at = now()
+                       pending = EXCLUDED.pending, record = EXCLUDED.record, updated_at = now()
                  WHERE noetl.instance_tasks.rev < EXCLUDED.rev
+                   AND noetl.instance_tasks.deleted_at IS NULL
                 "#,
             )
-            // A delete can lose to an older upsert: a slow flush carrying a task's last
-            // upsert may commit after another flush deleted the pruned row, and this INSERT
-            // puts it back. Harmless: the task has ended, restore keeps it readable, and the
-            // next prune deletes it again. Flushes are serialised in-process, so this needs
-            // two control planes writing the same table.
             .bind(&s.task_id)
             .bind(&s.to)
             .bind(state_name(s))
             .bind(s.rev as i64)
+            .bind(s.pending)
             .bind(record)
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         }
         if !changes.removed.is_empty() {
-            sqlx::query("DELETE FROM noetl.instance_tasks WHERE task_id = ANY($1)")
-                .bind(&changes.removed)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+            // A tombstone, inserted even when there is no row yet: a submit write that
+            // lands late (after its refusal) then hits the tombstone instead of creating a
+            // row. Collected after `TOMBSTONE_GC_MS`.
+            sqlx::query(
+                r#"
+                INSERT INTO noetl.instance_tasks
+                       (task_id, target, state, rev, pending, deleted_at, record, updated_at)
+                SELECT id, '', 'deleted', 0, false, now(), '{}'::jsonb, now()
+                  FROM unnest($1::text[]) AS id
+                ON CONFLICT (task_id) DO UPDATE
+                   SET deleted_at = now(), state = 'deleted', updated_at = now()
+                 WHERE noetl.instance_tasks.deleted_at IS NULL
+                "#,
+            )
+            .bind(&changes.removed)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())
     }
 
     async fn load(&self) -> Result<Vec<Stored>, String> {
-        Ok(self.load_since(None).await?.0)
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT task_id, record FROM noetl.instance_tasks WHERE NOT pending AND deleted_at IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(decode_rows(rows).0)
     }
 
-    async fn load_since(&self, since_ms: Option<i64>) -> Result<(Vec<Stored>, i64), String> {
+    async fn load_since(&self, since_ms: Option<i64>) -> Result<Loaded, String> {
         let (now_ms,): (i64,) =
             sqlx::query_as("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint")
                 .fetch_one(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
-        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        let rows: Vec<(String, serde_json::Value, bool, bool)> = sqlx::query_as(
             r#"
-            SELECT task_id, record FROM noetl.instance_tasks
+            SELECT task_id, record, pending, deleted_at IS NOT NULL
+              FROM noetl.instance_tasks
              WHERE $1::bigint IS NULL
                 OR updated_at >= to_timestamp(($1::bigint - $2::bigint) / 1000.0)
             "#,
@@ -202,22 +281,79 @@ impl TaskStore for PgTaskStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        let (out, bad) = decode_rows(rows);
-        if !bad.is_empty() {
-            tracing::error!(
-                unreadable = bad.len(),
-                "noetl.instance_tasks: rows skipped as unreadable"
-            );
+        let mut live = Vec::new();
+        let mut deleted = Vec::new();
+        for (id, record, pending, gone) in rows {
+            if gone {
+                deleted.push(id);
+            } else if !pending {
+                live.push((id, record));
+            }
         }
-        Ok((out, now_ms))
+        Ok(Loaded {
+            rows: decode_rows(live).0,
+            deleted,
+            now_ms,
+        })
+    }
+
+    async fn gc(&self, pending_ms: i64, tombstone_ms: i64, limit: i64) -> Result<u64, String> {
+        let r = sqlx::query(
+            r#"
+            DELETE FROM noetl.instance_tasks
+             WHERE task_id IN (
+                   SELECT task_id FROM noetl.instance_tasks
+                    WHERE (deleted_at IS NOT NULL
+                           AND updated_at < now() - $2::bigint * interval '1 millisecond')
+                       OR (pending AND deleted_at IS NULL
+                           AND updated_at < now() - $1::bigint * interval '1 millisecond')
+                    LIMIT $3)
+            "#,
+        )
+        .bind(pending_ms)
+        .bind(tombstone_ms)
+        .bind(limit)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(r.rows_affected())
     }
 }
 
-/// An in-process store for tests: the same contract (rev guard, deletes) as Postgres.
+/// One [`MemStore`] row: the task, its tombstone time and its last write time (ms).
+#[derive(Debug, Clone)]
+pub struct MemRow {
+    pub stored: Stored,
+    pub deleted_ms: Option<i64>,
+    pub updated_ms: i64,
+}
+
+/// An in-process store for tests: the same contract (rev guard, pending rows, tombstones,
+/// GC) as Postgres.
 #[derive(Default)]
 pub struct MemStore {
-    pub rows: std::sync::Mutex<std::collections::HashMap<String, Stored>>,
+    pub rows: std::sync::Mutex<std::collections::HashMap<String, MemRow>>,
     pub fail: std::sync::atomic::AtomicBool,
+    /// The store's clock for `updated_ms` and GC; 0 = the real clock.
+    pub clock_ms: std::sync::atomic::AtomicI64,
+}
+
+impl MemStore {
+    fn now(&self) -> i64 {
+        match self.clock_ms.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => super::now_ms(),
+            t => t,
+        }
+    }
+
+    /// The raw row, tombstones and pending rows included. For tests.
+    pub fn row(&self, task_id: &str) -> Option<MemRow> {
+        self.rows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(task_id)
+            .cloned()
+    }
 }
 
 #[async_trait]
@@ -226,29 +362,88 @@ impl TaskStore for MemStore {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("injected store failure".into());
         }
+        let now = self.now();
         let mut rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
         for s in &changes.upserts {
             match rows.get(&s.task_id) {
-                Some(old) if old.rev >= s.rev => {}
+                Some(old) if old.deleted_ms.is_some() || old.stored.rev >= s.rev => {}
                 _ => {
-                    rows.insert(s.task_id.clone(), s.clone());
+                    rows.insert(
+                        s.task_id.clone(),
+                        MemRow {
+                            stored: s.clone(),
+                            deleted_ms: None,
+                            updated_ms: now,
+                        },
+                    );
                 }
             }
         }
         for id in &changes.removed {
-            rows.remove(id);
+            match rows.get_mut(id) {
+                Some(r) if r.deleted_ms.is_some() => {}
+                Some(r) => {
+                    r.deleted_ms = Some(now);
+                    r.updated_ms = now;
+                }
+                None => {
+                    // A bare tombstone, like the Postgres one.
+                    let mut stub = serde_json::from_value::<Stored>(serde_json::json!({
+                        "task_id": id, "from": "", "to": "",
+                        "playbook": {"path": ""}, "payload": null, "state": "expired",
+                        "created_ms": 0, "deadline_ms": 0, "attempts": 0, "claim_id": null,
+                        "lease_until_ms": 0, "result": null, "error": null, "ended_ms": null,
+                        "rev": 0
+                    }))
+                    .map_err(|e| e.to_string())?;
+                    stub.pending = false;
+                    rows.insert(
+                        id.clone(),
+                        MemRow {
+                            stored: stub,
+                            deleted_ms: Some(now),
+                            updated_ms: now,
+                        },
+                    );
+                }
+            }
         }
         Ok(())
     }
 
     async fn load(&self) -> Result<Vec<Stored>, String> {
-        Ok(self
-            .rows
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        Ok(self.load_since(None).await?.rows)
+    }
+
+    async fn load_since(&self, _since_ms: Option<i64>) -> Result<Loaded, String> {
+        let rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Loaded::default();
+        for r in rows.values() {
+            if r.deleted_ms.is_some() {
+                out.deleted.push(r.stored.task_id.clone());
+            } else if !r.stored.pending {
+                out.rows.push(r.stored.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn gc(&self, pending_ms: i64, tombstone_ms: i64, limit: i64) -> Result<u64, String> {
+        let now = self.now();
+        let mut rows = self.rows.lock().unwrap_or_else(|p| p.into_inner());
+        let doomed: Vec<String> = rows
             .values()
-            .cloned()
-            .collect())
+            .filter(|r| match r.deleted_ms {
+                Some(_) => now - r.updated_ms > tombstone_ms,
+                None => r.stored.pending && now - r.updated_ms > pending_ms,
+            })
+            .map(|r| r.stored.task_id.clone())
+            .take(limit.max(0) as usize)
+            .collect();
+        for id in &doomed {
+            rows.remove(id);
+        }
+        Ok(doomed.len() as u64)
     }
 }
 
@@ -277,6 +472,7 @@ mod tests {
             error: None,
             ended_ms: None,
             rev: 1,
+            pending: false,
         };
         let before = crate::metrics::instance_total()
             .with_label_values(&["store_unreadable"])
