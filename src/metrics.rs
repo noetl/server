@@ -7421,7 +7421,7 @@ mod tests {
 // tells "this build has it and nothing happened" apart from "this build predates it".
 // ---------------------------------------------------------------------------
 
-pub const INSTANCE_OUTCOMES: [&str; 18] = [
+pub const INSTANCE_OUTCOMES: [&str; 20] = [
     "registered",
     "renewed",
     "deregistered",
@@ -7440,6 +7440,8 @@ pub const INSTANCE_OUTCOMES: [&str; 18] = [
     "graph_failed",
     "store_failed",
     "store_restored",
+    "store_unreadable",
+    "store_reconciled",
 ];
 
 pub fn instance_total() -> &'static prometheus::IntCounterVec {
