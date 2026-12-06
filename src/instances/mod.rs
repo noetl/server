@@ -202,10 +202,11 @@ pub struct InstanceState {
     /// ids are trusted only within `ms` of the last successful read of the set. `None`
     /// (one process, memory) never goes stale.
     pub enroll_stale_ms: Option<i64>,
-    /// Test hook, `None` in production. When set, every acquisition of the enroll lock sends
-    /// `(site, contended)` just before it waits: `contended` is `true` when the lock was
-    /// already held (so the caller is about to queue behind the holder), `false` when it was
-    /// free. Lets integration tests prove an enroll waited on a revoke without sleeping.
+    /// Test hook, for tests only: it must stay `None` in production. When set, every
+    /// acquisition of the enroll lock sends `(site, contended)`: `contended` is `true` when
+    /// the first poll of the lock future returned `Pending` (the caller is already queued
+    /// behind the holder; sent before it waits), `false` when the lock was taken at once.
+    /// Lets integration tests prove an enroll waited on a revoke without sleeping.
     #[doc(hidden)]
     pub enroll_lock_probe: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, bool)>>,
 }
@@ -244,17 +245,29 @@ impl InstanceState {
 
     /// Take the enroll lock. `site` names the caller for [`InstanceState::enroll_lock_probe`].
     async fn lock_enroll(&self, site: &'static str) -> tokio::sync::OwnedMutexGuard<()> {
+        let fut = self.enroll_lock.clone().lock_owned();
         let Some(probe) = &self.enroll_lock_probe else {
-            return self.enroll_lock.clone().lock_owned().await;
+            return fut.await;
         };
-        match self.enroll_lock.clone().try_lock_owned() {
-            Ok(g) => {
+        // Poll the lock future once so `contended = true` is reported only after this caller
+        // is queued on the mutex (tokio's mutex is fair: a waiter registered here gets the
+        // lock before any later `lock`), then wait on that same future.
+        let mut fut = std::pin::pin!(fut);
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::future::Future::poll(fut.as_mut(), cx) {
+                std::task::Poll::Ready(g) => Some(g),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await;
+        match first {
+            Some(g) => {
                 let _ = probe.send((site, false));
                 g
             }
-            Err(_) => {
+            None => {
                 let _ = probe.send((site, true));
-                self.enroll_lock.clone().lock_owned().await
+                fut.await
             }
         }
     }
@@ -2099,9 +2112,10 @@ async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) ->
     }
     // Still under the enroll lock: the id is untrusted here and no enroll can run, so this
     // drops only what belonged to the revoked enrollment. `drop_revoked` takes the registry
-    // and board `std` mutexes briefly on this Tokio worker (deregister, `fail_target`; no
-    // `.await` while either is held), so it does not stall the runtime; the flush and the
-    // callbacks, which do await, run after the enroll lock is released.
+    // and board `std` mutexes (deregister, `fail_target`). A contended `std` mutex can block
+    // this Tokio worker while it waits; what keeps that short is that no mutex is held across
+    // an `.await`. The flush and the callbacks, which do await, run after the enroll lock is
+    // released.
     let failed = s.drop_revoked(&id);
     drop(_serial);
     let n_failed = failed.len();
