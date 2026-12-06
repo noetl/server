@@ -646,7 +646,8 @@ pub fn verify_fetched(content: &str, expect: Option<&str>) -> Result<String, Cat
 ///   get_gcp_token, the credential helpers) nor reaches one indirectly
 ///   (`eval`, `Fn`, `call`, `curry`, `import`). A compiled playbook runs it
 ///   with noetl-rhai-pure's pure functions only, the same implementations a
-///   worker's rhai tool registers.
+///   worker's rhai tool registers. Only with the `rhai-purity` feature (the
+///   build-time scanner); without it every `rhai` step is refused.
 pub const PURE_TOOL_KINDS: &[&str] = &["noop", "rhai"];
 
 /// Why a playbook cannot be compiled.
@@ -737,8 +738,22 @@ fn rhai_purity(step: &Value, tool: &Value) -> Result<(), String> {
         }
         Some(_) => return Err("rhai `args` is not a map".into()),
     }
-    noetl_rhai_pure::scan(code).map_err(|e| format!("rhai {e}"))
+    #[cfg(feature = "rhai-purity")]
+    {
+        noetl_rhai_pure::scan(code).map_err(|e| format!("rhai {e}"))
+    }
+    // Without the scanner a script cannot be proven pure, so it is refused.
+    #[cfg(not(feature = "rhai-purity"))]
+    {
+        Err(RHAI_PURITY_DISABLED.into())
+    }
 }
+
+/// The refusal for every `kind: rhai` step when this crate is built without
+/// the `rhai-purity` feature (no build-time scanner linked).
+#[cfg(not(feature = "rhai-purity"))]
+const RHAI_PURITY_DISABLED: &str =
+    "rhai steps are only accepted with noetl-orchestrate-core's `rhai-purity` feature (the build-time scanner)";
 
 /// The build-time gate for a compiled playbook (`plugins/playbook-wasm`
 /// `build.rs`). Returns the JSON value the module embeds.
@@ -1333,6 +1348,19 @@ mod tests {
         let dangling = format!("{PB}    next: nowhere\n");
         let err = compile_check(&dangling).unwrap_err();
         assert!(err.contains("unknown step 'nowhere'"), "{err}");
+    }
+
+    /// The rhai tests here need the scanner. `rhai-purity` is not a default
+    /// feature, so the self dev-dependency in Cargo.toml turns it on for this
+    /// crate's tests; this pins that it is on (otherwise every rhai step would
+    /// be refused and the tests above would fail for the wrong reason). The
+    /// behaviour WITHOUT the feature cannot be observed from this crate's own
+    /// tests (the dev-dep always unifies it in); plugins/orchestrate, which
+    /// depends on the core without it, pins it in
+    /// `tests/rhai_without_scanner.rs`.
+    #[test]
+    fn tests_run_with_the_rhai_purity_feature() {
+        const { assert!(cfg!(feature = "rhai-purity")) }
     }
 
     /// Codex r6 P1: noetl-rhai-pure 0.1.0 does not lex Rhai raw strings, so

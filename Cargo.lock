@@ -1996,6 +1996,7 @@ dependencies = [
  "hex",
  "jsonschema",
  "minijinja",
+ "noetl-orchestrate-core",
  "noetl-rhai-pure",
  "schemars",
  "serde",

@@ -23,7 +23,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-noetl-orchestrate-core = { path = "../../orchestrate-core" }
+noetl-orchestrate-core = { path = "../../orchestrate-core", features = ["rhai-purity"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
@@ -34,16 +34,14 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "std"
 # package here), so the gate's host-only list and this module's engine cannot
 # come from different sources. Only the dev-only noetl-tools below still brings
 # a git copy of it (the worker's, for parity). 0.1.1 makes rhai a NON-optional
-# dependency of noetl-rhai-pure (the purity gate parses with it), so everything
-# that links orchestrate-core, the control plane included, also links rhai.
-# NOTE / DEFERRED: put purity/compile_check behind an optional `rhai-purity`
-# feature in orchestrate-core that only this crate enables, so the control plane
-# and plugins/orchestrate stop compiling rhai (noetl-rhai-pure 0.1.1 always
-# links it). Not done in this PR: a core change needs a core version bump.
+# dependency of noetl-rhai-pure (the purity gate parses with it). The gate's
+# scanner is behind orchestrate-core's `rhai-purity` feature, enabled only here
+# (both entries: [dependencies] and [build-dependencies]), so the control plane
+# and plugins/orchestrate do not compile rhai.
 # The worker's rhai, exactly (noetl/worker Cargo.lock): parity is per version.
 # `metadata` is on every rhai dep (normal, wasm32, build, dev), not just
 # the dev-dep used by the host-function absence test. Since noetl-rhai-pure
-# 0.1.1, rhai is a non-optional dep of orchestrate-core, so it is in this
+# 0.1.1, rhai comes with orchestrate-core's `rhai-purity` feature, so it is in this
 # crate's *build-dependency* graph as well. Cargo resolver v2 does not unify
 # features across build-deps vs normal/dev deps, but rhai_codegen (a proc
 # macro) is shared: if one graph enables `metadata` and another does not,
@@ -60,7 +58,7 @@ noetl-rhai-pure = "0.1.1"
 rhai = { version = "=1.26.1", default-features = false, features = ["no_time", "metadata"] }
 
 [build-dependencies]
-noetl-orchestrate-core = { path = "../../orchestrate-core" }
+noetl-orchestrate-core = { path = "../../orchestrate-core", features = ["rhai-purity"] }
 serde_json = "1.0"
 # Same rhai feature set as [dependencies]; see the comment there.
 rhai = { version = "=1.26.1", default-features = false, features = ["metadata"] }

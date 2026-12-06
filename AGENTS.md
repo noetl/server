@@ -48,7 +48,7 @@ plugins/playbook-wasm/ci/heavy_checks.sh
 
 It runs `cargo test --all-targets --locked`, then `ci/hot_reload.sh`, then the zero-import check of
 `plugins/orchestrate` (a release `--locked` wasm32 build of the `system/orchestrate` plug-in, which
-must import nothing; it links rhai through orchestrate-core and needs rhai's `no_time` on wasm32),
+must import nothing; it links orchestrate-core without the `rhai-purity` feature, so no rhai),
 and ends with a one-line `PASS`. Run it also before merging a change under `plugins/orchestrate/`
 or to orchestrate-core's dependencies. The plug-in's `rust-toolchain.toml` (same channel as the root pin plus wasm32) is picked up
 by rustup there; `tests/toolchain_pins.rs` fails if the two channels drift. The light part, the
