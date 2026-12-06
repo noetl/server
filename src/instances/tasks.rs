@@ -567,6 +567,38 @@ impl Board {
         self.changed.contains(task_id)
     }
 
+    /// Fail every unfinished task addressed to `instance` (its enrollment was revoked: it
+    /// may not claim them, and nobody else can run them). Returns the ones whose submitters
+    /// were acknowledged, so their callbacks can be sent; a held task's submit sees it is no
+    /// longer queued and refuses it instead.
+    /// The targets of every unfinished task (held ones included).
+    pub fn unfinished_targets(&self) -> HashSet<String> {
+        self.tasks
+            .values()
+            .filter(|t| !t.state.is_terminal())
+            .map(|t| t.to.clone())
+            .collect()
+    }
+
+    pub fn fail_target(&mut self, instance: &str, why: &str, now: i64) -> Vec<Task> {
+        let mut out = Vec::new();
+        for t in self.tasks.values_mut() {
+            if t.to == instance && !t.state.is_terminal() {
+                t.state = State::Failed;
+                t.error = Some(why.to_string());
+                t.ended_ms = Some(now);
+                t.claim_id = None;
+                t.rev += 1;
+                self.changed.insert(t.task_id.clone());
+                if !t.held {
+                    out.push(t.clone());
+                }
+            }
+        }
+        self.inbox.remove(instance);
+        out
+    }
+
     /// Forget a task outright (a submit whose write failed). Recorded as a delete, written
     /// as a tombstone, so a row a write did land (an acknowledgement lost after commit) is
     /// retired with the next write, and every other process drops it too (reconcile).
@@ -704,6 +736,48 @@ mod tests {
                 now,
             )
             .unwrap()
+    }
+
+    /// A task that landed on the board and was then failed by a revocation of its target
+    /// is never handed out, and a held one can no longer be accepted or released.
+    #[test]
+    fn a_task_failed_by_fail_target_is_not_claimable() {
+        let mut b = Board::new(10_000);
+        let queued = new(&mut b, 0);
+        let held = b
+            .submit_held(
+                NewTask {
+                    from: A.into(),
+                    to: B.into(),
+                    playbook: PlaybookRef {
+                        path: "edge/probe".into(),
+                        sha256: None,
+                    },
+                    payload: json!({}),
+                    deadline_ms: Some(60_000),
+                    reply: None,
+                },
+                0,
+            )
+            .unwrap();
+        let failed = b.fail_target(B, "instance B was revoked", 1);
+        assert_eq!(
+            failed
+                .iter()
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![queued.as_str()],
+            "only the acknowledged task gets a callback"
+        );
+        assert!(b.claim(B, 10, 2).is_empty());
+        assert!(!b.has_work(B, 2));
+        assert!(
+            !b.accept(&held, 2),
+            "a held submit is refused, not accepted"
+        );
+        assert!(!b.unhold(&held, 2));
+        assert!(b.claim(B, 10, 3).is_empty());
+        assert_eq!(b.get(A, &queued).unwrap().state, State::Failed);
     }
 
     #[test]

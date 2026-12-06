@@ -44,8 +44,8 @@ use axum::{
 };
 use subtle::ConstantTimeEq;
 
-const TOKEN_ENV: &str = "NOETL_INTERNAL_API_TOKEN";
-const MODE_ENV: &str = "NOETL_INTERNAL_AUTH_MODE";
+pub const TOKEN_ENV: &str = "NOETL_INTERNAL_API_TOKEN";
+pub const MODE_ENV: &str = "NOETL_INTERNAL_AUTH_MODE";
 
 /// Route groups the gate is applied to. A fixed list, because the metric's label
 /// set is pinned from it — an open label set would reintroduce the absent-series
@@ -173,7 +173,35 @@ pub async fn gate(State(group): State<&'static str>, req: Request, next: Next) -
     if m == Mode::Off {
         return next.run(req).await;
     }
-    let expected = env::var(TOKEN_ENV).ok();
+    run(group, m, env::var(TOKEN_ENV).ok(), req, next).await
+}
+
+/// The gate's configuration given explicitly instead of read from the environment.
+#[derive(Debug, Clone)]
+pub struct Fixed {
+    pub group: &'static str,
+    pub mode: Mode,
+    /// The server's configured token (`None` = unconfigured).
+    pub token: Option<String>,
+}
+
+/// [`gate`] with an explicit [`Fixed`] configuration: identical behaviour, but no env reads.
+/// For tests that need a particular mode without `set_var` races between tests in one
+/// process; production mounts [`gate`].
+pub async fn gate_fixed(State(cfg): State<Fixed>, req: Request, next: Next) -> Response {
+    if cfg.mode == Mode::Off {
+        return next.run(req).await;
+    }
+    run(cfg.group, cfg.mode, cfg.token, req, next).await
+}
+
+async fn run(
+    group: &'static str,
+    m: Mode,
+    expected: Option<String>,
+    req: Request,
+    next: Next,
+) -> Response {
     let presented = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)

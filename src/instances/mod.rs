@@ -38,11 +38,13 @@
 //! (or `NOETL_INSTANCE_TRUST=open`, for kind and local development).
 //!
 //! The task board survives a restart only with `NOETL_INSTANCE_STORE=postgres` ([`store`]).
+//! `NOETL_INSTANCE_TRUST=enroll` adds one-time enrollment tokens to the allowlist ([`enroll`]).
 
 // The handlers return an early `Response` as their error, which is what axum hands back
 // anyway; boxing it would only add an allocation per refusal.
 #![allow(clippy::result_large_err)]
 
+pub mod enroll;
 pub mod gate;
 pub mod graph;
 pub mod identity;
@@ -54,10 +56,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Query as QueryParams, State};
+use axum::extract::{Path, Query as QueryParams, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -80,6 +82,14 @@ pub const MAX_WAIT_MS: u64 = 25_000;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(15);
 /// Default [`InstanceState::store_timeout`].
 pub const STORE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The body of every 503 the enrollment admin routes answer for a store failure (mint, list,
+/// a revoke whose tombstone did not land). Fixed on purpose: the store's own error (Postgres
+/// text, constraint and table names, SQLSTATEs) is logged server-side, never sent back.
+pub const STORE_UNAVAILABLE: &str = "instance store unavailable; retry";
+/// A revocation tombstone that has failed to write this many sweeps in a row (one minute at
+/// [`SWEEP_EVERY`]) is logged once at ERROR; every failed retry is also counted as
+/// `noetl_instance_total{outcome="revoke_retry_failed"}`.
+pub const REVOKE_RETRY_ALERT_AFTER: u32 = 4;
 
 pub fn registry_enabled() -> bool {
     std::env::var(REGISTRY_ENV).ok().as_deref() == Some("true")
@@ -109,6 +119,8 @@ pub struct InstanceState {
     pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// The durable inbox, when `NOETL_INSTANCE_STORE=postgres`.
     pub store: Option<Arc<dyn store::TaskStore>>,
+    /// Enrollment tokens and enrolled ids, when `NOETL_INSTANCE_TRUST=enroll`.
+    pub enrollments: Option<Arc<dyn enroll::EnrollStore>>,
     /// Serialises [`InstanceState::flush`]: take, write and put-back run as one step, so
     /// a flush that finds nothing to take knows every earlier write has finished.
     flush_lock: Arc<tokio::sync::Mutex<()>>,
@@ -118,6 +130,31 @@ pub struct InstanceState {
     /// The store's clock at the last restore or reconcile (ms), so the next reconcile reads
     /// only rows updated since. `i64::MIN` until the first read.
     reconciled_at: Arc<std::sync::atomic::AtomicI64>,
+    /// Serialises enroll, revoke and the enrolled-set reconcile in this process, so a
+    /// reconcile cannot put back an id a revoke has just removed, and an enroll's store
+    /// write and its gate insert are one step against a revoke.
+    enroll_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Ids revoked here whose tombstone the store has not confirmed, each with how many
+    /// sweep retries in a row have failed to write it. They stay untrusted here whatever the
+    /// store says, and the sweep retries the tombstone until it lands (alerting after
+    /// [`REVOKE_RETRY_ALERT_AFTER`] failures).
+    unconfirmed_revokes: Arc<Mutex<HashMap<String, u32>>>,
+    /// The operator bearer (`NOETL_INTERNAL_API_TOKEN`) the enrollment admin routes require
+    /// **whatever the internal auth gate's mode** (see [`require_admin`]). `None` or blank:
+    /// those routes answer 503. Held here rather than read per request so tests can set it
+    /// without touching the process environment. Never logged.
+    pub admin_token: Option<String>,
+    /// `Some(ms)` when the enrolled set is shared with other servers (Postgres): enrolled
+    /// ids are trusted only within `ms` of the last successful read of the set. `None`
+    /// (one process, memory) never goes stale.
+    pub enroll_stale_ms: Option<i64>,
+    /// Test hook, for tests only: it must stay `None` in production. When set, every
+    /// acquisition of the enroll lock sends `(site, contended)`: `contended` is `true` when
+    /// the first poll of the lock future returned `Pending` (the caller is already queued
+    /// behind the holder; sent before it waits), `false` when the lock was taken at once.
+    /// Lets integration tests prove an enroll waited on a revoke without sleeping.
+    #[doc(hidden)]
+    pub enroll_lock_probe: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, bool)>>,
 }
 
 impl InstanceState {
@@ -138,10 +175,226 @@ impl InstanceState {
                 .unwrap_or_default(),
             clock: Arc::new(now_ms),
             store: None,
+            enrollments: None,
             flush_lock: Arc::default(),
             store_timeout: STORE_TIMEOUT,
             reconciled_at: Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN)),
+            enroll_lock: Arc::default(),
+            unconfirmed_revokes: Arc::default(),
+            admin_token: None,
+            enroll_stale_ms: None,
+            enroll_lock_probe: None,
         }
+    }
+
+    /// Take the enroll lock. `site` names the caller for [`InstanceState::enroll_lock_probe`].
+    async fn lock_enroll(&self, site: &'static str) -> tokio::sync::OwnedMutexGuard<()> {
+        let fut = self.enroll_lock.clone().lock_owned();
+        let Some(probe) = &self.enroll_lock_probe else {
+            return fut.await;
+        };
+        // Poll the lock future once so `contended = true` is reported only after this caller
+        // is queued on the mutex (tokio's mutex is fair: a waiter registered here gets the
+        // lock before any later `lock`), then wait on that same future.
+        let mut fut = std::pin::pin!(fut);
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::future::Future::poll(fut.as_mut(), cx) {
+                std::task::Poll::Ready(g) => Some(g),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await;
+        match first {
+            Some(g) => {
+                let _ = probe.send((site, false));
+                g
+            }
+            None => {
+                let _ = probe.send((site, true));
+                fut.await
+            }
+        }
+    }
+
+    /// Bound a store call by [`InstanceState::store_timeout`].
+    async fn timed<T>(
+        &self,
+        what: &str,
+        f: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        match tokio::time::timeout(self.store_timeout, f).await {
+            Ok(r) => r,
+            Err(_) => Err(format!(
+                "{what} timed out after {} ms",
+                self.store_timeout.as_millis()
+            )),
+        }
+    }
+
+    /// Make the gate's enrolled set match the store: start-up, then every sweep. First
+    /// retries tombstones for revocations the store has not confirmed; then reads the live
+    /// enrollments and replaces the set (minus any revocation still unconfirmed), so ids
+    /// enrolled on another server become trusted here and ids revoked there stop being
+    /// trusted. On success, extends how long the set is trusted
+    /// ([`InstanceState::enroll_stale_ms`]). Returns how many ids are enrolled.
+    ///
+    /// Every id this server holds a registration or an unfinished task for that is trusted
+    /// neither by the static allowlist nor by the set just read (revoked, here or on another
+    /// server, now or earlier) gets what `revoke_route` does locally: its registration is
+    /// dropped and its unfinished tasks here fail, with callbacks. This runs on every
+    /// successful read (level-triggered), not only for ids that just left the set. The trust
+    /// goes first (the set is replaced before the board is touched, see `submit`), and the
+    /// flush and callbacks run after the enroll lock is released so a slow callback cannot
+    /// hold up enrollments.
+    pub async fn reconcile_enrolled(&self) -> Result<usize, String> {
+        let Some(book) = self.enrollments.clone() else {
+            return Ok(0);
+        };
+        let (n, failed) = self.reconcile_enrolled_locked(book).await?;
+        self.finish_failed(failed).await;
+        Ok(n)
+    }
+
+    async fn reconcile_enrolled_locked(
+        &self,
+        book: Arc<dyn enroll::EnrollStore>,
+    ) -> Result<(usize, Vec<tasks::Task>), String> {
+        let _serial = self.lock_enroll("reconcile").await;
+        let pending: Vec<String> = self
+            .unconfirmed_revokes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for id in pending {
+            match self
+                .timed("writing a revocation", book.revoke(&id, self.now()))
+                .await
+            {
+                Ok(_) => {
+                    self.unconfirmed_revokes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
+                    tracing::info!(instance_id = %id, "instance enrollment: revocation now stored");
+                }
+                Err(e) => {
+                    // Until this lands, every OTHER server keeps trusting the id, so this is
+                    // the alert signal: a counter per failed retry (rate-alertable), and one
+                    // ERROR once the same revoke has failed several sweeps in a row.
+                    crate::metrics::record_instance("revoke_retry_failed");
+                    let failures = {
+                        let mut u = self
+                            .unconfirmed_revokes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let n = u.entry(id.clone()).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    if failures == REVOKE_RETRY_ALERT_AFTER {
+                        tracing::error!(instance_id = %id, error = %e, consecutive_failures = failures,
+                            "instance enrollment: revocation still not stored after repeated sweeps; other servers keep trusting this id until it lands");
+                    } else {
+                        tracing::warn!(instance_id = %id, error = %e, consecutive_failures = failures,
+                            "instance enrollment: revocation still not stored; retrying next sweep")
+                    }
+                }
+            }
+        }
+        let read_at = self.now();
+        let all = self
+            .timed("reading the enrolled instances", book.list())
+            .await?;
+        let n = all.len();
+        let mut ids: std::collections::HashSet<String> =
+            all.into_iter().map(|e| e.instance_id).collect();
+        for id in self
+            .unconfirmed_revokes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+        {
+            ids.remove(id);
+        }
+        self.gate.set_enrolled(ids.clone());
+        if let Some(ms) = self.enroll_stale_ms {
+            self.gate.enrolled_fresh_until(read_at.saturating_add(ms));
+        }
+        // Level-triggered, not just the ids that left the set since the last read: every id
+        // this server holds work or a registration for that is trusted neither statically
+        // nor by the set just read is dropped. That also catches a task adopted from the
+        // task store after its target's revocation was already seen here (see `sweep_once`),
+        // and a registration that slipped past a revoke.
+        //
+        // Not covered: a task adopted between two sweeps for an id that was revoked and
+        // enrolled again (with a token minted after the revoke) inside that window is not
+        // failed, and its target may run it, since by then the id is trusted again.
+        let mut failed = Vec::new();
+        for id in self.held_ids() {
+            if self.gate.trust.admits(&id) || ids.contains(&id) {
+                continue;
+            }
+            let f = self.drop_revoked(&id);
+            tracing::info!(instance_id = %id, failed_tasks = f.len(), "instance not trusted (revoked): registration dropped and tasks failed here");
+            failed.extend(f);
+        }
+        Ok((n, failed))
+    }
+
+    /// Every id this server holds a registration for or an unfinished task addressed to.
+    fn held_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut out: std::collections::BTreeSet<String> = self
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ids()
+            .collect();
+        out.extend(
+            self.board
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unfinished_targets(),
+        );
+        out
+    }
+
+    /// A revoked id (its trust already gone from the gate): drop its registration and fail
+    /// its unfinished tasks. Returns the failed tasks for [`InstanceState::finish_failed`].
+    fn drop_revoked(&self, id: &str) -> Vec<tasks::Task> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deregister(id);
+        self.board
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_target(id, &format!("instance {id} was revoked"), self.now())
+    }
+
+    /// Store the failures [`InstanceState::drop_revoked`] made and send their callbacks. Not
+    /// under the enroll lock.
+    async fn finish_failed(&self, failed: Vec<tasks::Task>) {
+        if failed.is_empty() {
+            return;
+        }
+        self.flush().await;
+        for t in failed {
+            self.send_callback(&t.task_id).await;
+        }
+    }
+
+    /// Collect old revocation tombstones and dead tokens (bounded). Every sweep.
+    pub async fn collect_enroll_garbage(&self) -> Result<u64, String> {
+        let Some(book) = self.enrollments.clone() else {
+            return Ok(0);
+        };
+        self.timed(
+            "collecting enrollment rows",
+            book.gc(enroll::REVOKE_GC_MS, self.now(), enroll::ENROLL_GC_BATCH),
+        )
+        .await
     }
 
     /// Write the board's changes through to the durable store. True when there is no store,
@@ -319,6 +572,7 @@ impl InstanceState {
             Board::new(tasks::DEFAULT_VISIBILITY_MS),
         );
         s.callbacks = CallbackPolicy::from_env();
+        s.admin_token = std::env::var(crate::auth_gate::TOKEN_ENV).ok();
         s.graph = graph::writer_from_env().map(|(sink, ns)| (Arc::from(sink), ns));
         s
     }
@@ -406,6 +660,15 @@ impl InstanceState {
                 tracing::warn!(error = %e, "instance task store GC failed; retrying next sweep")
             }
         }
+        // After the task-store reconcile, so a task adopted from the store in this sweep for
+        // a target that is no longer trusted is failed in this same sweep.
+        if let Err(e) = self.reconcile_enrolled().await {
+            crate::metrics::record_instance("store_failed");
+            tracing::warn!(error = %e, "instance enrollment: could not re-read the enrolled set; retrying next sweep (enrolled ids stop being trusted if this persists)");
+        }
+        if let Err(e) = self.collect_enroll_garbage().await {
+            tracing::warn!(error = %e, "instance enrollment GC failed; retrying next sweep");
+        }
         let ttl = {
             let mut r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
             r.forget_expired(now);
@@ -475,6 +738,103 @@ mod sweep_tests {
     }
 }
 
+#[cfg(test)]
+mod register_tests {
+    use super::*;
+
+    fn enrolled_state(id: &str) -> InstanceState {
+        let mut gate = Gate::new(gate::Trust::Allowlist(Default::default()), "noetl", 120_000);
+        gate.enroll = true;
+        let mut s = InstanceState::new(gate, Registry::new(60_000, 100), Board::new(30_000));
+        s.enrollments = Some(Arc::new(enroll::MemEnroll::default()));
+        s.gate.enroll_id(id);
+        s
+    }
+
+    fn admitted(id: &str) -> Admitted {
+        Admitted {
+            instance_id: id.into(),
+            public_key_b64: "pk".into(),
+            body: json!({"runtime_kind": "cli", "version": "noetl-cli/6.0.0", "site": "lab"}),
+        }
+    }
+
+    /// The interleaving the gate check alone misses: admitted while trusted, then a revoke
+    /// runs completely (gate, then deregister) before the registry upsert. The re-check
+    /// under the registry lock refuses it and leaves no record.
+    #[tokio::test]
+    async fn a_register_admitted_before_a_revoke_does_not_survive_it() {
+        let id = "ni-r1";
+        let s = enrolled_state(id);
+        assert_eq!(register_admitted(&s, admitted(id)).status(), StatusCode::OK);
+        assert!(s.registry.lock().unwrap().get(id).is_some());
+
+        // A second register is admitted (trusted at the gate)...
+        let a = admitted(id);
+        // ...then the revoke: gate first, then the registry.
+        assert!(s.gate.revoke_id(id));
+        s.drop_revoked(id);
+        assert_eq!(register_admitted(&s, a).status(), StatusCode::FORBIDDEN);
+        assert!(
+            s.registry.lock().unwrap().get(id).is_none(),
+            "the re-check undid the upsert"
+        );
+    }
+}
+
+#[cfg(test)]
+mod admin_auth_tests {
+    use super::*;
+    use crate::auth_gate::Mode;
+
+    #[test]
+    fn enroll_starts_only_with_enforce_and_a_token() {
+        assert!(enroll_auth_ok(Mode::Enforce, Some("s3cret")).is_ok());
+        for (mode, token) in [
+            (Mode::Shadow, Some("s3cret")),
+            (Mode::Off, Some("s3cret")),
+            (Mode::Enforce, None),
+            (Mode::Enforce, Some("")),
+            (Mode::Enforce, Some("   ")),
+            (Mode::Shadow, None),
+        ] {
+            let e = enroll_auth_ok(mode, token).expect_err("must refuse");
+            assert!(!e.contains("s3cret"), "never echoes the token: {e}");
+        }
+    }
+
+    fn headers(auth: Option<&str>) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        if let Some(a) = auth {
+            h.insert(axum::http::header::AUTHORIZATION, a.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn admin_routes_need_the_exact_bearer() {
+        let mut s = InstanceState::new(
+            Gate::new(gate::Trust::Allowlist(Default::default()), "noetl", 120_000),
+            Registry::new(60_000, 100),
+            Board::new(30_000),
+        );
+        s.admin_token = Some("s3cret".into());
+        assert!(require_admin(&s, &headers(Some("Bearer s3cret"))).is_ok());
+        for bad in [
+            None,
+            Some("Bearer nope"),
+            Some("s3cret"),
+            Some("Basic s3cret"),
+        ] {
+            let r = require_admin(&s, &headers(bad)).expect_err("refused");
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{bad:?}");
+        }
+        s.admin_token = None;
+        let r = require_admin(&s, &headers(Some("Bearer s3cret"))).expect_err("unconfigured");
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error": message.into()}))).into_response()
 }
@@ -506,6 +866,11 @@ macro_rules! tri {
 
 async fn register(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>) -> Response {
     let a = tri!(s.admit(&env, "register"));
+    register_admitted(&s, a)
+}
+
+/// The register handler after the gate. Split out so a test can revoke between the two.
+fn register_admitted(s: &InstanceState, a: Admitted) -> Response {
     let caps: Capabilities = tri!(body(&a));
     let now = s.now();
     let (outcome, rec, live_peers, ttl) = {
@@ -514,6 +879,22 @@ async fn register(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope
             Ok(o) => o,
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         };
+        // The gate admitted this request before the registry lock was taken, and a revoke
+        // may have run in between: it takes the id's trust away in the gate first, then
+        // deregisters under this lock. So trust is checked again here, after the upsert and
+        // under the same lock: if the revoke's gate step came first, this sees it and undoes
+        // the upsert; if not, its deregister comes after this lock and removes the record.
+        // Either way no registration of a revoked id survives (and nothing is projected).
+        if !s.gate.is_trusted(&a.instance_id, s.now()) {
+            r.deregister(&a.instance_id);
+            drop(r);
+            crate::metrics::record_instance("refused");
+            tracing::info!(instance_id = %a.instance_id, "instance register refused: trust revoked while it was admitted");
+            return error(
+                StatusCode::FORBIDDEN,
+                format!("instance {} is not trusted (revoked)", a.instance_id),
+            );
+        }
         let rec = r.get(&a.instance_id).cloned().expect("just upserted");
         let live: Vec<String> = rec
             .capabilities
@@ -689,24 +1070,51 @@ async fn submit(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
         },
     };
     let token = reply.as_ref().map(|(_, t)| t.clone());
+    let untrusted = |to: &str| {
+        refused(
+            StatusCode::FORBIDDEN,
+            format!("target {to} is not trusted (revoked)"),
+        )
+    };
+    // A live registration of an id that is no longer trusted: revoked (and not yet
+    // dropped here), or the enrolled set is stale (fail closed).
+    if !s.gate.is_trusted(&to, now) {
+        return untrusted(&to);
+    }
     // Held: not claimable until its row is durable (or at once, with no store).
-    let submitted = s
-        .board
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .submit_held(
-            NewTask {
-                from: a.instance_id.clone(),
-                to: to.clone(),
-                playbook: b.playbook.clone(),
-                payload: b.payload,
-                deadline_ms: b.deadline_ms,
-                reply,
-            },
-            now,
-        );
+    //
+    // A revoke (here, or seen by `reconcile_enrolled`) first takes the id's trust away in
+    // the gate, then fails its tasks under the board lock. So the trust is checked again
+    // after the insert, under the same board lock: if the revoke's gate step came first,
+    // the check sees it and the task is discarded; if not, its `fail_target` comes after
+    // this lock and fails the task. Either way no task for a revoked target survives.
+    // (The gate takes its own lock only briefly; never the board lock inside it.)
+    let submitted = {
+        let mut board = s.board.lock().unwrap_or_else(|p| p.into_inner());
+        board
+            .submit_held(
+                NewTask {
+                    from: a.instance_id.clone(),
+                    to: to.clone(),
+                    playbook: b.playbook.clone(),
+                    payload: b.payload,
+                    deadline_ms: b.deadline_ms,
+                    reply,
+                },
+                now,
+            )
+            .map(|id| {
+                if s.gate.is_trusted(&to, s.now()) {
+                    Some(id)
+                } else {
+                    board.discard(&id);
+                    None
+                }
+            })
+    };
     let task_id = match submitted {
-        Ok(id) => id,
+        Ok(Some(id)) => id,
+        Ok(None) => return untrusted(&to),
         Err(e) => {
             return refused(
                 StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
@@ -769,11 +1177,29 @@ async fn inbox(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>) 
         let notified = waker.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let claimed =
-            s.board
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .claim(&a.instance_id, max, s.now());
+        // Trust was checked at admission, but a poll can wait up to MAX_WAIT_MS, during
+        // which the id may be revoked (here or, via the sweep, elsewhere) or the enrolled
+        // set may go stale. So trust is checked again before every claim, under the board
+        // lock, the same pairing as `submit`: a revoke takes trust away in the gate first,
+        // then fails the id's tasks under this lock, so either this check sees the revoke
+        // or the claim ran before it began.
+        let claimed = {
+            let mut board = s.board.lock().unwrap_or_else(|p| p.into_inner());
+            let now = s.now();
+            if !s.gate.is_trusted(&a.instance_id, now) {
+                None
+            } else {
+                Some(board.claim(&a.instance_id, max, now))
+            }
+        };
+        let Some(claimed) = claimed else {
+            crate::metrics::record_instance("refused");
+            tracing::info!(instance_id = %a.instance_id, "instance inbox poll ended: no longer trusted");
+            return error(
+                StatusCode::FORBIDDEN,
+                format!("instance {} is not trusted (revoked)", a.instance_id),
+            );
+        };
         if !claimed.is_empty() || tokio::time::Instant::now() >= until {
             if !claimed.is_empty() {
                 s.flush().await;
@@ -952,6 +1378,367 @@ fn store_startup_failed(why: &str) -> ! {
 }
 
 /// The signed instance routes. Their own authentication; see the module docs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollBody {
+    token: String,
+}
+
+/// `POST /api/instances/enroll`: an untrusted instance redeems a token for its own key.
+async fn enroll_route(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>) -> Response {
+    let Some(book) = s.enrollments.clone() else {
+        return error(
+            StatusCode::FORBIDDEN,
+            "enrollment is off here (NOETL_INSTANCE_TRUST is not `enroll`)",
+        );
+    };
+    let a = match s.gate.admit_untrusted(&env, "enroll", s.now()) {
+        Ok(a) => a,
+        Err(r) => {
+            crate::metrics::record_instance("refused");
+            return refusal(r);
+        }
+    };
+    let b: EnrollBody = tri!(body(&a));
+    let hash = enroll::token_hash(b.token.trim());
+    // Cheap, read-only screen BEFORE the enroll lock, so a flood of self-signed envelopes
+    // with bad tokens is turned away without queueing ahead of the sweep's
+    // `reconcile_enrolled` (which takes the same lock; past ENROLL_STALE_MS every enrolled
+    // id on this server would get 503). It spends nothing and decides nothing: a token it
+    // passes still has to survive the atomic `redeem` below. A store error here falls
+    // through to that authoritative path rather than refusing.
+    if let Ok(false) = s
+        .timed(
+            "checking an enrollment token",
+            book.token_live(&hash, s.now()),
+        )
+        .await
+    {
+        crate::metrics::record_instance("refused");
+        tracing::info!(instance_id = %a.instance_id, "enrollment refused: token invalid, expired or spent");
+        return error(
+            StatusCode::FORBIDDEN,
+            "the enrollment token is invalid, expired or already used",
+        );
+    }
+    // One step against a revoke here: redeem (spend + store, atomically), trust. Across
+    // servers the store's tombstone decides (see `EnrollStore::redeem`).
+    let _serial = s.lock_enroll("enroll").await;
+    if s.unconfirmed_revokes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&a.instance_id)
+    {
+        crate::metrics::record_instance("refused");
+        return error(
+            StatusCode::FORBIDDEN,
+            "this instance was revoked; it cannot enroll again yet",
+        );
+    }
+    let rec = enroll::Enrolled {
+        instance_id: a.instance_id.clone(),
+        // The store records the token's label.
+        label: String::new(),
+        enrolled_ms: s.now(),
+    };
+    let label = match s
+        .timed(
+            "redeeming an enrollment token",
+            book.redeem(&hash, &rec, s.now()),
+        )
+        .await
+    {
+        Ok(enroll::Redeemed::Enrolled { label }) => label,
+        Ok(enroll::Redeemed::InvalidToken) => {
+            crate::metrics::record_instance("refused");
+            tracing::info!(instance_id = %a.instance_id, "enrollment refused: token invalid, expired or spent");
+            return error(
+                StatusCode::FORBIDDEN,
+                "the enrollment token is invalid, expired or already used",
+            );
+        }
+        Ok(enroll::Redeemed::Revoked) => {
+            crate::metrics::record_instance("refused");
+            tracing::warn!(instance_id = %a.instance_id, "enrollment refused: the instance was revoked after this token was minted (tombstone); the token use is spent");
+            return error(
+                StatusCode::FORBIDDEN,
+                "this instance was revoked; enroll again with a token minted after the revocation",
+            );
+        }
+        Err(e) => {
+            // Redemption is one step: an error leaves the token unspent (unless the commit
+            // itself was lost in flight), so a retry may succeed.
+            tracing::warn!(error = %e, "enrollment store failed");
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "enrollment is unavailable; retry",
+            );
+        }
+    };
+    s.gate.enroll_id(&a.instance_id);
+    crate::metrics::record_instance("enrolled");
+    tracing::info!(instance_id = %a.instance_id, %label, "instance enrolled");
+    Json(json!({"instance_id": a.instance_id, "enrolled": true, "label": label})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MintBody {
+    label: String,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+    #[serde(default)]
+    uses: Option<i64>,
+}
+
+/// The enrollment admin routes (mint, list, revoke) require the operator bearer
+/// themselves, **whatever `NOETL_INTERNAL_AUTH_MODE` is**. They are also mounted behind
+/// `auth_gate::gate("internal")`, but that gate defaults to shadow mode, which logs and lets
+/// the request through; minting a token there would let any in-cluster caller (a user
+/// playbook) enroll its own key, so these routes cannot rely on it.
+///
+/// Uses the gate's own pure classifier ([`crate::auth_gate::decide`]: `Bearer` scheme,
+/// constant-time compare). 401 on a missing, malformed or wrong token; 503 when this server
+/// has no token configured (startup refuses `enroll` without one, see [`enroll_auth_ok`]).
+/// The presented token is never logged.
+///
+/// Applied as a route layer ([`operator_token`]), so it runs before any body or path
+/// extraction: an unauthenticated request gets 401, never a JSON parse error.
+///
+/// Status by gate mode: **401 from this route's own check in `off`/`shadow` mode; in
+/// `enforce` mode the internal gate refuses first (403)**, as on every other internal route.
+fn require_admin(s: &InstanceState, headers: &axum::http::HeaderMap) -> Result<(), Response> {
+    use crate::auth_gate::{decide, Outcome};
+    let presented = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    match decide(s.admin_token.as_deref(), presented) {
+        Outcome::Valid => Ok(()),
+        Outcome::Unconfigured => Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "internal API token not configured on this server",
+        )),
+        o => {
+            crate::metrics::record_instance("refused");
+            tracing::warn!(
+                outcome = o.as_str(),
+                "instance enrollment admin request refused: operator token required"
+            );
+            let mut r = error(StatusCode::UNAUTHORIZED, "operator token required");
+            r.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static("Bearer"),
+            );
+            Err(r)
+        }
+    }
+}
+
+/// Route-layer middleware enforcing [`require_admin`] on the enrollment admin routes. Runs
+/// before the handler's extractors (JSON body, path), so a request without the operator
+/// token is refused (401) before anything of it is parsed.
+async fn operator_token(
+    State(s): State<InstanceState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match require_admin(&s, req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(r) => r,
+    }
+}
+
+/// May `NOETL_INSTANCE_TRUST=enroll` start under this internal auth configuration? Only when
+/// the internal gate enforces (`NOETL_INTERNAL_AUTH_MODE=enforce`) **and** a non-blank
+/// `NOETL_INTERNAL_API_TOKEN` is set. The admin routes check the token themselves anyway
+/// ([`require_admin`]); this makes a deployment that has not turned enforcement on fail
+/// loudly at startup instead of running enrollment beside a shadow-mode gate. Pure, so
+/// every combination is unit-tested.
+pub fn enroll_auth_ok(mode: crate::auth_gate::Mode, token: Option<&str>) -> Result<(), String> {
+    use crate::auth_gate::{Mode, MODE_ENV, TOKEN_ENV};
+    if mode != Mode::Enforce {
+        return Err(format!(
+            "{MODE_ENV} is `{}`; enrollment needs `enforce`",
+            mode.as_str()
+        ));
+    }
+    if token.is_none_or(|t| t.trim().is_empty()) {
+        return Err(format!("{TOKEN_ENV} is not set; enrollment needs it"));
+    }
+    Ok(())
+}
+
+/// `NOETL_INSTANCE_TRUST=enroll` without enforced operator auth: refuse to start, in the
+/// style of [`store_startup_failed`].
+fn enroll_startup_failed(why: &str) -> ! {
+    tracing::error!(
+        error = %why,
+        "instance enrollment: {}=enroll is set but the operator routes would not be protected; refusing to start",
+        gate::TRUST_ENV
+    );
+    eprintln!(
+        "noetl-server: {}=enroll: {why}; refusing to start (set {}=enforce and {}, or drop `enroll`)",
+        gate::TRUST_ENV,
+        crate::auth_gate::MODE_ENV,
+        crate::auth_gate::TOKEN_ENV
+    );
+    std::process::exit(1)
+}
+
+/// `POST /api/runtime/instances/enrollments` (operator token, [`operator_token`]): mint a
+/// token.
+///
+/// - 201: minted and stored.
+/// - 400: bad input (label, `ttl_secs`, `uses`).
+/// - 429: at the outstanding-token cap.
+/// - 503 ([`STORE_UNAVAILABLE`]; the store's error is logged, not returned): the store
+///   failed or did not answer within [`InstanceState::store_timeout`]. The Postgres store
+///   serializes mints on an advisory lock and bounds that wait on the server
+///   (`PgEnroll::lock_timeout`, a little shorter, see [`enroll::lock_timeout_for`]): that is
+///   what frees the pool connection when the lock is stuck. The Tokio timeout here is the
+///   backstop bounding the request; on its own it drops the future but leaves the query
+///   waiting on the lock.
+async fn mint_route(State(s): State<InstanceState>, Json(b): Json<MintBody>) -> Response {
+    let Some(book) = s.enrollments.clone() else {
+        return error(
+            StatusCode::CONFLICT,
+            "enrollment is off here (NOETL_INSTANCE_TRUST is not `enroll`)",
+        );
+    };
+    let plan = match enroll::plan_mint(&b.label, b.ttl_secs, b.uses, s.now()) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    match s
+        .timed("storing an enrollment token", plan.save(book.as_ref()))
+        .await
+    {
+        Ok(m) => {
+            tracing::info!(label = %m.label, uses = m.uses, expires_ms = m.expires_ms, "enrollment token minted");
+            (StatusCode::CREATED, Json(json!(m))).into_response()
+        }
+        Err(e) if e == enroll::TOO_MANY_TOKENS => error(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "{e} (at most {}); let some expire or spend them",
+                enroll::MAX_OUTSTANDING_TOKENS
+            ),
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "enrollment token not minted: store failed");
+            error(StatusCode::SERVICE_UNAVAILABLE, STORE_UNAVAILABLE)
+        }
+    }
+}
+
+/// `GET /api/runtime/instances/enrolled` (operator token, [`operator_token`]). 503
+/// ([`STORE_UNAVAILABLE`]) when the store cannot be read.
+async fn enrolled_route(State(s): State<InstanceState>) -> Response {
+    let Some(book) = s.enrollments.clone() else {
+        return Json(json!({"enroll": false, "enrolled": []})).into_response();
+    };
+    match s.timed("reading the enrolled instances", book.list()).await {
+        Ok(v) => Json(json!({"enroll": true, "enrolled": v})).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "enrolled instances not listed: store failed");
+            error(StatusCode::SERVICE_UNAVAILABLE, STORE_UNAVAILABLE)
+        }
+    }
+}
+
+/// `DELETE /api/runtime/instances/enrolled/{id}` (operator token, [`operator_token`]): revoke.
+///
+/// This server stops trusting the id at once, before the store is asked; the tombstone
+/// then reaches every other server nominally on its next sweep (15 s); the hard ceiling is
+/// the fail-closed stale-trust expiry ([`enroll::ENROLL_STALE_MS`], 60 s). The id's registration is dropped and
+/// the unfinished tasks addressed to it are failed (their submitters get callbacks); the
+/// other servers do the same for their own registration and tasks when their sweep sees
+/// the id gone (`InstanceState::reconcile_enrolled`).
+///
+/// The tombstone is dated now, and only a token minted after it can enroll the id again:
+/// every token minted before the revocation, multi-use ones included, is refused. Revoking
+/// an already revoked id moves its tombstone forward (so tokens minted since the first
+/// revoke are refused too) and answers 404.
+///
+/// - 200: revoked and stored.
+/// - 404: the id was not enrolled. A tombstone is written (or moved forward) anyway, so an
+///   enrollment still in flight for it, or a token minted before now, cannot land afterwards.
+/// - 409: the id is trusted by the static allowlist (or `NOETL_INSTANCE_TRUST=open`);
+///   revoking an enrollment would not take its trust away. Nothing is changed.
+/// - 503 ([`STORE_UNAVAILABLE`]; the store's error is logged, not returned): revoked on
+///   this server (registration dropped, tasks failed), but the tombstone write failed. It
+///   is retried every sweep; until it lands, other servers keep trusting the id.
+///
+/// The enroll lock is held from the trust change through the local cleanup (deregister and
+/// `fail_target`), so a re-enrollment of the same id (with a token minted after the
+/// tombstone) cannot start until that cleanup is done, and the cleanup can never drop the
+/// new enrollment's registration or fail its tasks. Only the slow part (the board flush and
+/// the submitters' callbacks) runs after the lock is released, and it touches only the tasks
+/// failed under the lock.
+async fn revoke_route(State(s): State<InstanceState>, Path(id): Path<String>) -> Response {
+    let Some(book) = s.enrollments.clone() else {
+        return error(StatusCode::CONFLICT, "enrollment is off here");
+    };
+    if s.gate.trust.admits(&id) {
+        return error(
+            StatusCode::CONFLICT,
+            format!(
+                "instance {id} is trusted by {} (or NOETL_INSTANCE_TRUST=open); revoking an enrollment would not take its trust away. Remove it there.",
+                gate::TRUSTED_IDS_ENV
+            ),
+        );
+    }
+    let _serial = s.lock_enroll("revoke").await;
+    // Fail closed first: untrusted here before the store is asked.
+    let live = s.gate.revoke_id(&id);
+    // Keep the failure count if this id is already pending (a second revoke).
+    s.unconfirmed_revokes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(id.clone())
+        .or_insert(0);
+    let stored = s
+        .timed("writing a revocation", book.revoke(&id, s.now()))
+        .await;
+    if stored.is_ok() {
+        s.unconfirmed_revokes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+    }
+    let was = live || matches!(stored, Ok(true));
+    if !was && stored.is_ok() {
+        // Not enrolled here or in the store: no registration or task of this enrollment can
+        // be on this server, so there is nothing for `drop_revoked` to clean up. The
+        // tombstone was still written, so a concurrent enroll of this id (here, after this
+        // lock, or on another server) with a token minted before now is refused by it.
+        return error(StatusCode::NOT_FOUND, "not enrolled");
+    }
+    // Still under the enroll lock: the id is untrusted here and no enroll can run, so this
+    // drops only what belonged to the revoked enrollment. `drop_revoked` takes the registry
+    // and board `std` mutexes (deregister, `fail_target`). A contended `std` mutex can block
+    // this Tokio worker while it waits; what keeps that short is that no mutex is held across
+    // an `.await`. The flush and the callbacks, which do await, run after the enroll lock is
+    // released.
+    let failed = s.drop_revoked(&id);
+    drop(_serial);
+    let n_failed = failed.len();
+    s.finish_failed(failed).await;
+    crate::metrics::record_instance("revoked");
+    match stored {
+        Ok(_) => {
+            tracing::info!(instance_id = %id, failed_tasks = n_failed, "instance enrollment revoked");
+            Json(json!({"instance_id": id, "revoked": true, "failed_tasks": n_failed}))
+                .into_response()
+        }
+        Err(e) => {
+            crate::metrics::record_instance("store_failed");
+            tracing::warn!(instance_id = %id, error = %e, "instance enrollment revoked here, but the tombstone was not stored; retrying every sweep");
+            error(StatusCode::SERVICE_UNAVAILABLE, STORE_UNAVAILABLE)
+        }
+    }
+}
+
 pub fn routes_for(state: InstanceState) -> Router {
     Router::new()
         .route("/api/instances/register", post(register))
@@ -961,13 +1748,28 @@ pub fn routes_for(state: InstanceState) -> Router {
         .route("/api/instances/inbox", post(inbox))
         .route("/api/instances/tasks/result", post(result))
         .route("/api/instances/tasks/status", post(status))
+        .route("/api/instances/enroll", post(enroll_route))
         .with_state(state)
 }
 
 /// The operator listing. Enumerates instances, so it goes behind the internal-token gate.
+///
+/// The enrollment admin routes (mint, list, revoke) additionally carry their own operator
+/// token check as a route layer ([`operator_token`]), which runs before any extraction.
+/// Status on a missing or wrong token: **401 from this route's own check in `off`/`shadow`
+/// mode; in `enforce` mode the internal gate refuses first (403)**.
 pub fn admin_routes_for(state: InstanceState) -> Router {
+    let enrollment_admin = Router::new()
+        .route("/api/runtime/instances/enrollments", post(mint_route))
+        .route("/api/runtime/instances/enrolled", get(enrolled_route))
+        .route("/api/runtime/instances/enrolled/{id}", delete(revoke_route))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            operator_token,
+        ));
     Router::new()
         .route("/api/runtime/instances", get(list))
+        .merge(enrollment_admin)
         .with_state(state)
 }
 
@@ -1016,6 +1818,63 @@ pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState
                 "instance inbox: durable (noetl.instance_tasks)"
             ),
             Err(e) => store_startup_failed(&format!("noetl.instance_tasks could not be read: {e}")),
+        }
+    }
+    if state.gate.enroll {
+        // Minting a token is how an instance becomes trusted, so `enroll` never runs beside
+        // operator routes that a shadow-mode gate would let anyone call.
+        if let Err(why) = enroll_auth_ok(crate::auth_gate::mode(), state.admin_token.as_deref()) {
+            enroll_startup_failed(&why);
+        }
+        if mode != store::StoreMode::Postgres {
+            tracing::warn!(
+                "instance enrollment: {}=enroll without {}=postgres keeps tokens and enrolled ids in this process only: a token minted on one replica cannot be redeemed on another, and a restart forgets every enrollment",
+                gate::TRUST_ENV,
+                store::STORE_ENV
+            );
+        }
+        let book: Arc<dyn enroll::EnrollStore> = if mode == store::StoreMode::Postgres {
+            let pool = pool.clone();
+            match tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(enroll::PgEnroll::new(pool))
+            }) {
+                Ok(mut p) => {
+                    // The DB-side bound on lock waits (mint, redeem, revoke) is a little
+                    // shorter than the route's Tokio timeout, so PostgreSQL gives up (and
+                    // frees the connection) before the route does.
+                    p.lock_timeout = enroll::lock_timeout_for(state.store_timeout);
+                    Arc::new(p)
+                }
+                // Same rule as the task store: postgres was asked for, so no silent
+                // fall-back to memory (enrolled ids would vanish on the next restart).
+                Err(e) => store_startup_failed(&format!(
+                    "the enrollment tables could not be prepared: {e}"
+                )),
+            }
+        } else {
+            Arc::new(enroll::MemEnroll::default())
+        };
+        state.enrollments = Some(book);
+        if mode == store::StoreMode::Postgres {
+            // Shared with the other servers: re-read every sweep, and fail closed when stale.
+            state.enroll_stale_ms = Some(enroll::ENROLL_STALE_MS);
+        }
+        let s2 = state.clone();
+        match tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(s2.reconcile_enrolled())
+        }) {
+            Ok(n) => tracing::info!(
+                enrolled = n,
+                "instance enrollment on (NOETL_INSTANCE_TRUST=enroll)"
+            ),
+            // Same rule as the task store: starting with an empty set would refuse every
+            // enrolled instance until the first sweep, and hide a broken store.
+            Err(e) if mode == store::StoreMode::Postgres => {
+                store_startup_failed(&format!("noetl.instance_enrolled could not be read: {e}"))
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "instance enrollment: could not load enrolled ids")
+            }
         }
     }
     if matches!(state.gate.trust, gate::Trust::Open) {
