@@ -20,6 +20,15 @@
 //! write still in flight. Any other change whose write fails is
 //! retried with the next write, and counted (`noetl_instance_total{outcome="store_failed"}`).
 //!
+//! **One active writer.** The table is meant for one control-plane process at a time. Every
+//! sweep ([`super::SWEEP_EVERY`]) each process reconciles: it adopts rows it has not seen
+//! and refreshes rows another process advanced (`InstanceState::reconcile`), so during a
+//! rolling replacement tasks the old pod accepts after the new pod restored still reach the
+//! new pod. While two processes overlap, both may hand out the same queued task (each has
+//! it in memory), so a task can run twice in that window: the same at-least-once contract
+//! as a lapsed lease. Several replicas serving one table permanently would do that all the
+//! time, so run one replica (or drain the old pod before the new one serves) with this on.
+//!
 //! Callback tokens are never written: a callback still due across a restart is not sent, and
 //! the submitter falls back to polling the task, which is the documented contract anyway.
 //! The table is created idempotently at start-up, like the server's other `noetl.*` tables.
@@ -31,10 +40,6 @@ use crate::db::DbPool;
 
 /// `memory` (default) or `postgres`. Strict.
 pub const STORE_ENV: &str = "NOETL_INSTANCE_STORE";
-
-pub fn postgres_store_enabled() -> bool {
-    std::env::var(STORE_ENV).ok().as_deref() == Some("postgres")
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreMode {
@@ -57,10 +62,41 @@ pub fn store_mode(v: Option<&str>) -> Result<StoreMode, String> {
     }
 }
 
+/// How far back past the last read a reconcile looks again. `updated_at` is the writing
+/// transaction's start time, so a write that commits after our read can carry an earlier
+/// stamp; re-reading this window (idempotent: rows are merged by `rev`) catches it.
+pub const RECONCILE_OVERLAP_MS: i64 = 60_000;
+
 #[async_trait]
 pub trait TaskStore: Send + Sync {
     async fn write(&self, changes: &Changes) -> Result<(), String>;
     async fn load(&self) -> Result<Vec<Stored>, String>;
+    /// Rows updated at or after `since_ms` (minus [`RECONCILE_OVERLAP_MS`]); all rows when
+    /// `None`. Also returns the store's clock (ms) taken before the read, for the next call;
+    /// 0 when the store has no clock (then every call reads everything).
+    async fn load_since(&self, since_ms: Option<i64>) -> Result<(Vec<Stored>, i64), String> {
+        let _ = since_ms;
+        Ok((self.load().await?, 0))
+    }
+}
+
+/// Decode stored records. A record that does not decode is not dropped silently: each one
+/// is logged with its task id and counted (`noetl_instance_total{outcome="store_unreadable"}`),
+/// and its id is returned. The row is left in the table untouched, for an operator.
+pub fn decode_rows(rows: Vec<(String, serde_json::Value)>) -> (Vec<Stored>, Vec<String>) {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut bad = Vec::new();
+    for (id, v) in rows {
+        match serde_json::from_value::<Stored>(v) {
+            Ok(s) => out.push(s),
+            Err(e) => {
+                crate::metrics::record_instance("store_unreadable");
+                tracing::error!(task_id = %id, error = %e, "noetl.instance_tasks row does not decode; it is not on the board (left in the table)");
+                bad.push(id);
+            }
+        }
+    }
+    (out, bad)
 }
 
 pub struct PgTaskStore {
@@ -145,21 +181,35 @@ impl TaskStore for PgTaskStore {
     }
 
     async fn load(&self) -> Result<Vec<Stored>, String> {
-        let rows: Vec<(serde_json::Value,)> =
-            sqlx::query_as("SELECT record FROM noetl.instance_tasks")
-                .fetch_all(&self.pool)
+        Ok(self.load_since(None).await?.0)
+    }
+
+    async fn load_since(&self, since_ms: Option<i64>) -> Result<(Vec<Stored>, i64), String> {
+        let (now_ms,): (i64,) =
+            sqlx::query_as("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+                .fetch_one(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (v,) in rows {
-            match serde_json::from_value::<Stored>(v) {
-                Ok(s) => out.push(s),
-                Err(e) => {
-                    tracing::warn!(error = %e, "skipping an unreadable noetl.instance_tasks row")
-                }
-            }
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            r#"
+            SELECT task_id, record FROM noetl.instance_tasks
+             WHERE $1::bigint IS NULL
+                OR updated_at >= to_timestamp(($1::bigint - $2::bigint) / 1000.0)
+            "#,
+        )
+        .bind(since_ms)
+        .bind(RECONCILE_OVERLAP_MS)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let (out, bad) = decode_rows(rows);
+        if !bad.is_empty() {
+            tracing::error!(
+                unreadable = bad.len(),
+                "noetl.instance_tasks: rows skipped as unreadable"
+            );
         }
-        Ok(out)
+        Ok((out, now_ms))
     }
 }
 
@@ -205,6 +255,46 @@ impl TaskStore for MemStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_rows_are_reported_by_id_not_dropped_silently() {
+        let good = Stored {
+            task_id: "rt-good".into(),
+            from: "a".into(),
+            to: "b".into(),
+            playbook: super::super::tasks::PlaybookRef {
+                path: "edge/x".into(),
+                sha256: None,
+            },
+            payload: serde_json::json!({}),
+            state: super::super::tasks::State::Queued,
+            created_ms: 0,
+            deadline_ms: 1,
+            attempts: 0,
+            claim_id: None,
+            lease_until_ms: 0,
+            result: None,
+            error: None,
+            ended_ms: None,
+            rev: 1,
+        };
+        let before = crate::metrics::instance_total()
+            .with_label_values(&["store_unreadable"])
+            .get();
+        let (ok, bad) = decode_rows(vec![
+            ("rt-good".into(), serde_json::to_value(&good).unwrap()),
+            (
+                "rt-bad".into(),
+                serde_json::json!({"task_id": "rt-bad", "state": "??"}),
+            ),
+        ]);
+        assert_eq!(ok, vec![good]);
+        assert_eq!(bad, vec!["rt-bad".to_string()]);
+        let after = crate::metrics::instance_total()
+            .with_label_values(&["store_unreadable"])
+            .get();
+        assert!(after > before, "counted");
+    }
 
     #[test]
     fn store_mode_is_strict_and_defaults_to_memory_only_when_unset() {

@@ -267,7 +267,7 @@ impl Board {
     /// Queue a task that is claimable at once (no durable store to wait for).
     pub fn submit(&mut self, t: NewTask, now: i64) -> Result<String, BoardError> {
         let id = self.submit_held(t, now)?;
-        self.unhold(&id);
+        self.unhold(&id, now);
         Ok(id)
     }
 
@@ -453,7 +453,10 @@ impl Board {
     pub fn expire(&mut self, now: i64) -> Vec<Task> {
         let mut out = Vec::new();
         for t in self.tasks.values_mut() {
-            if !t.state.is_terminal() && now >= t.deadline_ms {
+            // A held task belongs to a submit still waiting for its write; that submit
+            // refuses it if the deadline has passed (see `unhold`), so it is not expired
+            // here and no callback goes out for a task the submitter never had accepted.
+            if !t.held && !t.state.is_terminal() && now >= t.deadline_ms {
                 t.state = State::Expired;
                 t.error = Some(format!(
                     "{} did not finish the task before its deadline",
@@ -512,14 +515,16 @@ impl Board {
         self.removed.extend(c.removed.iter().cloned());
     }
 
-    /// Make a held task claimable. False when it is no longer on the board.
-    pub fn unhold(&mut self, task_id: &str) -> bool {
+    /// Make a held task claimable. False (and the task stays held) unless it is on the
+    /// board, still queued and before its deadline: a submit must not acknowledge work that
+    /// can never be claimed.
+    pub fn unhold(&mut self, task_id: &str, now: i64) -> bool {
         match self.tasks.get_mut(task_id) {
-            Some(t) => {
+            Some(t) if t.state == State::Queued && now < t.deadline_ms => {
                 t.held = false;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -573,6 +578,50 @@ impl Board {
             self.tasks.insert(r.task_id.clone(), Task::from(r));
         }
         n
+    }
+
+    /// Merge rows another process wrote (see `InstanceState::reconcile`). A row for a task
+    /// not on the board is adopted (queued ones join their target's inbox); a row with a
+    /// higher revision than the board's copy replaces it, keeping the callback token.
+    /// Skipped: tasks with an unwritten change or a pending delete here, and held tasks.
+    /// Returns how many tasks changed and the targets with new claimable work.
+    pub fn reconcile(&mut self, mut rows: Vec<Stored>) -> (usize, Vec<String>) {
+        rows.sort_by_key(|r| (r.created_ms, r.task_id.clone()));
+        let mut n = 0;
+        let mut wake: Vec<String> = Vec::new();
+        for r in rows {
+            if self.removed.contains(&r.task_id) || self.changed.contains(&r.task_id) {
+                continue;
+            }
+            let (id, to, terminal) = (r.task_id.clone(), r.to.clone(), r.state.is_terminal());
+            match self.tasks.get_mut(&id) {
+                Some(t) => {
+                    if t.held || r.rev <= t.rev {
+                        continue;
+                    }
+                    let reply = t.reply.take();
+                    *t = Task::from(r);
+                    t.reply = reply;
+                }
+                None => {
+                    self.tasks.insert(id.clone(), Task::from(r));
+                }
+            }
+            n += 1;
+            let q = self.inbox.entry(to.clone()).or_default();
+            if terminal {
+                q.retain(|x| x != &id);
+            } else {
+                if !q.contains(&id) {
+                    q.push_back(id);
+                }
+                if !wake.contains(&to) {
+                    wake.push(to);
+                }
+            }
+        }
+        self.inbox.retain(|_, q| !q.is_empty());
+        (n, wake)
     }
 
     /// Take the callback for an ended task, so it is sent at most once.
@@ -853,7 +902,7 @@ mod tests {
         let ch = b.take_changes();
         assert_eq!(ch.upserts.len(), 1, "but its row is written");
         assert!(!b.needs_write(&t));
-        assert!(b.unhold(&t));
+        assert!(b.unhold(&t, 2));
         assert!(b.has_work(B, 2));
         assert_eq!(b.claim(B, 4, 2).len(), 1);
     }
@@ -894,5 +943,68 @@ mod tests {
         b.clear_changes();
         assert_eq!(b.pending_changes(), 0);
         assert!(b.take_changes().is_empty());
+    }
+
+    #[test]
+    fn unhold_refuses_a_task_past_its_deadline_and_expire_skips_held_tasks() {
+        let mut b = Board::new(1000);
+        let t = held(&mut b, 0);
+        let deadline = b.get(A, &t).unwrap().deadline_ms;
+        assert!(
+            b.expire(deadline + 1).is_empty(),
+            "held tasks are not expired"
+        );
+        assert!(!b.unhold(&t, deadline), "past its deadline: not claimable");
+        assert!(b.claim(B, 1, deadline).is_empty());
+        let t2 = held(&mut b, 0);
+        assert!(b.unhold(&t2, 1));
+        assert!(!b.unhold("rt-nope", 1), "unknown task");
+    }
+
+    #[test]
+    fn reconcile_adopts_new_rows_refreshes_newer_ones_and_skips_local_changes() {
+        // Another process's board, written to "the table" (rows).
+        let mut other = Board::new(1000);
+        let fresh = new(&mut other, 0);
+        let shared = new(&mut other, 0);
+        let mut here = Board::new(1000);
+        let rows: Vec<Stored> = other.tasks.values().map(Stored::from).collect();
+        assert_eq!(
+            here.restore(
+                rows.iter()
+                    .filter(|r| r.task_id == shared)
+                    .cloned()
+                    .collect()
+            ),
+            1
+        );
+        // The other process claims `shared`; this one has never seen `fresh`.
+        let c = other.claim(B, 4, 1);
+        assert_eq!(c.len(), 2);
+        let rows: Vec<Stored> = other.tasks.values().map(Stored::from).collect();
+        let (n, wake) = here.reconcile(rows.clone());
+        assert_eq!(n, 2);
+        assert_eq!(wake, vec![B.to_string()]);
+        assert_eq!(here.get(A, &fresh).unwrap().state, State::Claimed);
+        assert_eq!(
+            here.get(A, &shared).unwrap().state,
+            State::Claimed,
+            "refreshed"
+        );
+        // The same rows again change nothing.
+        assert_eq!(here.reconcile(rows.clone()).0, 0);
+        // A local unwritten change or a pending delete wins over the table.
+        let mut older = rows.clone();
+        for r in older.iter_mut() {
+            r.rev += 10;
+        }
+        here.discard(&fresh);
+        let _ = here.take_changes();
+        here.discard(&shared);
+        assert_eq!(
+            here.reconcile(older).0,
+            1,
+            "only the id whose delete was written comes back"
+        );
     }
 }
