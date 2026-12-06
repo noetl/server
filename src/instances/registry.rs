@@ -265,7 +265,9 @@ pub struct Query {
     pub playbook: Option<String>,
     #[serde(default)]
     pub accepts_tasks: Option<bool>,
-    /// Include instances whose lease has lapsed. Default false.
+    /// Include instances whose lease has lapsed. Default false. This is about leases only:
+    /// discovery and `GET /api/runtime/instances` still leave out ids the gate does not
+    /// trust now (revoked, or enrolled while the enrolled set is stale), with or without it.
     #[serde(default)]
     pub include_stale: bool,
 }

@@ -1,5 +1,5 @@
 //! Every reader of the instance registry that lists an instance or picks one to contact
-//! goes through the gate's trust ([`InstanceState::admits`]): once the enrolled set is
+//! goes through the gate's trust ([`InstanceState::is_trusted`]): once the enrolled set is
 //! stale past `enroll_stale_ms`, an enrolled id is neither discoverable nor sent catalog
 //! traffic, while statically trusted ids stay visible; a successful re-read brings it back
 //! without re-registering. With no stale bound nothing changes.
@@ -8,7 +8,7 @@ use super::*;
 use crate::services::catalog_peer::{advert_from, candidates_in, peer_endpoint_in};
 use enroll::EnrollStore as _;
 use registry::RuntimeKind;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 /// Dynamically enrolled.
 const K: &str = "ni-trust-filter-enrolled-k";
@@ -48,8 +48,13 @@ impl Fixture {
 
     /// Register (or renew) `id` as a distributed catalog peer with an endpoint and an advert.
     fn register(&self, id: &str) {
+        self.register_at(id, &format!("http://{id}.example:8082/"));
+    }
+
+    /// [`Self::register`] at a given endpoint.
+    fn register_at(&self, id: &str, endpoint: &str) {
         let mut c = registry::tests::caps(RuntimeKind::Distributed);
-        c.endpoint = Some(format!("http://{id}.example:8082/"));
+        c.endpoint = Some(endpoint.to_string());
         c.catalog = Some(advert_from(&[("a/b".to_string(), 1, None)], 1));
         self.s
             .registry
@@ -204,4 +209,125 @@ async fn with_enrollment_off_static_and_open_trust_are_unchanged() {
     listed.advance(STALE_MS * 2);
     listed.register(L);
     listed.assert_visible(L, "on the static allowlist");
+}
+
+// ---------------------------------------------------------------------------
+// The probe loop re-checks trust before every request
+// ---------------------------------------------------------------------------
+
+/// Probed first (registered last, so freshest).
+const A: &str = "ni-trust-filter-peer-a";
+/// Probed second.
+const B: &str = "ni-trust-filter-peer-b";
+
+/// A catalog peer listener. Every resolve request bumps `hits` and signals `got`; when
+/// `hold` is set the reply (a 404) waits for it, so the prober is parked on this peer.
+async fn peer_listener(hold: Option<Arc<Notify>>) -> (String, Arc<AtomicUsize>, Arc<Notify>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let got = Arc::new(Notify::new());
+    let (h, g) = (hits.clone(), got.clone());
+    let app = Router::new().route(
+        "/api/catalog/peer/resolve",
+        post(move || {
+            let (h, g, hold) = (h.clone(), g.clone(), hold.clone());
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                // `notify_one` keeps a permit, so the test sees this however it is scheduled.
+                g.notify_one();
+                if let Some(hold) = hold {
+                    hold.notified().await;
+                }
+                (StatusCode::NOT_FOUND, Json(json!({ "error": "not held" })))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (base, hits, got)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WhileAIsHeld {
+    Nothing,
+    EnrolledSetGoesStale,
+    BIsRevoked,
+}
+
+/// Two enrolled peers, A probed before B, both bloom-maybe for `a/b`. A's reply is held
+/// until `during` has happened; returns how many requests B received.
+async fn probe_with_a_held(during: WhileAIsHeld) -> usize {
+    let f = Fixture::new(
+        gate::Trust::Allowlist(Default::default()),
+        true,
+        Some(STALE_MS),
+    );
+    for id in [A, B] {
+        f.book
+            .add(
+                &enroll::Enrolled {
+                    instance_id: id.into(),
+                    label: id.into(),
+                    enrolled_ms: f.s.now(),
+                },
+                f.s.now(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(f.s.reconcile_enrolled().await.unwrap(), 2);
+
+    let release_a = Arc::new(Notify::new());
+    let (ep_a, hits_a, got_a) = peer_listener(Some(release_a.clone())).await;
+    let (ep_b, hits_b, _) = peer_listener(None).await;
+    f.register_at(B, &ep_b);
+    f.advance(1);
+    f.register_at(A, &ep_a);
+    assert_eq!(
+        f.candidates(),
+        vec![A.to_string(), B.to_string()],
+        "A first"
+    );
+
+    let rt = crate::services::catalog_peer::PeerRuntime::for_test(f.s.clone());
+    let r = noetl_orchestrate_core::catalog::PlaybookRef::parse("a/b").unwrap();
+    let (res, ()) = tokio::join!(rt.probe(&r), async {
+        got_a.notified().await;
+        assert_eq!(
+            hits_b.load(Ordering::SeqCst),
+            0,
+            "B is not asked while A is"
+        );
+        match during {
+            WhileAIsHeld::Nothing => {}
+            // Past the deadline with no successful reconcile; leases are still live.
+            WhileAIsHeld::EnrolledSetGoesStale => f.advance(STALE_MS + 1),
+            WhileAIsHeld::BIsRevoked => assert!(f.s.gate.revoke_id(B)),
+        }
+        release_a.notify_one();
+    });
+    let e = res.expect_err("neither peer holds it").to_string();
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1, "{during:?}: A asked once");
+    let b = hits_b.load(Ordering::SeqCst);
+    let queried = if b == 0 { "1 queried" } else { "2 queried" };
+    assert!(e.contains(queried), "{during:?}: {e}");
+    b
+}
+
+#[tokio::test]
+async fn the_probe_still_asks_the_next_peer_when_nothing_changes() {
+    assert_eq!(probe_with_a_held(WhileAIsHeld::Nothing).await, 1);
+}
+
+#[tokio::test]
+async fn a_peer_whose_enrolled_set_goes_stale_mid_probe_gets_no_request() {
+    assert_eq!(
+        probe_with_a_held(WhileAIsHeld::EnrolledSetGoesStale).await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_peer_revoked_mid_probe_gets_no_request() {
+    assert_eq!(probe_with_a_held(WhileAIsHeld::BIsRevoked).await, 0);
 }

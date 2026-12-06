@@ -629,6 +629,25 @@ impl PeerRuntime {
         }))
     }
 
+    /// A runtime over `instances` with a fresh key, default config and a lazy (never
+    /// connected) pool, for tests that drive peer traffic without a database.
+    #[cfg(test)]
+    pub(crate) fn for_test(instances: InstanceState) -> Self {
+        PeerRuntime {
+            cfg: PeerConfig::from_lookup(|_| None),
+            key: InstanceKey::generate(),
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with(sqlx::postgres::PgConnectOptions::new().host("localhost")),
+            instances,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default(),
+            generation: AtomicU64::new(1),
+        }
+    }
+
     pub(crate) fn peer_endpoint(&self, instance: &str) -> AppResult<(String, String)> {
         peer_endpoint_in(&self.instances, instance)
     }
@@ -638,7 +657,7 @@ impl PeerRuntime {
         candidates_in(&self.instances, self.key.id())
     }
 
-    async fn probe(&self, r: &PlaybookRef) -> AppResult<Located> {
+    pub(crate) async fn probe(&self, r: &PlaybookRef) -> AppResult<Located> {
         let key =
             core::probe_key(r).ok_or_else(|| AppError::Validation("nothing to probe".into()))?;
         let cands = self.candidates();
@@ -658,6 +677,21 @@ impl PeerRuntime {
         let mut queried = 0;
         let mut last_err = None;
         for (id, endpoint, audience, _) in maybe.iter().take(MAX_PEER_QUERIES) {
+            // `candidates()` checked trust when the list was built, but an earlier, slow peer
+            // can hold this loop past the enrolled set's freshness deadline or a revoke. Check
+            // again right before each request: an id that is no longer trusted, live, or at
+            // the same endpoint gets nothing (and does not count as queried).
+            match self.peer_endpoint(id) {
+                Ok((ep, aud)) if &ep == endpoint && &aud == audience => {}
+                Ok(_) => {
+                    last_err = Some(format!("{id}: endpoint changed since the probe began"));
+                    continue;
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            }
             queried += 1;
             match self.ask(endpoint, audience, &reference).await {
                 Ok(a) if &a.instance_id == id => {
@@ -974,7 +1008,7 @@ pub fn object_store_for(
 }
 
 /// `(endpoint, audience)` of a live, **trusted** registration of `instance`. Trust is the
-/// gate's ([`InstanceState::admits`]): an enrolled peer whose enrolled set has gone stale (or
+/// gate's ([`InstanceState::is_trusted`]): an enrolled peer whose enrolled set has gone stale (or
 /// that was revoked and not yet swept) gets no catalog traffic, though its registration is
 /// kept until its lease lapses.
 pub(crate) fn peer_endpoint_in(

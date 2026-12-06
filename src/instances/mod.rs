@@ -255,7 +255,7 @@ impl InstanceState {
     /// enrolled set, or a revoke not yet swept) is neither discoverable nor contacted.
     /// The registration itself is kept: once the set is read again the id is visible again
     /// without re-registering.
-    pub fn admits(&self, id: &str) -> bool {
+    pub fn is_trusted(&self, id: &str) -> bool {
         self.gate.is_trusted(id, self.now())
     }
 
@@ -379,7 +379,7 @@ impl InstanceState {
     /// `(endpoint, push bearer)` of `to` when it holds a live `reach: push` registration.
     fn push_target(&self, to: &str) -> Option<(String, String)> {
         let r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
-        if !r.is_live(to, self.now()) || !self.admits(to) {
+        if !r.is_live(to, self.now()) || !self.is_trusted(to) {
             return None;
         }
         let rec = r.get(to)?;
@@ -857,6 +857,8 @@ impl InstanceState {
             r.forget_expired(now);
             r.ttl_ms
         };
+        // Deactivation is by lease age only, not trust: a peer hidden because the enrolled set
+        // is stale (or revoked) keeps an active graph node until it is unseen for a full TTL.
         if let Some((sink, ns)) = &self.graph {
             if let Err(e) = sink
                 .call("graph.deactivate", graph::sweep(ns, now - ttl, now))
@@ -1297,6 +1299,10 @@ fn register_admitted(s: &InstanceState, a: Admitted) -> Response {
             );
         }
         let rec = r.get(&a.instance_id).cloned().expect("just upserted");
+        // `knows` edges go only to live, trusted peers. A peer hidden by trust is not removed
+        // from the graph here, though: its own node (and edges written earlier) stay active
+        // until its lease lapses and the sweep's `graph.deactivate` (by `not_seen_since`)
+        // catches it, or it is revoked and deregistered and then ages out the same way.
         let live: Vec<String> = rec
             .capabilities
             .known_peers
@@ -1345,9 +1351,10 @@ async fn deregister(State(s): State<InstanceState>, Json(env): Json<SignedEnvelo
     Json(json!({"instance_id": a.instance_id, "deregistered": gone})).into_response()
 }
 
-/// Registrations matching `q` whose id is trusted now (see [`InstanceState::admits`]): an
+/// Registrations matching `q` whose id is trusted now (see [`InstanceState::is_trusted`]): an
 /// enrolled id drops out while the enrolled set is stale or after a revoke, and comes back
-/// with the next successful read of the set.
+/// with the next successful read of the set. `include_stale` adds lapsed leases only; an
+/// untrusted id stays hidden either way (there is no flag to list it).
 fn discovery(s: &InstanceState, q: &Query) -> Value {
     let now = s.now();
     let found: Vec<_> = s
