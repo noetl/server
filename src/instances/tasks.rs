@@ -23,13 +23,16 @@
 //! - The playbook travels by reference (path, optional sha256). The target runs its own copy,
 //!   and refuses when the hash does not match.
 //!
-//! # Soft state
+//! # Durability
 //!
-//! The board is in memory, like the registry. A server restart loses queued tasks; the
-//! submitter sees `unknown task` on its next poll and may resubmit. A durable inbox on an
-//! EHDB feed subject (RFC §2.3) is the follow-up.
+//! The board is the working set, in memory. With `NOETL_INSTANCE_STORE=postgres` every change
+//! is also written through to `noetl.instance_tasks` ([`super::store`]) and the board is
+//! rebuilt from that table at start, so queued and claimed tasks, their claims and finished
+//! results survive a server restart. Without it the board is soft state: a restart loses
+//! queued tasks and the submitter sees `unknown task`. Callback tokens are never persisted, so
+//! a callback due after a restart is not sent; the submitter's poll still gets the result.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,6 +96,102 @@ pub struct Task {
     /// The submitter's callback: URL and the single-use bearer token. Never serialised.
     #[serde(skip)]
     pub reply: Option<(reqwest::Url, String)>,
+    /// Bumped on every change; the durable store keeps only the newest revision.
+    #[serde(skip)]
+    pub rev: u64,
+    /// Held back from claims until its submit is durable ([`Board::submit_held`]).
+    #[serde(skip)]
+    pub held: bool,
+    /// Stored as pending: its submit has not been accepted yet ([`Board::accept`]). No
+    /// process restores or adopts a pending row, and one never accepted is collected.
+    #[serde(skip)]
+    pub pending: bool,
+}
+
+/// A task as the durable store keeps it: everything but the callback token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stored {
+    pub task_id: String,
+    pub from: String,
+    pub to: String,
+    pub playbook: PlaybookRef,
+    pub payload: Value,
+    pub state: State,
+    pub created_ms: i64,
+    pub deadline_ms: i64,
+    pub attempts: u32,
+    pub claim_id: Option<String>,
+    pub lease_until_ms: i64,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+    pub ended_ms: Option<i64>,
+    pub rev: u64,
+    /// The submit has not been accepted yet: not restorable, not adoptable.
+    #[serde(default)]
+    pub pending: bool,
+}
+
+impl From<&Task> for Stored {
+    fn from(t: &Task) -> Self {
+        Stored {
+            task_id: t.task_id.clone(),
+            from: t.from.clone(),
+            to: t.to.clone(),
+            playbook: t.playbook.clone(),
+            payload: t.payload.clone(),
+            state: t.state,
+            created_ms: t.created_ms,
+            deadline_ms: t.deadline_ms,
+            attempts: t.attempts,
+            claim_id: t.claim_id.clone(),
+            lease_until_ms: t.lease_until_ms,
+            result: t.result.clone(),
+            error: t.error.clone(),
+            ended_ms: t.ended_ms,
+            rev: t.rev,
+            pending: t.pending,
+        }
+    }
+}
+
+impl From<Stored> for Task {
+    fn from(s: Stored) -> Self {
+        Task {
+            task_id: s.task_id,
+            from: s.from,
+            to: s.to,
+            playbook: s.playbook,
+            payload: s.payload,
+            state: s.state,
+            created_ms: s.created_ms,
+            deadline_ms: s.deadline_ms,
+            attempts: s.attempts,
+            claim_id: s.claim_id,
+            lease_until_ms: s.lease_until_ms,
+            result: s.result,
+            error: s.error,
+            ended_ms: s.ended_ms,
+            reply: None,
+            rev: s.rev,
+            // A stored row was durable, so it is claimable again. Pending rows are never
+            // turned into tasks (restore and reconcile skip them).
+            held: false,
+            pending: false,
+        }
+    }
+}
+
+/// What changed since the last [`Board::take_changes`]: rows to upsert and ids to delete.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Changes {
+    pub upserts: Vec<Stored>,
+    pub removed: Vec<String>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.upserts.is_empty() && self.removed.is_empty()
+    }
 }
 
 impl Task {
@@ -154,6 +253,8 @@ pub struct Board {
     tasks: HashMap<String, Task>,
     inbox: HashMap<String, VecDeque<String>>,
     pub visibility_ms: i64,
+    changed: HashSet<String>,
+    removed: HashSet<String>,
 }
 
 pub struct NewTask {
@@ -173,7 +274,21 @@ impl Board {
         }
     }
 
+    /// Queue a task that is claimable at once (no durable store to wait for).
     pub fn submit(&mut self, t: NewTask, now: i64) -> Result<String, BoardError> {
+        let id = self.submit_held(t, now)?;
+        if let Some(t) = self.tasks.get_mut(&id) {
+            // Accepted at once: one revision, nothing to wait for.
+            t.pending = false;
+            t.held = false;
+        }
+        Ok(id)
+    }
+
+    /// Queue a task but hold it back from claims until [`Board::unhold`]: the submit
+    /// handler unholds it only once its row is durable, so a task whose write fails is
+    /// never handed to the target. It counts against the inbox limits while held.
+    pub fn submit_held(&mut self, t: NewTask, now: i64) -> Result<String, BoardError> {
         if t.playbook.path.is_empty()
             || t.playbook.path.len() > 512
             || t.playbook.path.contains("..")
@@ -232,8 +347,12 @@ impl Board {
                 error: None,
                 ended_ms: None,
                 reply: t.reply,
+                rev: 1,
+                held: true,
+                pending: true,
             },
         );
+        self.changed.insert(id.clone());
         Ok(id)
     }
 
@@ -252,7 +371,7 @@ impl Board {
             };
             let free =
                 t.state == State::Queued || (t.state == State::Claimed && t.lease_until_ms <= now);
-            if !free || now >= t.deadline_ms {
+            if t.held || !free || now >= t.deadline_ms {
                 continue;
             }
             let claim = new_id("claim");
@@ -260,6 +379,8 @@ impl Board {
             t.attempts += 1;
             t.claim_id = Some(claim.clone());
             t.lease_until_ms = (now + self.visibility_ms).min(t.deadline_ms);
+            t.rev += 1;
+            self.changed.insert(t.task_id.clone());
             out.push(Claimed {
                 task_id: t.task_id.clone(),
                 claim_id: claim,
@@ -277,7 +398,8 @@ impl Board {
     pub fn has_work(&self, instance: &str, now: i64) -> bool {
         self.inbox.get(instance).is_some_and(|q| {
             q.iter().filter_map(|id| self.tasks.get(id)).any(|t| {
-                now < t.deadline_ms
+                !t.held
+                    && now < t.deadline_ms
                     && (t.state == State::Queued
                         || (t.state == State::Claimed && t.lease_until_ms <= now))
             })
@@ -326,6 +448,8 @@ impl Board {
             }
         }
         t.ended_ms = Some(now);
+        t.rev += 1;
+        self.changed.insert(task_id.to_string());
         if let Some(q) = self.inbox.get_mut(instance) {
             q.retain(|id| id != task_id);
         }
@@ -344,17 +468,22 @@ impl Board {
     pub fn expire(&mut self, now: i64) -> Vec<Task> {
         let mut out = Vec::new();
         for t in self.tasks.values_mut() {
-            if !t.state.is_terminal() && now >= t.deadline_ms {
+            // A held task belongs to a submit still waiting for its write; that submit
+            // refuses it if the deadline has passed (see `unhold`), so it is not expired
+            // here and no callback goes out for a task the submitter never had accepted.
+            if !t.held && !t.state.is_terminal() && now >= t.deadline_ms {
                 t.state = State::Expired;
                 t.error = Some(format!(
                     "{} did not finish the task before its deadline",
                     t.to
                 ));
                 t.ended_ms = Some(now);
+                t.rev += 1;
                 out.push(t.clone());
             }
         }
         for t in &out {
+            self.changed.insert(t.task_id.clone());
             if let Some(q) = self.inbox.get_mut(&t.to) {
                 q.retain(|id| id != &t.task_id);
             }
@@ -364,9 +493,179 @@ impl Board {
 
     /// Forget tasks that ended more than [`KEEP_DONE_MS`] ago.
     pub fn prune(&mut self, now: i64) {
-        self.tasks
-            .retain(|_, t| t.ended_ms.is_none_or(|e| now - e < KEEP_DONE_MS));
+        let gone: Vec<String> = self
+            .tasks
+            .values()
+            .filter(|t| t.ended_ms.is_some_and(|e| now - e >= KEEP_DONE_MS))
+            .map(|t| t.task_id.clone())
+            .collect();
+        for id in gone {
+            self.tasks.remove(&id);
+            self.changed.remove(&id);
+            self.removed.insert(id);
+        }
         self.inbox.retain(|_, q| !q.is_empty());
+    }
+
+    /// Everything that changed since the last call, for the durable store.
+    pub fn take_changes(&mut self) -> Changes {
+        let upserts = self
+            .changed
+            .drain()
+            .filter_map(|id| self.tasks.get(&id).map(Stored::from))
+            .collect();
+        Changes {
+            upserts,
+            removed: self.removed.drain().collect(),
+        }
+    }
+
+    /// Put changes the store could not write back, so the next write retries them.
+    pub fn retry_changes(&mut self, c: &Changes) {
+        for s in &c.upserts {
+            if self.tasks.contains_key(&s.task_id) {
+                self.changed.insert(s.task_id.clone());
+            }
+        }
+        self.removed.extend(c.removed.iter().cloned());
+    }
+
+    /// Mark a held submit accepted: its row is rewritten without the pending flag (a new
+    /// revision), which is what lets restore and other processes see it. It stays held
+    /// (not claimable here) until [`Board::unhold`], after that write is durable. False
+    /// unless it is on the board, held, still queued and before its deadline.
+    pub fn accept(&mut self, task_id: &str, now: i64) -> bool {
+        match self.tasks.get_mut(task_id) {
+            Some(t) if t.held && t.state == State::Queued && now < t.deadline_ms => {
+                if t.pending {
+                    t.pending = false;
+                    t.rev += 1;
+                    self.changed.insert(task_id.to_string());
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Make a held, accepted task claimable. False (and the task stays held) unless it is
+    /// on the board, accepted, still queued and before its deadline: a submit must not
+    /// acknowledge work that can never be claimed.
+    pub fn unhold(&mut self, task_id: &str, now: i64) -> bool {
+        match self.tasks.get_mut(task_id) {
+            Some(t) if !t.pending && t.state == State::Queued && now < t.deadline_ms => {
+                t.held = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Does this task still have a change no write has stored? After a flush has run
+    /// (flushes are serialised), false means its newest revision is durable.
+    pub fn needs_write(&self, task_id: &str) -> bool {
+        self.changed.contains(task_id)
+    }
+
+    /// Forget a task outright (a submit whose write failed). Recorded as a delete, written
+    /// as a tombstone, so a row a write did land (an acknowledgement lost after commit) is
+    /// retired with the next write, and every other process drops it too (reconcile).
+    pub fn discard(&mut self, task_id: &str) {
+        if let Some(t) = self.tasks.remove(task_id) {
+            if let Some(q) = self.inbox.get_mut(&t.to) {
+                q.retain(|id| id != task_id);
+            }
+        }
+        self.changed.remove(task_id);
+        self.removed.insert(task_id.to_string());
+    }
+
+    /// Drop the change tracking without building rows: with no durable store nobody takes
+    /// the changes, and the pruned ids would otherwise pile up for the life of the process.
+    pub fn clear_changes(&mut self) {
+        self.changed.clear();
+        self.removed.clear();
+    }
+
+    /// How many ids are waiting for a write (changed plus removed). For tests and metrics.
+    pub fn pending_changes(&self) -> usize {
+        self.changed.len() + self.removed.len()
+    }
+
+    /// Rebuild the working set from the store at start. Tasks already on the board win;
+    /// non-terminal tasks rejoin their target's inbox in submission order.
+    pub fn restore(&mut self, rows: Vec<Stored>) -> usize {
+        let mut rows: Vec<Stored> = rows
+            .into_iter()
+            .filter(|r| !r.pending && !self.tasks.contains_key(&r.task_id))
+            .collect();
+        rows.sort_by_key(|r| (r.created_ms, r.task_id.clone()));
+        let n = rows.len();
+        for r in rows {
+            if !r.state.is_terminal() {
+                self.inbox
+                    .entry(r.to.clone())
+                    .or_default()
+                    .push_back(r.task_id.clone());
+            }
+            self.tasks.insert(r.task_id.clone(), Task::from(r));
+        }
+        n
+    }
+
+    /// Merge rows another process wrote (see `InstanceState::reconcile`). A row for a task
+    /// not on the board is adopted (queued ones join their target's inbox); a row with a
+    /// higher revision than the board's copy replaces it, keeping the callback token.
+    /// Skipped: pending rows (a submit not accepted yet), tasks with an unwritten change or
+    /// a pending delete here, and held tasks. `deleted` are tombstoned ids: those tasks are
+    /// dropped from the board (another process refused or retired them), and a tombstone
+    /// always wins. Returns how many tasks changed and the targets with new claimable work.
+    pub fn reconcile(&mut self, mut rows: Vec<Stored>, deleted: &[String]) -> (usize, Vec<String>) {
+        let mut n = 0;
+        for id in deleted {
+            if let Some(t) = self.tasks.remove(id) {
+                if let Some(q) = self.inbox.get_mut(&t.to) {
+                    q.retain(|x| x != id);
+                }
+                self.changed.remove(id);
+                n += 1;
+            }
+        }
+        rows.sort_by_key(|r| (r.created_ms, r.task_id.clone()));
+        let mut wake: Vec<String> = Vec::new();
+        for r in rows {
+            if r.pending || self.removed.contains(&r.task_id) || self.changed.contains(&r.task_id) {
+                continue;
+            }
+            let (id, to, terminal) = (r.task_id.clone(), r.to.clone(), r.state.is_terminal());
+            match self.tasks.get_mut(&id) {
+                Some(t) => {
+                    if t.held || r.rev <= t.rev {
+                        continue;
+                    }
+                    let reply = t.reply.take();
+                    *t = Task::from(r);
+                    t.reply = reply;
+                }
+                None => {
+                    self.tasks.insert(id.clone(), Task::from(r));
+                }
+            }
+            n += 1;
+            let q = self.inbox.entry(to.clone()).or_default();
+            if terminal {
+                q.retain(|x| x != &id);
+            } else {
+                if !q.contains(&id) {
+                    q.push_back(id);
+                }
+                if !wake.contains(&to) {
+                    wake.push(to);
+                }
+            }
+        }
+        self.inbox.retain(|_, q| !q.is_empty());
+        (n, wake)
     }
 
     /// Take the callback for an ended task, so it is sent at most once.
@@ -543,6 +842,254 @@ mod tests {
         assert_eq!(
             b.submit(bad("x", None, json!({})), 0).unwrap_err().status,
             429
+        );
+    }
+    #[test]
+    fn changes_are_tracked_and_a_restore_rebuilds_the_inbox() {
+        let mut b = Board::new(1000);
+        let now = 1_000_000;
+        let t1 = new(&mut b, now);
+        let t2 = new(&mut b, now + 1);
+        let c = b.take_changes();
+        assert_eq!(c.upserts.len(), 2);
+        assert!(b.take_changes().is_empty(), "drained");
+        let claimed = b.claim(B, 1, now + 2);
+        assert_eq!(claimed[0].task_id, t1);
+        let c = b.take_changes();
+        assert_eq!(c.upserts.len(), 1);
+        assert_eq!(c.upserts[0].rev, 2);
+        assert_eq!(c.upserts[0].state, State::Claimed);
+
+        // Rebuild from what was written: the claim survives, t2 is still claimable.
+        let mut rows: Vec<Stored> = b.tasks.values().map(Stored::from).collect();
+        rows.reverse();
+        let mut r = Board::new(1000);
+        assert_eq!(r.restore(rows), 2);
+        let again = r.claim(B, 4, now + 3);
+        assert_eq!(again.len(), 1, "the claimed task keeps its lease");
+        assert_eq!(again[0].task_id, t2);
+        let done = r
+            .complete(
+                B,
+                &t1,
+                &claimed[0].claim_id,
+                Ok(json!({"ok": true})),
+                now + 4,
+            )
+            .unwrap();
+        assert_eq!(
+            done,
+            Completion::Recorded,
+            "a pre-restart claim id still completes"
+        );
+        assert!(
+            r.take_reply(&t1).is_none(),
+            "callback tokens are not restored"
+        );
+    }
+
+    #[test]
+    fn pruned_tasks_are_reported_removed_and_failed_writes_retry() {
+        let mut b = Board::new(1000);
+        let t = new(&mut b, 0);
+        let c = b.claim(B, 1, 1);
+        b.complete(B, &t, &c[0].claim_id, Ok(json!(1)), 2).unwrap();
+        let ch = b.take_changes();
+        b.retry_changes(&ch);
+        assert_eq!(b.take_changes().upserts.len(), 1, "retried");
+        b.prune(2 + KEEP_DONE_MS);
+        let ch = b.take_changes();
+        assert_eq!(ch.removed, vec![t.clone()]);
+        assert!(ch.upserts.is_empty());
+    }
+
+    #[test]
+    fn discard_drops_a_task_and_records_its_delete() {
+        let mut b = Board::new(1000);
+        let t = new(&mut b, 0);
+        b.discard(&t);
+        let ch = b.take_changes();
+        assert!(ch.upserts.is_empty(), "nothing to upsert");
+        assert_eq!(
+            ch.removed,
+            vec![t],
+            "a row a lost-ack write landed is deleted"
+        );
+        assert!(b.claim(B, 1, 1).is_empty());
+    }
+
+    fn held(b: &mut Board, now: i64) -> String {
+        b.submit_held(
+            NewTask {
+                from: A.into(),
+                to: B.into(),
+                playbook: PlaybookRef {
+                    path: "playbooks/x".into(),
+                    sha256: None,
+                },
+                payload: json!({}),
+                deadline_ms: None,
+                reply: None,
+            },
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_held_task_is_not_claimable_until_unheld() {
+        let mut b = Board::new(1000);
+        let t = held(&mut b, 0);
+        assert!(!b.has_work(B, 1), "held: no wake-up");
+        assert!(b.claim(B, 4, 1).is_empty(), "held: not claimable");
+        assert!(b.needs_write(&t), "its row is not written yet");
+        let ch = b.take_changes();
+        assert_eq!(ch.upserts.len(), 1, "but its row is written");
+        assert!(!b.needs_write(&t));
+        assert!(!b.unhold(&t, 2), "still pending: not accepted yet");
+        assert!(b.accept(&t, 2));
+        assert!(b.needs_write(&t), "the accepted row is a new write");
+        assert!(b.claim(B, 4, 2).is_empty(), "accepted but still held");
+        let ch = b.take_changes();
+        assert!(!ch.upserts[0].pending);
+        assert!(b.unhold(&t, 2));
+        assert!(b.has_work(B, 2));
+        assert_eq!(b.claim(B, 4, 2).len(), 1);
+    }
+
+    #[test]
+    fn a_held_task_counts_against_the_inbox_limit() {
+        let mut b = Board::new(1000);
+        for _ in 0..MAX_QUEUED_PER_TARGET {
+            held(&mut b, 0);
+        }
+        let over = b.submit_held(
+            NewTask {
+                from: A.into(),
+                to: B.into(),
+                playbook: PlaybookRef {
+                    path: "playbooks/x".into(),
+                    sha256: None,
+                },
+                payload: json!({}),
+                deadline_ms: None,
+                reply: None,
+            },
+            0,
+        );
+        assert_eq!(over.unwrap_err().status, 429);
+    }
+
+    #[test]
+    fn clear_changes_bounds_tracking_without_a_store() {
+        let mut b = Board::new(1000);
+        for i in 0..100 {
+            let t = new(&mut b, i);
+            let c = b.claim(B, 1, i);
+            b.complete(B, &t, &c[0].claim_id, Ok(json!(1)), i).unwrap();
+        }
+        b.prune(100 + KEEP_DONE_MS);
+        assert!(b.pending_changes() >= 100, "pruned ids were tracked");
+        b.clear_changes();
+        assert_eq!(b.pending_changes(), 0);
+        assert!(b.take_changes().is_empty());
+    }
+
+    #[test]
+    fn unhold_refuses_a_task_past_its_deadline_and_expire_skips_held_tasks() {
+        let mut b = Board::new(1000);
+        let t = held(&mut b, 0);
+        let deadline = b.get(A, &t).unwrap().deadline_ms;
+        assert!(
+            b.expire(deadline + 1).is_empty(),
+            "held tasks are not expired"
+        );
+        assert!(!b.unhold(&t, deadline), "past its deadline: not claimable");
+        assert!(b.claim(B, 1, deadline).is_empty());
+        let t2 = held(&mut b, 0);
+        assert!(b.accept(&t2, 1));
+        assert!(b.unhold(&t2, 1));
+        assert!(!b.unhold("rt-nope", 1), "unknown task");
+    }
+
+    #[test]
+    fn reconcile_adopts_new_rows_refreshes_newer_ones_and_skips_local_changes() {
+        // Another process's board, written to "the table" (rows).
+        let mut other = Board::new(1000);
+        let fresh = new(&mut other, 0);
+        let shared = new(&mut other, 0);
+        let mut here = Board::new(1000);
+        let rows: Vec<Stored> = other.tasks.values().map(Stored::from).collect();
+        assert_eq!(
+            here.restore(
+                rows.iter()
+                    .filter(|r| r.task_id == shared)
+                    .cloned()
+                    .collect()
+            ),
+            1
+        );
+        // The other process claims `shared`; this one has never seen `fresh`.
+        let c = other.claim(B, 4, 1);
+        assert_eq!(c.len(), 2);
+        let rows: Vec<Stored> = other.tasks.values().map(Stored::from).collect();
+        let (n, wake) = here.reconcile(rows.clone(), &[]);
+        assert_eq!(n, 2);
+        assert_eq!(wake, vec![B.to_string()]);
+        assert_eq!(here.get(A, &fresh).unwrap().state, State::Claimed);
+        assert_eq!(
+            here.get(A, &shared).unwrap().state,
+            State::Claimed,
+            "refreshed"
+        );
+        // The same rows again change nothing.
+        assert_eq!(here.reconcile(rows.clone(), &[]).0, 0);
+        // A local unwritten change or a pending delete wins over the table.
+        let mut older = rows.clone();
+        for r in older.iter_mut() {
+            r.rev += 10;
+        }
+        here.discard(&fresh);
+        let _ = here.take_changes();
+        here.discard(&shared);
+        assert_eq!(
+            here.reconcile(older, &[]).0,
+            1,
+            "only the id whose delete was written comes back"
+        );
+    }
+
+    #[test]
+    fn pending_rows_are_never_restored_or_adopted_and_tombstones_win() {
+        let mut other = Board::new(1000);
+        let pending = held(&mut other, 0);
+        let accepted = held(&mut other, 0);
+        assert!(other.accept(&accepted, 1));
+        let rows: Vec<Stored> = other.tasks.values().map(Stored::from).collect();
+        assert!(rows.iter().any(|r| r.task_id == pending && r.pending));
+
+        let mut fresh = Board::new(1000);
+        assert_eq!(
+            fresh.restore(rows.clone()),
+            1,
+            "the pending row is not restored"
+        );
+        assert!(fresh.get(A, &pending).is_err());
+
+        let mut here = Board::new(1000);
+        let (n, _) = here.reconcile(rows, &[]);
+        assert_eq!(n, 1, "only the accepted row is adopted");
+        assert!(here.get(A, &pending).is_err());
+        assert_eq!(here.claim(B, 4, 2).len(), 1);
+
+        // Another process tombstones it: it leaves this board, claimed or not.
+        let (n, _) = here.reconcile(vec![], std::slice::from_ref(&accepted));
+        assert_eq!(n, 1);
+        assert!(here.get(A, &accepted).is_err());
+        assert!(here.claim(B, 4, 3).is_empty());
+        assert!(
+            here.take_changes().is_empty(),
+            "a tombstone is not written back"
         );
     }
 }

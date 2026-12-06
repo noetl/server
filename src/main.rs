@@ -65,7 +65,7 @@ fn build_router(
     // NoETL instances: register, discover, hand off (build plan item 9). Both routers are
     // empty unless NOETL_INSTANCE_REGISTRY=true.
     let (instance_routes, instance_admin_routes, instance_state) =
-        noetl_server::instances::routes();
+        noetl_server::instances::routes(&db_pool);
     // Cross-cluster catalog discovery (noetl/ai-meta#548 Phase 2): off unless
     // NOETL_CATALOG_DISCOVERY=true with CAS, the registry and a peer key.
     let catalog_peer_routes =
