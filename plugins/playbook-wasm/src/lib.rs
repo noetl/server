@@ -684,12 +684,13 @@ mod tests {
     /// The purity gate (`orchestrate-core`'s `catalog::purity`) and the engine
     /// this module runs link ONE copy of `noetl-rhai-pure` (crates.io 0.1.1), so
     /// the host-only list the gate refuses is the list the engine must lack.
-    /// Check that by asking the engine what it has registered, not by calling
-    /// each function (a call with the wrong arity or type fails whether or not
-    /// the function exists, which proves nothing).
+    /// Check that by asking the engine `run_rhai` actually uses
+    /// ([`compiled_engine`]) what it has registered, not by calling each
+    /// function (a call with the wrong arity or type fails whether or not the
+    /// function exists, which proves nothing).
     #[test]
     fn the_compiled_engine_lacks_every_host_only_function() {
-        let e = noetl_rhai_pure::pure_engine();
+        let e = compiled_engine();
         let sigs = e.gen_fn_signatures(true);
         // A signature reads `[private ]name(arg: T, ...) -> R`: the name is the
         // last word before the first `(`.

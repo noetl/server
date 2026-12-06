@@ -27,13 +27,17 @@ REPO_URL="${REPO_URL:-https://github.com/noetl/server.git}"
 if [[ "${1:-}" == "--remote" ]]; then
   [[ "${2:-}" == "amd" ]] || { echo "usage: $0 [--remote amd [REF]]" >&2; exit 2; }
   REF="${3:-$(git rev-parse HEAD)}"
-  # shellcheck disable=SC2029  # REF and REPO_URL are meant to expand locally.
+  # Shell-quoted for the remote (bash) command line, so a quote or space in
+  # REF or REPO_URL stays one argument instead of breaking the command.
+  q_ref=$(printf %q "$REF")
+  q_url=$(printf %q "$REPO_URL")
+  # shellcheck disable=SC2029  # q_ref and q_url are meant to expand locally.
   ssh "${AMD_HOST}" "set -euo pipefail
     [ -f \"\$HOME/.cargo/env\" ] && . \"\$HOME/.cargo/env\"
     T=\$(mktemp -d /tmp/noetl-server-heavy.XXXXXX)
     trap 'rm -rf \"\$T\"' EXIT
-    git clone --quiet --filter=blob:none '${REPO_URL}' \"\$T/server\"
-    git -C \"\$T/server\" checkout --quiet '${REF}'
+    git clone --quiet --filter=blob:none ${q_url} \"\$T/server\"
+    git -C \"\$T/server\" checkout --quiet ${q_ref}
     echo \"checking \$(git -C \"\$T/server\" rev-parse HEAD) on \$(hostname)\"
     bash \"\$T/server/plugins/playbook-wasm/ci/heavy_checks.sh\""
   exit $?
