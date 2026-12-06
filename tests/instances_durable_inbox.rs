@@ -422,7 +422,7 @@ async fn a_concurrent_flush_does_not_confirm_a_write_still_in_flight() {
     let s2 = state.clone();
     let (t1c, t2c) = (t1.clone(), t2.clone());
     let f2 = tokio::spawn(async move {
-        s2.flush_then(|b| (b.needs_write(&t1c), b.needs_write(&t2c)))
+        s2.flush_then(move |b| (b.needs_write(&t1c), b.needs_write(&t2c)))
             .await
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -531,4 +531,245 @@ async fn without_a_store_change_tracking_stays_bounded() {
     assert!(state.board.lock().unwrap().pending_changes() >= 50);
     assert!(state.flush().await);
     assert_eq!(state.board.lock().unwrap().pending_changes(), 0);
+}
+
+/// Round 5, cancellation: a flush whose caller is dropped mid-write (a client disconnect)
+/// still finishes, so the changes it took are stored or put back, and a submit waiting
+/// behind it is never told "durable" for a row that was not written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_whose_caller_is_aborted_mid_write_loses_nothing() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(TestStore {
+        gate: Some(gate.clone()),
+        fail_next: AtomicUsize::new(1),
+        ..Default::default()
+    });
+    let mut state = bare_state();
+    state.store = Some(store.clone());
+    let t1 = held_task(&state, "ni-0000000000000000000000000000000b");
+
+    // A request takes t1's change, blocks in the write, and is then cancelled.
+    let s1 = state.clone();
+    let caller = tokio::spawn(async move { s1.flush().await });
+    while store.calls.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    // t1's own submit now flushes and asks whether its row is durable.
+    let s2 = state.clone();
+    let id = t1.clone();
+    let waiter = tokio::spawn(async move { s2.flush_then(move |b| b.needs_write(&id)).await });
+    gate.notify_one(); // the abandoned write fails; its changes must go back
+    let (ok, pending) = waiter.await.unwrap();
+    assert!(ok);
+    assert!(!pending, "durable only because the row really was written");
+    let rows = store.load().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].task_id, t1);
+}
+
+/// Round 5, cancellation end to end: a submit whose client disconnects mid-write does not
+/// leave its task held forever; the write finishes and the task is claimable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submit_aborted_mid_write_does_not_leave_its_task_held() {
+    let a = InstanceKey::from_seed([40; 32]);
+    let b = InstanceKey::from_seed([41; 32]);
+    let store: Arc<TestStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let cp = start(&[&a, &b], store.clone(), clock.clone()).await;
+    cp.register(&a, false).await;
+    cp.register(&b, true).await;
+    store.delay_ms.store(500, Ordering::SeqCst);
+    // A client that gives up after 100 ms: the server drops the handler mid-write.
+    let env = a.sign(payload(
+        "task.submit",
+        a.id(),
+        AUDIENCE,
+        clock.load(Ordering::SeqCst),
+        &noetl_server::instances::tasks::new_id("n"),
+        submit_body(&b),
+    ));
+    let impatient = reqwest::Client::builder()
+        .timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let sent = impatient
+        .post(format!("{}/api/instances/tasks/submit", cp.base))
+        .json(&env)
+        .send()
+        .await;
+    assert!(sent.is_err(), "the client timed out");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    store.delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(store.load().await.unwrap().len(), 1, "the write finished");
+    let (_, v) = cp
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+        .await;
+    assert_eq!(task_count(&v), 1, "not stuck held: {v}");
+}
+
+/// Round 5: a submit whose deadline passes while it waits for its write is refused
+/// (retryable), not acknowledged as queued work nobody can claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submit_whose_deadline_passes_during_its_write_is_refused() {
+    let a = InstanceKey::from_seed([42; 32]);
+    let b = InstanceKey::from_seed([43; 32]);
+    let store: Arc<TestStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let cp = Arc::new(start(&[&a, &b], store.clone(), clock.clone()).await);
+    cp.register(&a, false).await;
+    cp.register(&b, true).await;
+    store.delay_ms.store(400, Ordering::SeqCst);
+    let cps = cp.clone();
+    let submit = tokio::spawn(async move {
+        let (ak, bk) = (
+            InstanceKey::from_seed([42; 32]),
+            InstanceKey::from_seed([43; 32]),
+        );
+        cps.call(
+            &ak,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            json!({"target": {"instance_id": bk.id()}, "playbook": {"path": "edge/hello"},
+                   "payload": {}, "deadline_ms": 1000}),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The clock passes the deadline and the sweeper runs while the write is in flight.
+    clock.fetch_add(5_000, Ordering::SeqCst);
+    let expired = cp
+        .state
+        .board
+        .lock()
+        .unwrap()
+        .expire(clock.load(Ordering::SeqCst));
+    assert!(
+        expired.is_empty(),
+        "a held task is not expired by the sweeper"
+    );
+    let (s, v) = submit.await.unwrap();
+    assert_eq!(s, 503, "{v}");
+    store.delay_ms.store(0, Ordering::SeqCst);
+    assert!(cp.state.flush().await);
+    assert!(store.load().await.unwrap().is_empty(), "its row is deleted");
+}
+
+/// Round 5, P3: a hung store write times out (the flush lock is not held forever) and
+/// its changes are kept for the next write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_store_write_times_out_and_keeps_its_changes() {
+    let store: Arc<TestStore> = Arc::default();
+    store.delay_ms.store(5_000, Ordering::SeqCst);
+    let mut state = bare_state();
+    state.store = Some(store.clone());
+    state.store_timeout = Duration::from_millis(200);
+    let t = held_task(&state, "ni-0000000000000000000000000000000b");
+    let started = std::time::Instant::now();
+    assert!(!state.flush().await);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bounded by the timeout"
+    );
+    assert!(
+        state.board.lock().unwrap().needs_write(&t),
+        "kept for the next write"
+    );
+    store.delay_ms.store(0, Ordering::SeqCst);
+    assert!(state.flush().await);
+    assert_eq!(store.load().await.unwrap().len(), 1);
+}
+
+/// Round 5, rolling replacement: the new process restored before the old one accepted a
+/// task (and later finished one). Its reconcile picks both up, so the task is claimable on
+/// the new process and the finished result is readable there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconcile_picks_up_what_the_old_process_wrote_after_the_new_one_restored() {
+    let a = InstanceKey::from_seed([44; 32]);
+    let b = InstanceKey::from_seed([45; 32]);
+    let store: Arc<MemStore> = Arc::default();
+    let clock = Arc::new(AtomicI64::new(noetl_server::instances::now_ms()));
+    let old = start(&[&a, &b], store.clone(), clock.clone()).await;
+    old.register(&a, false).await;
+    old.register(&b, true).await;
+    let (s, v) = old
+        .call(
+            &a,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            submit_body(&b),
+        )
+        .await;
+    assert_eq!(s, 202, "{v}");
+    let first = v["task_id"].as_str().unwrap().to_string();
+
+    // The new pod starts and restores now.
+    let new = start(&[&a, &b], store.clone(), clock.clone()).await;
+    new.register(&a, false).await;
+    new.register(&b, true).await;
+
+    // Traffic still reaches the old pod: one more task, and the first one finishes there.
+    let (s, v) = old
+        .call(
+            &a,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            submit_body(&b),
+        )
+        .await;
+    assert_eq!(s, 202, "{v}");
+    let second = v["task_id"].as_str().unwrap().to_string();
+    let (_, v) = old
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 1}))
+        .await;
+    assert_eq!(v["tasks"][0]["task_id"], first.as_str());
+    let claim = v["tasks"][0]["claim_id"].as_str().unwrap().to_string();
+    let (s, _) = old
+        .call(
+            &b,
+            "/api/instances/tasks/result",
+            "task.result",
+            json!({"task_id": first, "claim_id": claim, "state": "completed", "result": {"ok": 1}}),
+        )
+        .await;
+    assert_eq!(s, 200);
+
+    // Before a reconcile the new pod knows nothing of the second task.
+    let (s, _) = new
+        .call(
+            &a,
+            "/api/instances/tasks/status",
+            "task.status",
+            json!({"task_id": second}),
+        )
+        .await;
+    assert_eq!(s, 404);
+    assert_eq!(
+        new.state.reconcile().await.unwrap(),
+        2,
+        "one adopted, one refreshed"
+    );
+    let (_, v) = new
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({"max": 4}))
+        .await;
+    let ids: Vec<&str> = v["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![second.as_str()], "only the queued task");
+    let (s, v) = new
+        .call(
+            &a,
+            "/api/instances/tasks/status",
+            "task.status",
+            json!({"task_id": first}),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["state"], "completed");
+    assert_eq!(v["result"]["ok"], 1);
 }
