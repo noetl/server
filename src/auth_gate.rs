@@ -31,8 +31,26 @@
 //! would break if we enforced this?" is answered by evidence rather than by
 //! reading call sites.
 //!
-//! Promotion is then a deliberate, reversible env change, made once the shadow
-//! counters for a group have sat at zero under real traffic.
+//! # The staged path to enforce (noetl/noetl#84, finding F1)
+//!
+//! The shadow default means the credential and keychain APIs still answer
+//! without a token, so it is a known P1, closed in four steps **in this order**:
+//!
+//! 1. ops manifests set `NOETL_INTERNAL_AUTH_MODE=enforce` explicitly;
+//! 2. workers send the internal bearer (`NOETL_INTERNAL_API_TOKEN`);
+//! 3. the shadow counters `noetl_internal_auth_total{group=~"credentials|keychain",
+//!    outcome!="valid",mode="shadow"}` read zero under real traffic;
+//! 4. only then the **code default** flips from `Shadow` to `Enforce`.
+//!
+//! Until step 4 an unset, empty or unrecognised mode still resolves to `Shadow`
+//! (see [`mode_from_env_value`]); the server logs a startup WARN when it fell
+//! back that way, so an explicit `shadow` is distinguishable from "nobody set
+//! it". Local dev that relies on the open default needs no change today.
+//!
+//! Observability per mode: `Shadow` and `Enforce` count every request by
+//! group/outcome and WARN on each would-reject / reject. `Off` returns before
+//! the check and records **nothing** — it is not observable by design, so the
+//! shadow counters reading zero only means something in `Shadow`.
 
 use std::env;
 
@@ -76,20 +94,42 @@ impl Mode {
     }
 }
 
-/// Read the mode from the environment. Anything unrecognised — including a typo
-/// — falls back to `Shadow` rather than to `Enforce`, so a misspelling can never
-/// silently start rejecting production traffic.
-pub fn mode() -> Mode {
-    match env::var(MODE_ENV)
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "enforce" => Mode::Enforce,
-        "off" => Mode::Off,
-        _ => Mode::Shadow,
+/// Where the resolved [`Mode`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSource {
+    /// `shadow`, `enforce` or `off` (trimmed, case-insensitive).
+    Explicit,
+    /// Variable unset, empty or whitespace-only: the default applied.
+    Unset,
+    /// Set to something that is not a mode (e.g. a typo): the default applied.
+    Unrecognized,
+}
+
+/// Resolve a raw `NOETL_INTERNAL_AUTH_MODE` value. Pure, so the table is
+/// testable without touching the environment. Anything that is not an explicit
+/// mode — unset, blank, or a typo — falls back to `Shadow` rather than to
+/// `Enforce`, so a misspelling can never silently start rejecting production
+/// traffic. (The default flips to `Enforce` only at step 4 of the staged plan in
+/// the module docs.)
+pub fn mode_from_env_value(raw: Option<&str>) -> (Mode, ModeSource) {
+    let v = raw.unwrap_or_default().trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" => (Mode::Shadow, ModeSource::Unset),
+        "shadow" => (Mode::Shadow, ModeSource::Explicit),
+        "enforce" => (Mode::Enforce, ModeSource::Explicit),
+        "off" => (Mode::Off, ModeSource::Explicit),
+        _ => (Mode::Shadow, ModeSource::Unrecognized),
     }
+}
+
+/// [`mode`] plus where it came from, read from the environment.
+pub fn mode_with_source() -> (Mode, ModeSource) {
+    mode_from_env_value(env::var(MODE_ENV).ok().as_deref())
+}
+
+/// Read the mode from the environment. See [`mode_from_env_value`].
+pub fn mode() -> Mode {
+    mode_with_source().0
 }
 
 /// The outcome of checking one request. Closed set — pinned as metric labels.
@@ -328,5 +368,25 @@ mod tests {
             },
             Mode::Enforce
         );
+    }
+
+    #[test]
+    fn mode_source_distinguishes_default_from_explicit_shadow() {
+        use ModeSource::*;
+        let cases: [(Option<&str>, Mode, ModeSource); 10] = [
+            (None, Mode::Shadow, Unset),
+            (Some(""), Mode::Shadow, Unset),
+            (Some("  \t "), Mode::Shadow, Unset),
+            (Some("shadow"), Mode::Shadow, Explicit),
+            (Some("SHADOW"), Mode::Shadow, Explicit),
+            (Some(" enforce "), Mode::Enforce, Explicit),
+            (Some("Enforce"), Mode::Enforce, Explicit),
+            (Some("off"), Mode::Off, Explicit),
+            (Some("enfoce"), Mode::Shadow, Unrecognized),
+            (Some("true"), Mode::Shadow, Unrecognized),
+        ];
+        for (raw, m, src) in cases {
+            assert_eq!(mode_from_env_value(raw), (m, src), "{raw:?}");
+        }
     }
 }
