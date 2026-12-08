@@ -122,9 +122,21 @@ pub fn mode_from_env_value(raw: Option<&str>) -> (Mode, ModeSource) {
     }
 }
 
+/// Resolve the result of reading `NOETL_INTERNAL_AUTH_MODE`. Pure, like
+/// [`mode_from_env_value`]. A value that is set but not valid Unicode is NOT
+/// "unset": it is classified [`ModeSource::Unrecognized`] (default `Shadow`)
+/// and the raw bytes are dropped here, so they can never reach a log line.
+pub fn mode_from_env_result(r: Result<String, env::VarError>) -> (Mode, ModeSource) {
+    match r {
+        Ok(v) => mode_from_env_value(Some(&v)),
+        Err(env::VarError::NotPresent) => mode_from_env_value(None),
+        Err(env::VarError::NotUnicode(_)) => (Mode::Shadow, ModeSource::Unrecognized),
+    }
+}
+
 /// [`mode`] plus where it came from, read from the environment.
 pub fn mode_with_source() -> (Mode, ModeSource) {
-    mode_from_env_value(env::var(MODE_ENV).ok().as_deref())
+    mode_from_env_result(env::var(MODE_ENV))
 }
 
 /// Read the mode from the environment. See [`mode_from_env_value`].
@@ -388,5 +400,25 @@ mod tests {
         for (raw, m, src) in cases {
             assert_eq!(mode_from_env_value(raw), (m, src), "{raw:?}");
         }
+    }
+
+    /// A set-but-non-Unicode value is a misconfiguration, not "unset": it must
+    /// surface as Unrecognized (startup WARN reason) and still resolve to Shadow.
+    #[test]
+    fn non_unicode_mode_is_unrecognized_not_unset() {
+        use std::env::VarError;
+        use std::ffi::OsString;
+        assert_eq!(
+            mode_from_env_result(Err(VarError::NotUnicode(OsString::from("enforce")))),
+            (Mode::Shadow, ModeSource::Unrecognized)
+        );
+        assert_eq!(
+            mode_from_env_result(Err(VarError::NotPresent)),
+            (Mode::Shadow, ModeSource::Unset)
+        );
+        assert_eq!(
+            mode_from_env_result(Ok(" Enforce ".into())),
+            (Mode::Enforce, ModeSource::Explicit)
+        );
     }
 }

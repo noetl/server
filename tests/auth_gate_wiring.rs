@@ -437,3 +437,43 @@ async fn shadow_counts_would_reject_per_group_for_credentials_and_keychain() {
         assert_eq!(read(group, "valid") - valid0, 0, "{group} valid");
     }
 }
+
+/// Sibling of the test above for the two remaining would-reject outcomes:
+/// `malformed` (a non-Bearer header) and `unconfigured` (no server token). Both
+/// must still be served in shadow and be counted under their own group.
+#[tokio::test]
+#[serial]
+async fn shadow_counts_malformed_and_unconfigured_for_credentials_and_keychain() {
+    let read = |g: &str, o: &str| {
+        noetl_server::metrics::internal_auth_total()
+            .with_label_values(&[g, o, "shadow"])
+            .get()
+    };
+    for group in ["credentials", "keychain"] {
+        set_mode("shadow", Some("s3cret"));
+        let malformed0 = read(group, "malformed");
+        assert_eq!(
+            call(app(group), Some("Basic x")).await,
+            StatusCode::OK,
+            "{group}"
+        );
+        assert_eq!(
+            read(group, "malformed") - malformed0,
+            1,
+            "{group} malformed"
+        );
+
+        set_mode("shadow", None);
+        let unconfigured0 = read(group, "unconfigured");
+        assert_eq!(
+            call(app(group), Some("Bearer anything")).await,
+            StatusCode::OK,
+            "{group}"
+        );
+        assert_eq!(
+            read(group, "unconfigured") - unconfigured0,
+            1,
+            "{group} unconfigured"
+        );
+    }
+}
