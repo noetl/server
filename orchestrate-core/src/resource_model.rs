@@ -51,12 +51,13 @@ pub const LABELS: [&str; 6] = [
 ];
 
 const W: &str = "noetl/worker@d1c9584";
-const T: &str = "noetl/tools@v4.6.0 (the version noetl/worker pins)";
+const T: &str = "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4)";
 const SL: &str = "noetl/ai-meta wiki Sessions-Log";
-/// Where tool retry is parsed and applied: noetl/tools#127, not yet in the tools
-/// version noetl/worker pins (`T`), whose registry.rs only parsed `retry:`.
+/// Where tool retry is parsed and applied: noetl/tools#127, first released in
+/// tools v5.0.0 and included in the tools version pinned by noetl/worker
+/// v7.0.4 (`T`).
 const TOOL_RETRY_SRC: &str =
-    "noetl/tools#127 src/retry.rs (RetryConfig::from_value; newer than the v4.6.0 noetl/worker pins)";
+    "noetl/tools#127 src/retry.rs (RetryConfig::from_value; included in tools v6.1.3, first released in v5.0.0)";
 
 fn src(repo: &str, path: &str) -> String {
     format!("{repo} {path}")
@@ -101,7 +102,7 @@ fn step_kinds() -> Value {
         "no_global_timeout": {
             "label": "DEFAULT",
             "text": "The worker sets no wall-clock timeout per command. A step is bounded only by its own tool's timeout; kinds listed with timeout none can hold a slot indefinitely unless the step sets one.",
-            "source": src(T, "src/registry.rs:241-259")
+            "source": src(T, "src/registry.rs:207-246")
         },
         "tool_retry": {
             "label": "DEFAULT",
@@ -121,7 +122,7 @@ fn step_kinds() -> Value {
                 "kind": "python",
                 "execution": "subprocess",
                 "holds_slot": "whole run",
-                "timeout": { "value": null, "meaning": "none unless the step sets timeout_seconds", "label": "DEFAULT", "source": src(T, "src/tools/python.rs:637, 675-700") },
+                "timeout": { "value": null, "meaning": "none unless the step sets timeout_seconds", "label": "DEFAULT", "source": src(T, "src/tools/python.rs:675-707, 809-812") },
                 "other_limits": [{ "what": "remote script-source loader", "value": 30, "unit": "s", "label": "DEFAULT", "source": src(T, "src/tools/python.rs:23") }],
                 "memory_class": "the subprocess shares the worker pod's memory limit; stdout is collected whole",
                 "measured": [
@@ -133,8 +134,8 @@ fn step_kinds() -> Value {
                 "kind": "http",
                 "execution": "in-process (reqwest)",
                 "holds_slot": "whole request",
-                "timeout": { "value": 30, "unit": "s", "meaning": "client default; per-request timeout_seconds overrides it", "label": "DEFAULT", "source": src(T, "src/tools/http.rs:81, 167-168") },
-                "other_limits": [{ "what": "response body cap", "value": null, "meaning": "none: the body is read in full", "label": "DEFAULT", "source": src(T, "src/tools/http.rs:249-259") }],
+                "timeout": { "value": 30, "unit": "s", "meaning": "client default; per-request timeout_seconds overrides it", "label": "DEFAULT", "source": src(T, "src/tools/http.rs:81, 168-169, 233-234") },
+                "other_limits": [{ "what": "response body cap", "value": null, "meaning": "none: the body is read in full", "label": "DEFAULT", "source": src(T, "src/tools/http.rs:250-260") }],
                 "memory_class": "the response body is held in memory",
                 "measured": []
             },
@@ -158,7 +159,7 @@ fn step_kinds() -> Value {
                 "kind": "rhai",
                 "execution": "in-process (spawn_blocking)",
                 "holds_slot": "whole script",
-                "timeout": { "value": null, "meaning": "none, and no operation limits are set", "label": "DEFAULT", "source": src(T, "src/tools/rhai.rs:46, 76-81") },
+                "timeout": { "value": null, "meaning": "none, and no operation limits are set", "label": "DEFAULT", "source": src(T, "src/tools/rhai.rs:45, 66-71") },
                 "measured": []
             },
             {
@@ -186,11 +187,11 @@ fn step_kinds() -> Value {
                 "kind": "agent",
                 "execution": "in-process loop; every model call is a remote HTTP request; mcp_servers / agents entries are answered inside the loop",
                 "holds_slot": "the whole loop, including every model call and every awaited playbook-bound child",
-                "timeout": { "value": 300, "unit": "s", "meaning": "model HTTP client timeout per request (ToolConfig.timeout default)", "label": "DEFAULT", "source": src(T, "src/tools/agent.rs:79-85") },
+                "timeout": { "value": 300, "unit": "s", "meaning": "model HTTP client timeout per request (ToolConfig.timeout default)", "label": "DEFAULT", "source": src(T, "src/tools/agent.rs:429-433") },
                 "other_limits": [
-                    { "what": "max_turns", "value": 8, "label": "DEFAULT", "source": src(T, "src/tools/agent.rs:429-433") },
-                    { "what": "max_tokens per model call", "value": 4096, "label": "DEFAULT", "source": src(T, "src/tools/agent.rs:464") },
-                    { "what": "mcp_servers[].timeout", "value": 60, "unit": "s", "meaning": "clamped 1-600", "label": "DEFAULT", "source": src(T, "src/tools/agent.rs:697-700") },
+                    { "what": "max_turns", "value": 8, "label": "DEFAULT", "source": src(T, "src/tools/agent.rs:79-81, 165-166, 697-700") },
+                    { "what": "max_tokens per model call", "value": 4096, "label": "DEFAULT", "source": src(T, "src/tools/agent.rs:83-85, 167-168, 727-733, 1000-1008") },
+                    { "what": "mcp_servers[].timeout", "value": 60, "unit": "s", "meaning": "clamped 1-600", "label": "DEFAULT", "source": src(T, "src/tools/agent.rs:130-132, 464") },
                     { "env": AGENT_MAX_TOOL_CALLS_ENV, "value": 32, "unit": "tool calls per agent step (hosted loop)", "label": "DEFAULT", "source": src(W, "src/executor/agent_host.rs:50, 94-96") },
                     { "env": AGENT_TOOL_TIMEOUT_SECS_ENV, "value": 180, "unit": "s per playbook-bound child", "label": "DEFAULT", "source": src(W, "src/executor/agent_host.rs:51, 97") }
                 ],
@@ -204,7 +205,7 @@ fn step_kinds() -> Value {
                 "kind": "playbook",
                 "execution": "remote: POST /api/execute starts a separate child execution on whatever pool its steps target",
                 "holds_slot": "only for the start request by default (async: returns {status, execution_id}); with return_result: true or return_step the parent's slot is held, polling every 2 s, until the child finishes",
-                "timeout": { "value": 30, "unit": "s", "meaning": "start request; the await wait is the step's timeout, else 180 s (return_result) / 300 s (return_step)", "label": "DEFAULT", "source": src(T, "src/tools/playbook.rs:42-69, 237-242, 402-405, 433-488") },
+                "timeout": { "value": 30, "unit": "s", "meaning": "start request; the await wait is the step's timeout, else 180 s (return_result) / 300 s (return_step)", "label": "DEFAULT", "source": src(T, "src/tools/playbook.rs:46-73, 279-284, 472-475, 503-606") },
                 "deadlock_note": "an awaited child needs a free slot on its own pool while the parent holds one; if both target the same small pool, enough concurrent awaiting parents can occupy every slot",
                 "measured": [
                     { "what": "orchestration cost of one kind: playbook hop, regardless of the work inside it", "value": "~9 s", "label": "MEASURED", "environment": "prod", "date": "2026-08-24", "source": "noetl/travel wiki playbook-itinerary-planner (#286); ".to_owned() + SL + " 2026-08-24" },
@@ -216,7 +217,7 @@ fn step_kinds() -> Value {
                 "kind": "script",
                 "execution": "remote Kubernetes Job, polled inline every 2 s",
                 "holds_slot": "until the Job finishes",
-                "timeout": { "value": 600, "unit": "s", "meaning": "job.timeout default, also the Job's activeDeadlineSeconds", "label": "DEFAULT", "source": src(T, "src/tools/script.rs:110-121, 565-611") },
+                "timeout": { "value": 600, "unit": "s", "meaning": "job.timeout default, also the Job's activeDeadlineSeconds", "label": "DEFAULT", "source": src(T, "src/tools/script.rs:119-121, 514, 565-611") },
                 "measured": []
             },
             {
@@ -237,29 +238,29 @@ fn step_kinds() -> Value {
                 "kind": "subscription",
                 "execution": "in-process bounded drain (nats / pubsub / kafka / timer)",
                 "holds_slot": "one bounded drain",
-                "timeout": { "value": 1000, "unit": "ms", "meaning": "timeout_ms default, cap 5000; batch default 100, cap 1000", "label": "DEFAULT", "source": src(T, "src/tools/source/mod.rs:59-86") },
+                "timeout": { "value": 1000, "unit": "ms", "meaning": "timeout_ms default (1000 ms; Pub/Sub backend 5000 ms), cap 5000; batch default 100, cap 1000", "label": "DEFAULT", "source": src(T, "src/tools/source/mod.rs:59-86, 89-93, 337-339") },
                 "measured": []
             },
             {
                 "kind": "task_sequence",
                 "execution": "in-process; runs its sub-tasks in order through a fresh default registry (so no worker mcp override and no agent)",
                 "holds_slot": "all sub-tasks",
-                "timeout": { "value": null, "meaning": "per sub-task", "label": "DEFAULT", "source": src(T, "src/tools/task_sequence.rs:213-218") },
-                "other_limits": [{ "env": "NOETL_TASK_SEQUENCE_MAX_ITERATIONS", "value": 1_000_000, "unit": "iterations", "label": "DEFAULT", "source": src(T, "src/tools/task_sequence.rs:253-257") }],
+                "timeout": { "value": null, "meaning": "per sub-task", "label": "DEFAULT", "source": src(T, "src/tools/task_sequence.rs:414-420, 437") },
+                "other_limits": [{ "env": "NOETL_TASK_SEQUENCE_MAX_ITERATIONS", "value": 1_000_000, "unit": "iterations", "label": "DEFAULT", "source": src(T, "src/tools/task_sequence.rs:295-299") }],
                 "measured": []
             },
             {
                 "kind": "shell",
                 "execution": "subprocess",
                 "holds_slot": "whole run",
-                "timeout": { "value": null, "meaning": "none unless the step sets timeout_seconds", "label": "DEFAULT", "source": src(T, "src/tools/shell.rs:156-163") },
+                "timeout": { "value": null, "meaning": "none unless the step sets timeout_seconds", "label": "DEFAULT", "source": src(T, "src/tools/shell.rs:244-255, 355-357, 384") },
                 "measured": []
             },
             {
                 "kind": "transfer",
                 "execution": "in-process (snowflake / postgres / http / duckdb)",
                 "holds_slot": "whole transfer",
-                "timeout": { "value": null, "meaning": "HTTP client sets none; chunk_size default 1000 rows", "label": "DEFAULT", "source": src(T, "src/tools/transfer.rs:262-264, 308") },
+                "timeout": { "value": null, "meaning": "HTTP client sets none; chunk_size default 1000 rows", "label": "DEFAULT", "source": src(T, "src/tools/transfer.rs:1557-1559, 1622-1627; src/http_client.rs:35-38") },
                 "measured": []
             },
             {
