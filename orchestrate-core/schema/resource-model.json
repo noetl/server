@@ -361,7 +361,7 @@
     "events": [
       {
         "fields": "result.context: status, duration_ms, error, exit_code, child_execution_id; an agent step's result data carries usage {input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}, turns, model, stop_reason",
-        "source": "noetl/worker@d1c9584 src/executor/command.rs:1097-1110; noetl/tools@v4.6.0 (the version noetl/worker pins) src/result.rs:62-135, src/tools/agent.rs:838-851",
+        "source": "noetl/worker@d1c9584 src/executor/command.rs:1097-1110; noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/result.rs:62-135, src/tools/agent.rs:838-851",
         "type": "call.done"
       },
       {
@@ -568,7 +568,7 @@
         "other_limits": [
           {
             "label": "DEFAULT",
-            "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/python.rs:23",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/python.rs:23",
             "unit": "s",
             "value": 30,
             "what": "remote script-source loader"
@@ -577,7 +577,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none unless the step sets timeout_seconds",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/python.rs:637, 675-700",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/python.rs:675-707, 809-812",
           "value": null
         }
       },
@@ -591,7 +591,7 @@
           {
             "label": "DEFAULT",
             "meaning": "none: the body is read in full",
-            "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/http.rs:249-259",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/http.rs:250-260",
             "value": null,
             "what": "response body cap"
           }
@@ -599,7 +599,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "client default; per-request timeout_seconds overrides it",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/http.rs:81, 167-168",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/http.rs:81, 168-169, 233-234",
           "unit": "s",
           "value": 30
         }
@@ -612,7 +612,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none set by the tool",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/postgres.rs:202-224",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/postgres.rs:202-224",
           "value": null
         }
       },
@@ -628,7 +628,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/duckdb.rs:360",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/duckdb.rs:360",
           "value": null
         }
       },
@@ -640,7 +640,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none, and no operation limits are set",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/rhai.rs:46, 76-81",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/rhai.rs:45, 66-71",
           "value": null
         }
       },
@@ -692,7 +692,7 @@
           "env": "NOETL_MCP_REQUEST_TIMEOUT_SECONDS",
           "label": "DEFAULT",
           "meaning": "used when the step sets no timeout; clamped to NOETL_WORKER_COMMAND_TIMEOUT_SECONDS (default 180 s, read only here)",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/mcp.rs:78-82, 782-810",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/mcp.rs:78-82, 782-810",
           "unit": "s",
           "value": 60
         }
@@ -719,20 +719,20 @@
         "other_limits": [
           {
             "label": "DEFAULT",
-            "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/agent.rs:429-433",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/agent.rs:79-81, 165-166, 697-700",
             "value": 8,
             "what": "max_turns"
           },
           {
             "label": "DEFAULT",
-            "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/agent.rs:464",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/agent.rs:83-85, 167-168, 727-733, 1000-1008",
             "value": 4096,
             "what": "max_tokens per model call"
           },
           {
             "label": "DEFAULT",
             "meaning": "clamped 1-600",
-            "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/agent.rs:697-700",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/agent.rs:130-132, 464",
             "unit": "s",
             "value": 60,
             "what": "mcp_servers[].timeout"
@@ -755,7 +755,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "model HTTP client timeout per request (ToolConfig.timeout default)",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/agent.rs:79-85",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/agent.rs:429-433",
           "unit": "s",
           "value": 300
         }
@@ -794,7 +794,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "start request; the await wait is the step's timeout, else 180 s (return_result) / 300 s (return_step)",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/playbook.rs:42-69, 237-242, 402-405, 433-488",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/playbook.rs:46-73, 279-284, 472-475, 503-606",
           "unit": "s",
           "value": 30
         }
@@ -807,7 +807,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "job.timeout default, also the Job's activeDeadlineSeconds",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/script.rs:110-121, 565-611",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/script.rs:119-121, 514, 565-611",
           "unit": "s",
           "value": 600
         }
@@ -820,7 +820,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "the Job's timeout_seconds; none by default",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/container.rs:12-21, 164",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/container.rs:12-21, 164",
           "value": null
         }
       },
@@ -832,7 +832,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "statement timeout sent in the request body; the HTTP client sets none",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/snowflake.rs:182-185, 435",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/snowflake.rs:182-185, 435",
           "unit": "s",
           "value": 60
         }
@@ -844,8 +844,8 @@
         "measured": [],
         "timeout": {
           "label": "DEFAULT",
-          "meaning": "timeout_ms default, cap 5000; batch default 100, cap 1000",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/source/mod.rs:59-86",
+          "meaning": "timeout_ms default (1000 ms; Pub/Sub backend 5000 ms), cap 5000; batch default 100, cap 1000",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/source/mod.rs:59-86, 89-93, 337-339",
           "unit": "ms",
           "value": 1000
         }
@@ -859,7 +859,7 @@
           {
             "env": "NOETL_TASK_SEQUENCE_MAX_ITERATIONS",
             "label": "DEFAULT",
-            "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/task_sequence.rs:253-257",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/task_sequence.rs:295-299",
             "unit": "iterations",
             "value": 1000000
           }
@@ -867,7 +867,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "per sub-task",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/task_sequence.rs:213-218",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/task_sequence.rs:414-420, 437",
           "value": null
         }
       },
@@ -879,7 +879,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none unless the step sets timeout_seconds",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/shell.rs:156-163",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/shell.rs:244-255, 355-357, 384",
           "value": null
         }
       },
@@ -891,7 +891,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "HTTP client sets none; chunk_size default 1000 rows",
-          "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/tools/transfer.rs:262-264, 308",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/transfer.rs:1557-1559, 1622-1627; src/http_client.rs:35-38",
           "value": null
         }
       },
@@ -905,12 +905,12 @@
     "kinds_note": "Profiled: the kinds whose execution was read in the worker and tools code. Also accepted by the parser and not profiled here: artifact, nats, workbook (see the tool-kind manifest); nothing is measured for them. Retired kinds (no worker executes them) are not profiled; the manifest lists them with their replacements.",
     "no_global_timeout": {
       "label": "DEFAULT",
-      "source": "noetl/tools@v4.6.0 (the version noetl/worker pins) src/registry.rs:241-259",
+      "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/registry.rs:207-246",
       "text": "The worker sets no wall-clock timeout per command. A step is bounded only by its own tool's timeout; kinds listed with timeout none can hold a slot indefinitely unless the step sets one."
     },
     "retry_config_inert": {
       "label": "DEFAULT",
-      "source": "noetl/tools#127 src/retry.rs (RetryConfig::from_value; newer than the v4.6.0 noetl/worker pins)",
+      "source": "noetl/tools#127 src/retry.rs (RetryConfig::from_value; included in tools v6.1.3, first released in v5.0.0)",
       "text": "DEPRECATED key: read tool_retry. Despite this key's name, a tool's retry: block is no longer inert: the tools registry applies it (noetl-tools >= the release carrying noetl/tools#127; older workers parse it but run the tool once), and the server validates its shape at registration. Budget retried steps as described under tool_retry."
     },
     "slot_rule": {
@@ -920,7 +920,7 @@
     },
     "tool_retry": {
       "label": "DEFAULT",
-      "source": "noetl/tools#127 src/retry.rs (RetryConfig::from_value; newer than the v4.6.0 noetl/worker pins)",
+      "source": "noetl/tools#127 src/retry.rs (RetryConfig::from_value; included in tools v6.1.3, first released in v5.0.0)",
       "text": "A tool's retry: block is applied by the tools registry (noetl-tools >= the release carrying noetl/tools#127; older workers parse it but run the tool once). The server validates its shape at registration and in /api/dsl/validate: retry: must be a mapping (not true or an integer) with keys max_retries | max_attempts (max_attempts = total runs), initial_delay_ms | initial_delay | backoff_seconds | numeric backoff (seconds), backoff strategy (exponential, linear, fixed), max_delay_ms | max_delay (seconds), backoff_multiplier (>= 1), retry_on_status (HTTP codes), retry_on (timeout, http, database, io, process, execution, connection, connection_error); at most one key per | group, the same rules noetl-tools applies. The worker caps max_retries at 10 and max_delay at 60 s. retry: is refused on kind playbook and agent (it would dispatch a second child execution) and warned on append-mode transfer (a retry after a partial write duplicates rows). Budget each retried step as up to max_attempts full tool runs plus backoff, all holding the slot."
     }
   }
