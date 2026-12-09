@@ -53,3 +53,10 @@ and ends with a one-line `PASS`. Run it also before merging a change under `plug
 or to orchestrate-core's dependencies. The plug-in's `rust-toolchain.toml` (same channel as the root pin plus wasm32) is picked up
 by rustup there; `tests/toolchain_pins.rs` fails if the two channels drift. The light part, the
 orchestrate-core fixture-sync and purity tests, stays in the normal `test` job.
+
+### Internal auth gate default stays `shadow` (noetl/noetl#84 F1)
+
+Do not change the code default of `NOETL_INTERNAL_AUTH_MODE` (unset/unknown => `Mode::Shadow`)
+ahead of the staged plan in `src/auth_gate.rs` (manifests set `enforce` -> workers send the
+bearer -> credentials/keychain shadow counters at zero -> flip the default last). Local dev
+needs no change.

@@ -972,7 +972,8 @@ fn build_router(
         //
         // Default mode is SHADOW: nothing is rejected, and every request that
         // WOULD be rejected is counted by group.  Promotion to enforce is an env
-        // change, made per group once its shadow counters have sat at zero.
+        // change, made per group once its shadow counters have sat at zero; the
+        // code default flips last (staged plan in `auth_gate`'s module docs).
         .merge(health_routes)
         .merge(catalog_routes)
         .merge(
@@ -1275,13 +1276,29 @@ async fn main() -> anyhow::Result<()> {
     // noetl/ai-meta#303 — pin the auth-gate series for the mode this process is
     // actually in, so a 0 means "has not happened" rather than "old binary".
     {
-        let m = noetl_server::auth_gate::mode();
+        use noetl_server::auth_gate::ModeSource;
+        let (m, source) = noetl_server::auth_gate::mode_with_source();
         noetl_server::metrics::init_internal_auth_series(m.as_str());
         tracing::info!(
             target: "noetl_server::auth_gate",
             mode = m.as_str(),
             "internal auth gate mode"
         );
+        // noetl/noetl#84 F1: an UNSET or unrecognised mode silently means
+        // shadow. Say so, so it cannot be mistaken for an explicit choice. The
+        // raw value is not logged (a misplaced token must not reach the log).
+        if source != ModeSource::Explicit {
+            tracing::warn!(
+                target: "noetl_server::auth_gate",
+                mode = m.as_str(),
+                reason = if source == ModeSource::Unset { "unset" } else { "unrecognized" },
+                "NOETL_INTERNAL_AUTH_MODE is unset or not one of shadow|enforce|off: the \
+                 internal auth gate fell back to shadow, so privileged routes \
+                 (credentials, keychain, internal) are NOT rejected without a token. \
+                 The default will become enforce in a future release (staged plan, \
+                 noetl/noetl#84); set NOETL_INTERNAL_AUTH_MODE explicitly."
+            );
+        }
     }
 
     noetl_server::metrics::init_executions_limit_series();
