@@ -403,3 +403,77 @@ fn every_exemption_states_why() {
         );
     }
 }
+
+/// noetl/noetl#84 F1: while the default stays shadow, every request to the
+/// credentials and keychain groups that enforce WOULD reject must still be
+/// served (200) AND be counted under its own group with `mode="shadow"`.
+/// Deltas, not absolutes: the counter is process-global. `#[serial]` keeps the
+/// other gate tests in this binary from moving the same series mid-test.
+#[tokio::test]
+#[serial]
+async fn shadow_counts_would_reject_per_group_for_credentials_and_keychain() {
+    set_mode("shadow", Some("s3cret"));
+    let read = |g: &str, o: &str| {
+        noetl_server::metrics::internal_auth_total()
+            .with_label_values(&[g, o, "shadow"])
+            .get()
+    };
+    for group in ["credentials", "keychain"] {
+        let (missing0, mismatch0, valid0) = (
+            read(group, "missing"),
+            read(group, "mismatch"),
+            read(group, "valid"),
+        );
+
+        assert_eq!(call(app(group), None).await, StatusCode::OK, "{group}");
+        assert_eq!(
+            call(app(group), Some("Bearer wrong")).await,
+            StatusCode::OK,
+            "{group}"
+        );
+
+        assert_eq!(read(group, "missing") - missing0, 1, "{group} missing");
+        assert_eq!(read(group, "mismatch") - mismatch0, 1, "{group} mismatch");
+        assert_eq!(read(group, "valid") - valid0, 0, "{group} valid");
+    }
+}
+
+/// Sibling of the test above for the two remaining would-reject outcomes:
+/// `malformed` (a non-Bearer header) and `unconfigured` (no server token). Both
+/// must still be served in shadow and be counted under their own group.
+#[tokio::test]
+#[serial]
+async fn shadow_counts_malformed_and_unconfigured_for_credentials_and_keychain() {
+    let read = |g: &str, o: &str| {
+        noetl_server::metrics::internal_auth_total()
+            .with_label_values(&[g, o, "shadow"])
+            .get()
+    };
+    for group in ["credentials", "keychain"] {
+        set_mode("shadow", Some("s3cret"));
+        let malformed0 = read(group, "malformed");
+        assert_eq!(
+            call(app(group), Some("Basic x")).await,
+            StatusCode::OK,
+            "{group}"
+        );
+        assert_eq!(
+            read(group, "malformed") - malformed0,
+            1,
+            "{group} malformed"
+        );
+
+        set_mode("shadow", None);
+        let unconfigured0 = read(group, "unconfigured");
+        assert_eq!(
+            call(app(group), Some("Bearer anything")).await,
+            StatusCode::OK,
+            "{group}"
+        );
+        assert_eq!(
+            read(group, "unconfigured") - unconfigured0,
+            1,
+            "{group} unconfigured"
+        );
+    }
+}
