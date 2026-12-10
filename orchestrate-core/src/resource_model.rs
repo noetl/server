@@ -50,12 +50,12 @@ pub const LABELS: [&str; 6] = [
     "NOT_YET_MEASURED",
 ];
 
-const W: &str = "noetl/worker@v7.0.4";
-const T: &str = "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4)";
+const W: &str = "noetl/worker@v7.0.5";
+const T: &str = "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5)";
 const SL: &str = "noetl/ai-meta wiki Sessions-Log";
 /// Where tool retry is parsed and applied: noetl/tools#127, first released in
 /// tools v5.0.0 and included in the tools version pinned by noetl/worker
-/// v7.0.4 (`T`).
+/// v7.0.5 (`T`).
 const TOOL_RETRY_SRC: &str =
     "noetl/tools#127 src/retry.rs (RetryConfig::from_value; included in tools v6.1.3, first released in v5.0.0)";
 
@@ -97,7 +97,7 @@ fn step_kinds() -> Value {
         "slot_rule": {
             "label": "DEFAULT",
             "text": "Every command holds one worker slot from claim until its tool returns, including case evaluation and its lifecycle event emits; a slot is released early only on a failed or refused claim. Waiting inside a tool (an awaited sub-playbook, a polled Kubernetes Job, an LLM call) keeps the slot.",
-            "source": src(W, "src/worker.rs:750-756, 851-948 (permit moved into the spawned task)")
+            "source": src(W, "src/worker.rs:750-756, 851-950 (permit moved into the spawned task)")
         },
         "no_global_timeout": {
             "label": "DEFAULT",
@@ -171,7 +171,7 @@ fn step_kinds() -> Value {
                     { "env": WASM_FUEL_ENV, "value": 10_000_000_000u64, "unit": "fuel units", "label": "DEFAULT", "source": src(W, "src/plugin.rs:41, 131") },
                     { "env": WASM_MAX_MEMORY_MB_ENV, "value": 1024, "unit": "MiB linear memory", "label": "DEFAULT", "source": src(W, "src/plugin.rs:47, 138-143") }
                 ],
-                "serialization_source": src(W, "src/executor/command.rs:163, 2595-2596, src/plugin.rs:1352-1375"),
+                "serialization_source": src(W, "src/executor/command.rs:163, 2614-2615, src/plugin.rs:1369-1392"),
                 "measured": [
                     { "what": "first dispatch of a ~1.6 MB module on a fresh pod (Cranelift compile ~99%, fetch ~1%); later hops hit the digest cache, and the drive pool pre-compiles at boot behind /readyz", "value": "~1.5 s once", "label": "MEASURED", "environment": "kind (fresh system-pool pod)", "date": "2026-06", "source": "noetl/worker wiki deployment-specification (boot warmup)" }
                 ]
@@ -282,12 +282,12 @@ fn limits() -> Value {
         { "env": AGENT_MAX_TOOL_CALLS_ENV, "value": 32, "unit": "tool calls per agent step", "label": "DEFAULT", "source": src(W, "src/executor/agent_host.rs:50"), "note": "positive integers only; the model cannot raise it; exceeding it ends the step with agent.final refused: tool_call_budget" },
         { "env": AGENT_TOOL_TIMEOUT_SECS_ENV, "value": 180, "unit": "s per playbook-bound child", "label": "DEFAULT", "source": src(W, "src/executor/agent_host.rs:51") },
         { "env": "WORKER_MAX_CONCURRENT", "value": 4, "unit": "slots per worker process", "label": "DEFAULT", "source": src(W, "src/config.rs:115-118") },
-        { "env": "NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES", "value": 102_400, "unit": "bytes", "label": "DEFAULT", "source": src(W, "src/executor/command.rs:2023, 2037-2045"), "note": "a step result above it is spilled to the result store and replaced by a reference: a downstream read then costs a fetch" },
+        { "env": "NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES", "value": 102_400, "unit": "bytes", "label": "DEFAULT", "source": src(W, "src/executor/command.rs:2042, 2056-2064"), "note": "a step result above it is spilled to the result store and replaced by a reference: a downstream read then costs a fetch" },
         { "env": "NOETL_COMMAND_CONTEXT_MAX_BYTES", "value": 524_288, "unit": "bytes", "label": "DEFAULT", "source": "noetl/server src/config/app.rs:242-246", "note": "a command context above it is offloaded as a __context_ref__" },
         { "what": "request body limit on /api/execute and /api/events", "value": 2_097_152, "unit": "bytes", "label": "DEFAULT", "source": "noetl/server src/main.rs:640-645 (the axum default; no explicit layer)" },
         { "what": "GET /api/executions/{id} events returned", "value": 2000, "unit": "most recent events", "label": "DEFAULT", "source": "noetl/server src/services/execution.rs:694" },
         { "env": "NOETL_EVENT_EMIT_OUTAGE_BUDGET_SECS", "value": 120, "unit": "s", "label": "DEFAULT", "source": src(W, "src/client/control_plane.rs:150, 158-165"), "note": "extra retry window for event emits during a server outage; the slot stays held" },
-        { "env": "NOETL_WORKER_DRAIN_TIMEOUT_SECS", "value": 150, "unit": "s", "label": "DEFAULT", "source": src(W, "src/worker.rs:1190"), "note": "on SIGTERM a worker finishes in-flight commands within this budget" },
+        { "env": "NOETL_WORKER_DRAIN_TIMEOUT_SECS", "value": 150, "unit": "s", "label": "DEFAULT", "source": src(W, "src/worker.rs:1192"), "note": "on SIGTERM a worker finishes in-flight commands within this budget" },
         {
             "what": "catalog URI fetch (source: references)",
             "label": "DEFAULT",
@@ -395,8 +395,8 @@ fn heuristics() -> Value {
 fn metrics() -> Value {
     json!({
         "events": [
-            { "type": "call.done", "fields": "result.context: status, duration_ms, error, exit_code, child_execution_id; an agent step's result data carries usage {input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}, turns, model, stop_reason", "source": src(W, "src/executor/command.rs:1109-1113, 1129-1150") + "; " + src(T, "src/result.rs:62-135, src/tools/agent.rs:838-851").as_str() },
-            { "type": "command.started / command.completed / command.failed", "fields": "created_at on each event: the difference is the step's wall clock including slot wait after claim", "source": src(W, "src/executor/command.rs:552-563, 1406-1434") },
+            { "type": "call.done", "fields": "result.context: status, duration_ms, error, exit_code, child_execution_id; an agent step's result data carries usage {input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}, turns, model, stop_reason", "source": src(W, "src/executor/command.rs:1112-1116, 1132-1153") + "; " + src(T, "src/result.rs:62-135, src/tools/agent.rs:838-851").as_str() },
+            { "type": "command.started / command.completed / command.failed", "fields": "created_at on each event: the difference is the step's wall clock including slot wait after claim", "source": src(W, "src/executor/command.rs:552-563, 1409-1437") },
             { "type": "agent.turn", "fields": "turn, outcome (tool_calls | final), tool_calls [{id, name}]", "source": src(W, "src/executor/agent_host.rs:245-273") },
             { "type": "agent.tool_call", "fields": "turn, tool_use_id, tool, binding, playbook, child_execution_id, is_error, duration_ms, input and result previews (2 KiB)", "source": src(W, "src/executor/agent_host.rs:326-340") },
             { "type": "agent.final", "fields": "turns, tool_calls, child_execution_ids, duration_ms; or refused: tool_call_budget", "source": src(W, "src/executor/agent_host.rs:250-259, 278-281") }

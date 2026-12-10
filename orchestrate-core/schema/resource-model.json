@@ -99,12 +99,12 @@
     ],
     "routing": {
       "label": "DEFAULT",
-      "source": "noetl/worker@v7.0.4 src/worker.rs:233-244",
+      "source": "noetl/worker@v7.0.5 src/worker.rs:233-244",
       "text": "A worker claims only its pool's subject (commands.<pool>.>); a step reaches a pool through the pool its command is published to. Orchestration of system/* drives runs on the system pool."
     },
     "slot_model": {
       "label": "DEFAULT",
-      "source": "noetl/worker@v7.0.4 src/worker.rs:313, 750-756",
+      "source": "noetl/worker@v7.0.5 src/worker.rs:313, 750-756",
       "text": "A worker process has WORKER_MAX_CONCURRENT slots (a semaphore). A slot is acquired before the worker pulls a command and released when that command's tool returns. A pool's capacity is replicas x slots; commands beyond it queue on the command bus."
     }
   },
@@ -168,7 +168,7 @@
       "env": "NOETL_WASM_FUEL",
       "label": "DEFAULT",
       "note": "0 / off / none / unlimited removes the limit; an unparseable value keeps the default; a trip increments noetl_worker_plugin_limit_trips_total{limit}",
-      "source": "noetl/worker@v7.0.4 src/plugin.rs:41",
+      "source": "noetl/worker@v7.0.5 src/plugin.rs:41",
       "unit": "fuel units per invocation",
       "value": 10000000000
     },
@@ -176,14 +176,14 @@
       "env": "NOETL_WASM_TIMEOUT_MS",
       "label": "DEFAULT",
       "note": "10 ms deadline granularity",
-      "source": "noetl/worker@v7.0.4 src/plugin.rs:44",
+      "source": "noetl/worker@v7.0.5 src/plugin.rs:44",
       "unit": "ms wall clock per invocation",
       "value": 30000
     },
     {
       "env": "NOETL_WASM_MAX_MEMORY_MB",
       "label": "DEFAULT",
-      "source": "noetl/worker@v7.0.4 src/plugin.rs:47",
+      "source": "noetl/worker@v7.0.5 src/plugin.rs:47",
       "unit": "MiB linear memory",
       "value": 1024
     },
@@ -191,21 +191,21 @@
       "env": "NOETL_AGENT_MAX_TOOL_CALLS",
       "label": "DEFAULT",
       "note": "positive integers only; the model cannot raise it; exceeding it ends the step with agent.final refused: tool_call_budget",
-      "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:50",
+      "source": "noetl/worker@v7.0.5 src/executor/agent_host.rs:50",
       "unit": "tool calls per agent step",
       "value": 32
     },
     {
       "env": "NOETL_AGENT_TOOL_TIMEOUT_SECS",
       "label": "DEFAULT",
-      "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:51",
+      "source": "noetl/worker@v7.0.5 src/executor/agent_host.rs:51",
       "unit": "s per playbook-bound child",
       "value": 180
     },
     {
       "env": "WORKER_MAX_CONCURRENT",
       "label": "DEFAULT",
-      "source": "noetl/worker@v7.0.4 src/config.rs:115-118",
+      "source": "noetl/worker@v7.0.5 src/config.rs:115-118",
       "unit": "slots per worker process",
       "value": 4
     },
@@ -213,7 +213,7 @@
       "env": "NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES",
       "label": "DEFAULT",
       "note": "a step result above it is spilled to the result store and replaced by a reference: a downstream read then costs a fetch",
-      "source": "noetl/worker@v7.0.4 src/executor/command.rs:2023, 2037-2045",
+      "source": "noetl/worker@v7.0.5 src/executor/command.rs:2042, 2056-2064",
       "unit": "bytes",
       "value": 102400
     },
@@ -243,7 +243,7 @@
       "env": "NOETL_EVENT_EMIT_OUTAGE_BUDGET_SECS",
       "label": "DEFAULT",
       "note": "extra retry window for event emits during a server outage; the slot stays held",
-      "source": "noetl/worker@v7.0.4 src/client/control_plane.rs:150, 158-165",
+      "source": "noetl/worker@v7.0.5 src/client/control_plane.rs:150, 158-165",
       "unit": "s",
       "value": 120
     },
@@ -251,7 +251,7 @@
       "env": "NOETL_WORKER_DRAIN_TIMEOUT_SECS",
       "label": "DEFAULT",
       "note": "on SIGTERM a worker finishes in-flight commands within this budget",
-      "source": "noetl/worker@v7.0.4 src/worker.rs:1190",
+      "source": "noetl/worker@v7.0.5 src/worker.rs:1192",
       "unit": "s",
       "value": 150
     },
@@ -361,27 +361,27 @@
     "events": [
       {
         "fields": "result.context: status, duration_ms, error, exit_code, child_execution_id; an agent step's result data carries usage {input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}, turns, model, stop_reason",
-        "source": "noetl/worker@v7.0.4 src/executor/command.rs:1109-1113, 1129-1150; noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/result.rs:62-135, src/tools/agent.rs:838-851",
+        "source": "noetl/worker@v7.0.5 src/executor/command.rs:1112-1116, 1132-1153; noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/result.rs:62-135, src/tools/agent.rs:838-851",
         "type": "call.done"
       },
       {
         "fields": "created_at on each event: the difference is the step's wall clock including slot wait after claim",
-        "source": "noetl/worker@v7.0.4 src/executor/command.rs:552-563, 1406-1434",
+        "source": "noetl/worker@v7.0.5 src/executor/command.rs:552-563, 1409-1437",
         "type": "command.started / command.completed / command.failed"
       },
       {
         "fields": "turn, outcome (tool_calls | final), tool_calls [{id, name}]",
-        "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:245-273",
+        "source": "noetl/worker@v7.0.5 src/executor/agent_host.rs:245-273",
         "type": "agent.turn"
       },
       {
         "fields": "turn, tool_use_id, tool, binding, playbook, child_execution_id, is_error, duration_ms, input and result previews (2 KiB)",
-        "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:326-340",
+        "source": "noetl/worker@v7.0.5 src/executor/agent_host.rs:326-340",
         "type": "agent.tool_call"
       },
       {
         "fields": "turns, tool_calls, child_execution_ids, duration_ms; or refused: tool_call_budget",
-        "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:250-259, 278-281",
+        "source": "noetl/worker@v7.0.5 src/executor/agent_host.rs:250-259, 278-281",
         "type": "agent.final"
       }
     ],
@@ -461,7 +461,7 @@
         "type": "gauge"
       }
     ],
-    "worker_prometheus_source": "noetl/worker@v7.0.4 src/metrics.rs, served on WORKER_METRICS_BIND, else 0.0.0.0:$PORT, else 0.0.0.0:9090"
+    "worker_prometheus_source": "noetl/worker@v7.0.5 src/metrics.rs, served on WORKER_METRICS_BIND, else 0.0.0.0:$PORT, else 0.0.0.0:9090"
   },
   "model_version": 2,
   "not_yet_measured": [
@@ -568,7 +568,7 @@
         "other_limits": [
           {
             "label": "DEFAULT",
-            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/python.rs:23",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/python.rs:23",
             "unit": "s",
             "value": 30,
             "what": "remote script-source loader"
@@ -577,7 +577,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none unless the step sets timeout_seconds",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/python.rs:675-707, 809-812",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/python.rs:675-707, 809-812",
           "value": null
         }
       },
@@ -591,7 +591,7 @@
           {
             "label": "DEFAULT",
             "meaning": "none: the body is read in full",
-            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/http.rs:250-260",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/http.rs:250-260",
             "value": null,
             "what": "response body cap"
           }
@@ -599,7 +599,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "client default; per-request timeout_seconds overrides it",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/http.rs:81, 168-169, 233-234",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/http.rs:81, 168-169, 233-234",
           "unit": "s",
           "value": 30
         }
@@ -612,7 +612,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none set by the tool",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/postgres.rs:202-224",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/postgres.rs:202-224",
           "value": null
         }
       },
@@ -628,7 +628,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/duckdb.rs:360",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/duckdb.rs:360",
           "value": null
         }
       },
@@ -640,7 +640,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none, and no operation limits are set",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/rhai.rs:45, 66-71",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/rhai.rs:45, 66-71",
           "value": null
         }
       },
@@ -662,23 +662,23 @@
           {
             "env": "NOETL_WASM_FUEL",
             "label": "DEFAULT",
-            "source": "noetl/worker@v7.0.4 src/plugin.rs:41, 131",
+            "source": "noetl/worker@v7.0.5 src/plugin.rs:41, 131",
             "unit": "fuel units",
             "value": 10000000000
           },
           {
             "env": "NOETL_WASM_MAX_MEMORY_MB",
             "label": "DEFAULT",
-            "source": "noetl/worker@v7.0.4 src/plugin.rs:47, 138-143",
+            "source": "noetl/worker@v7.0.5 src/plugin.rs:47, 138-143",
             "unit": "MiB linear memory",
             "value": 1024
           }
         ],
-        "serialization_source": "noetl/worker@v7.0.4 src/executor/command.rs:163, 2595-2596, src/plugin.rs:1352-1375",
+        "serialization_source": "noetl/worker@v7.0.5 src/executor/command.rs:163, 2614-2615, src/plugin.rs:1369-1392",
         "timeout": {
           "env": "NOETL_WASM_TIMEOUT_MS",
           "label": "DEFAULT",
-          "source": "noetl/worker@v7.0.4 src/plugin.rs:44, 132-137",
+          "source": "noetl/worker@v7.0.5 src/plugin.rs:44, 132-137",
           "unit": "ms",
           "value": 30000
         }
@@ -692,7 +692,7 @@
           "env": "NOETL_MCP_REQUEST_TIMEOUT_SECONDS",
           "label": "DEFAULT",
           "meaning": "used when the step sets no timeout; clamped to NOETL_WORKER_COMMAND_TIMEOUT_SECONDS (default 180 s, read only here)",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/mcp.rs:78-82, 782-810",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/mcp.rs:78-82, 782-810",
           "unit": "s",
           "value": 60
         }
@@ -719,20 +719,20 @@
         "other_limits": [
           {
             "label": "DEFAULT",
-            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/agent.rs:79-81, 165-166, 697-700",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/agent.rs:79-81, 165-166, 697-700",
             "value": 8,
             "what": "max_turns"
           },
           {
             "label": "DEFAULT",
-            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/agent.rs:83-85, 167-168, 727-733, 1000-1008",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/agent.rs:83-85, 167-168, 727-733, 1000-1008",
             "value": 4096,
             "what": "max_tokens per model call"
           },
           {
             "label": "DEFAULT",
             "meaning": "clamped 1-600",
-            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/agent.rs:130-132, 464",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/agent.rs:130-132, 464",
             "unit": "s",
             "value": 60,
             "what": "mcp_servers[].timeout"
@@ -740,14 +740,14 @@
           {
             "env": "NOETL_AGENT_MAX_TOOL_CALLS",
             "label": "DEFAULT",
-            "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:50, 94-96",
+            "source": "noetl/worker@v7.0.5 src/executor/agent_host.rs:50, 94-96",
             "unit": "tool calls per agent step (hosted loop)",
             "value": 32
           },
           {
             "env": "NOETL_AGENT_TOOL_TIMEOUT_SECS",
             "label": "DEFAULT",
-            "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:51, 97",
+            "source": "noetl/worker@v7.0.5 src/executor/agent_host.rs:51, 97",
             "unit": "s per playbook-bound child",
             "value": 180
           }
@@ -755,7 +755,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "model HTTP client timeout per request (ToolConfig.timeout default)",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/agent.rs:429-433",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/agent.rs:429-433",
           "unit": "s",
           "value": 300
         }
@@ -794,7 +794,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "start request; the await wait is the step's timeout, else 180 s (return_result) / 300 s (return_step)",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/playbook.rs:46-73, 279-284, 472-475, 503-606",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/playbook.rs:46-73, 279-284, 472-475, 503-606",
           "unit": "s",
           "value": 30
         }
@@ -807,7 +807,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "job.timeout default, also the Job's activeDeadlineSeconds",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/script.rs:119-121, 514, 565-611",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/script.rs:119-121, 514, 565-611",
           "unit": "s",
           "value": 600
         }
@@ -820,7 +820,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "the Job's timeout_seconds; none by default",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/container.rs:12-21, 164",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/container.rs:12-21, 164",
           "value": null
         }
       },
@@ -832,7 +832,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "statement timeout sent in the request body; the HTTP client sets none",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/snowflake.rs:182-185, 435",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/snowflake.rs:182-185, 435",
           "unit": "s",
           "value": 60
         }
@@ -845,7 +845,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "timeout_ms default (1000 ms; Pub/Sub backend 5000 ms), cap 5000; batch default 100, cap 1000",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/source/mod.rs:59-86, 89-93, 337-339",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/source/mod.rs:59-86, 89-93, 337-339",
           "unit": "ms",
           "value": 1000
         }
@@ -859,7 +859,7 @@
           {
             "env": "NOETL_TASK_SEQUENCE_MAX_ITERATIONS",
             "label": "DEFAULT",
-            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/task_sequence.rs:295-299",
+            "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/task_sequence.rs:295-299",
             "unit": "iterations",
             "value": 1000000
           }
@@ -867,7 +867,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "per sub-task",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/task_sequence.rs:414-420, 437",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/task_sequence.rs:414-420, 437",
           "value": null
         }
       },
@@ -879,7 +879,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "none unless the step sets timeout_seconds",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/shell.rs:244-255, 355-357, 384",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/shell.rs:244-255, 355-357, 384",
           "value": null
         }
       },
@@ -891,7 +891,7 @@
         "timeout": {
           "label": "DEFAULT",
           "meaning": "HTTP client sets none; chunk_size default 1000 rows",
-          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/tools/transfer.rs:1557-1559, 1622-1627; src/http_client.rs:35-38",
+          "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/tools/transfer.rs:1557-1559, 1622-1627; src/http_client.rs:35-38",
           "value": null
         }
       },
@@ -905,7 +905,7 @@
     "kinds_note": "Profiled: the kinds whose execution was read in the worker and tools code. Also accepted by the parser and not profiled here: artifact, nats, workbook (see the tool-kind manifest); nothing is measured for them. Retired kinds (no worker executes them) are not profiled; the manifest lists them with their replacements.",
     "no_global_timeout": {
       "label": "DEFAULT",
-      "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/registry.rs:207-246",
+      "source": "noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.5) src/registry.rs:207-246",
       "text": "The worker sets no wall-clock timeout per command. A step is bounded only by its own tool's timeout; kinds listed with timeout none can hold a slot indefinitely unless the step sets one."
     },
     "retry_config_inert": {
@@ -915,7 +915,7 @@
     },
     "slot_rule": {
       "label": "DEFAULT",
-      "source": "noetl/worker@v7.0.4 src/worker.rs:750-756, 851-948 (permit moved into the spawned task)",
+      "source": "noetl/worker@v7.0.5 src/worker.rs:750-756, 851-950 (permit moved into the spawned task)",
       "text": "Every command holds one worker slot from claim until its tool returns, including case evaluation and its lifecycle event emits; a slot is released early only on a failed or refused claim. Waiting inside a tool (an awaited sub-playbook, a polled Kubernetes Job, an LLM call) keeps the slot."
     },
     "tool_retry": {
