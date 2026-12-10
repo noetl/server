@@ -99,12 +99,12 @@
     ],
     "routing": {
       "label": "DEFAULT",
-      "source": "noetl/worker@d1c9584 src/worker.rs:233-244",
+      "source": "noetl/worker@v7.0.4 src/worker.rs:233-244",
       "text": "A worker claims only its pool's subject (commands.<pool>.>); a step reaches a pool through the pool its command is published to. Orchestration of system/* drives runs on the system pool."
     },
     "slot_model": {
       "label": "DEFAULT",
-      "source": "noetl/worker@d1c9584 src/worker.rs:313, 748-754",
+      "source": "noetl/worker@v7.0.4 src/worker.rs:313, 750-756",
       "text": "A worker process has WORKER_MAX_CONCURRENT slots (a semaphore). A slot is acquired before the worker pulls a command and released when that command's tool returns. A pool's capacity is replicas x slots; commands beyond it queue on the command bus."
     }
   },
@@ -168,7 +168,7 @@
       "env": "NOETL_WASM_FUEL",
       "label": "DEFAULT",
       "note": "0 / off / none / unlimited removes the limit; an unparseable value keeps the default; a trip increments noetl_worker_plugin_limit_trips_total{limit}",
-      "source": "noetl/worker@d1c9584 src/plugin.rs:41",
+      "source": "noetl/worker@v7.0.4 src/plugin.rs:41",
       "unit": "fuel units per invocation",
       "value": 10000000000
     },
@@ -176,14 +176,14 @@
       "env": "NOETL_WASM_TIMEOUT_MS",
       "label": "DEFAULT",
       "note": "10 ms deadline granularity",
-      "source": "noetl/worker@d1c9584 src/plugin.rs:44",
+      "source": "noetl/worker@v7.0.4 src/plugin.rs:44",
       "unit": "ms wall clock per invocation",
       "value": 30000
     },
     {
       "env": "NOETL_WASM_MAX_MEMORY_MB",
       "label": "DEFAULT",
-      "source": "noetl/worker@d1c9584 src/plugin.rs:47",
+      "source": "noetl/worker@v7.0.4 src/plugin.rs:47",
       "unit": "MiB linear memory",
       "value": 1024
     },
@@ -191,21 +191,21 @@
       "env": "NOETL_AGENT_MAX_TOOL_CALLS",
       "label": "DEFAULT",
       "note": "positive integers only; the model cannot raise it; exceeding it ends the step with agent.final refused: tool_call_budget",
-      "source": "noetl/worker@d1c9584 src/executor/agent_host.rs:50",
+      "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:50",
       "unit": "tool calls per agent step",
       "value": 32
     },
     {
       "env": "NOETL_AGENT_TOOL_TIMEOUT_SECS",
       "label": "DEFAULT",
-      "source": "noetl/worker@d1c9584 src/executor/agent_host.rs:51",
+      "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:51",
       "unit": "s per playbook-bound child",
       "value": 180
     },
     {
       "env": "WORKER_MAX_CONCURRENT",
       "label": "DEFAULT",
-      "source": "noetl/worker@d1c9584 src/config.rs:115-118",
+      "source": "noetl/worker@v7.0.4 src/config.rs:115-118",
       "unit": "slots per worker process",
       "value": 4
     },
@@ -213,7 +213,7 @@
       "env": "NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES",
       "label": "DEFAULT",
       "note": "a step result above it is spilled to the result store and replaced by a reference: a downstream read then costs a fetch",
-      "source": "noetl/worker@d1c9584 src/executor/command.rs:1843, 1857-1865",
+      "source": "noetl/worker@v7.0.4 src/executor/command.rs:2023, 2037-2045",
       "unit": "bytes",
       "value": 102400
     },
@@ -243,7 +243,7 @@
       "env": "NOETL_EVENT_EMIT_OUTAGE_BUDGET_SECS",
       "label": "DEFAULT",
       "note": "extra retry window for event emits during a server outage; the slot stays held",
-      "source": "noetl/worker@d1c9584 src/client/control_plane.rs:125, 133-140",
+      "source": "noetl/worker@v7.0.4 src/client/control_plane.rs:150, 158-165",
       "unit": "s",
       "value": 120
     },
@@ -251,7 +251,7 @@
       "env": "NOETL_WORKER_DRAIN_TIMEOUT_SECS",
       "label": "DEFAULT",
       "note": "on SIGTERM a worker finishes in-flight commands within this budget",
-      "source": "noetl/worker@d1c9584 src/worker.rs:1139",
+      "source": "noetl/worker@v7.0.4 src/worker.rs:1190",
       "unit": "s",
       "value": 150
     },
@@ -361,27 +361,27 @@
     "events": [
       {
         "fields": "result.context: status, duration_ms, error, exit_code, child_execution_id; an agent step's result data carries usage {input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens}, turns, model, stop_reason",
-        "source": "noetl/worker@d1c9584 src/executor/command.rs:1097-1110; noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/result.rs:62-135, src/tools/agent.rs:838-851",
+        "source": "noetl/worker@v7.0.4 src/executor/command.rs:1109-1113, 1129-1150; noetl/tools@v6.1.3 (pinned by noetl/worker v7.0.4) src/result.rs:62-135, src/tools/agent.rs:838-851",
         "type": "call.done"
       },
       {
         "fields": "created_at on each event: the difference is the step's wall clock including slot wait after claim",
-        "source": "noetl/worker@d1c9584 src/executor/command.rs:545-557, 1352-1361",
+        "source": "noetl/worker@v7.0.4 src/executor/command.rs:552-563, 1406-1434",
         "type": "command.started / command.completed / command.failed"
       },
       {
         "fields": "turn, outcome (tool_calls | final), tool_calls [{id, name}]",
-        "source": "noetl/worker@d1c9584 src/executor/agent_host.rs:226-254",
+        "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:245-273",
         "type": "agent.turn"
       },
       {
         "fields": "turn, tool_use_id, tool, binding, playbook, child_execution_id, is_error, duration_ms, input and result previews (2 KiB)",
-        "source": "noetl/worker@d1c9584 src/executor/agent_host.rs:307-321",
+        "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:326-340",
         "type": "agent.tool_call"
       },
       {
         "fields": "turns, tool_calls, child_execution_ids, duration_ms; or refused: tool_call_budget",
-        "source": "noetl/worker@d1c9584 src/executor/agent_host.rs:231-240, 259-262",
+        "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:250-259, 278-281",
         "type": "agent.final"
       }
     ],
@@ -461,7 +461,7 @@
         "type": "gauge"
       }
     ],
-    "worker_prometheus_source": "noetl/worker@d1c9584 src/metrics.rs, served on WORKER_METRICS_BIND, else 0.0.0.0:$PORT, else 0.0.0.0:9090"
+    "worker_prometheus_source": "noetl/worker@v7.0.4 src/metrics.rs, served on WORKER_METRICS_BIND, else 0.0.0.0:$PORT, else 0.0.0.0:9090"
   },
   "model_version": 2,
   "not_yet_measured": [
@@ -662,23 +662,23 @@
           {
             "env": "NOETL_WASM_FUEL",
             "label": "DEFAULT",
-            "source": "noetl/worker@d1c9584 src/plugin.rs:41, 131",
+            "source": "noetl/worker@v7.0.4 src/plugin.rs:41, 131",
             "unit": "fuel units",
             "value": 10000000000
           },
           {
             "env": "NOETL_WASM_MAX_MEMORY_MB",
             "label": "DEFAULT",
-            "source": "noetl/worker@d1c9584 src/plugin.rs:47, 138-143",
+            "source": "noetl/worker@v7.0.4 src/plugin.rs:47, 138-143",
             "unit": "MiB linear memory",
             "value": 1024
           }
         ],
-        "serialization_source": "noetl/worker@d1c9584 src/executor/command.rs:163, 2415",
+        "serialization_source": "noetl/worker@v7.0.4 src/executor/command.rs:163, 2595-2596, src/plugin.rs:1352-1375",
         "timeout": {
           "env": "NOETL_WASM_TIMEOUT_MS",
           "label": "DEFAULT",
-          "source": "noetl/worker@d1c9584 src/plugin.rs:44, 132-137",
+          "source": "noetl/worker@v7.0.4 src/plugin.rs:44, 132-137",
           "unit": "ms",
           "value": 30000
         }
@@ -740,14 +740,14 @@
           {
             "env": "NOETL_AGENT_MAX_TOOL_CALLS",
             "label": "DEFAULT",
-            "source": "noetl/worker@d1c9584 src/executor/agent_host.rs:50, 94-96",
+            "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:50, 94-96",
             "unit": "tool calls per agent step (hosted loop)",
             "value": 32
           },
           {
             "env": "NOETL_AGENT_TOOL_TIMEOUT_SECS",
             "label": "DEFAULT",
-            "source": "noetl/worker@d1c9584 src/executor/agent_host.rs:51, 97",
+            "source": "noetl/worker@v7.0.4 src/executor/agent_host.rs:51, 97",
             "unit": "s per playbook-bound child",
             "value": 180
           }
@@ -915,7 +915,7 @@
     },
     "slot_rule": {
       "label": "DEFAULT",
-      "source": "noetl/worker@d1c9584 src/worker.rs:748-754, 848-897 (permit moved into the spawned task)",
+      "source": "noetl/worker@v7.0.4 src/worker.rs:750-756, 851-948 (permit moved into the spawned task)",
       "text": "Every command holds one worker slot from claim until its tool returns, including case evaluation and its lifecycle event emits; a slot is released early only on a failed or refused claim. Waiting inside a tool (an awaited sub-playbook, a polled Kubernetes Job, an LLM call) keeps the slot."
     },
     "tool_retry": {
