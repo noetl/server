@@ -512,8 +512,10 @@ fn run_rhai(step: &str, kind: &str, config: &Value, ctx: &HashMap<String, Value>
 /// read the way it reads it: `serde_json::from_value` of the whole config, so a
 /// non-string arg fails here exactly as it fails on a worker
 /// (`Invalid rhai config: invalid type: integer `0`, expected a string`). A
-/// looped rhai step hits that: the drive puts the iterator item, `_index` and
-/// `_total` (numbers) into `config.args`.
+/// looped rhai step does not hit that: orchestrate-core's
+/// `build_iteration_command` leaves a rhai command's authored `args` as they
+/// are (no iterator item, `_index` or `_total`); those reach the script as
+/// typed scope variables from the command context (`rhai_scope_vars`).
 #[derive(serde::Deserialize)]
 struct RhaiConfig {
     code: String,

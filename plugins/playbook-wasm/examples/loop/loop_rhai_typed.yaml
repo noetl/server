@@ -1,0 +1,24 @@
+# A rhai step under `loop:` over 6 items, one per JSON type except float
+# (integer, string, object, array, bool, null). The item, `_index` and `_total`
+# reach the script as typed rhai scope variables from the command context (not
+# `config.args`, which the worker's rhai tool reads as strings only), so each
+# item keeps its type on the worker and in the compiled module alike
+# (tests/rhai_parity.rs, looped_rhai_items_of_every_type_match_the_worker,
+# which lists these 6 items and their rhai types: keep the two in sync).
+# No float on purpose: rendering the loop collection `{{ workload.items }}`
+# stringifies floats (2.5 -> "2.5"), a separate pre-existing behaviour.
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: loop_rhai_typed, path: compiled/loop/loop_rhai_typed }
+workload:
+  items: [42, "Weed", { city: "Dunsmuir", elev: 2289 }, [1, "two", null], true, null]
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: [ { step: echo } ]
+  - step: echo
+    loop: { in: "{{ workload.items }}", iterator: item }
+    tool:
+      kind: rhai
+      code: |
+        #{ item: item, iter_item: iter.item, rhai_type: type_of(item), index: _index, total: _total }
