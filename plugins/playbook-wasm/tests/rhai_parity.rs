@@ -92,38 +92,104 @@ fn worker_execute(t: &Trace) -> Result<noetl_tools::ToolResult, noetl_tools::Too
         .block_on(tool.execute(&config, &ctx))
 }
 
-/// A rhai step under `loop:`. The drive puts the iterator item, `_index` and
-/// `_total` into the command's `config.args`; `_index`/`_total` are numbers,
-/// and the worker's rhai tool takes `args` as `HashMap<String, String>`, so
-/// the worker refuses the first iteration with `Invalid rhai config`. The
-/// compiled module must fail it the same way (it used to stringify the args
-/// and succeed). Pinned on both sides: if either changes, this fails.
-#[test]
-fn a_looped_rhai_step_fails_like_the_worker() {
-    let (pb, d) = compiled(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/loop/loop_rhai.yaml"));
+/// Drive a looped rhai playbook to completion and check every rhai command it
+/// ran against the worker's real entry point ([`worker_execute`]), byte for
+/// byte, per iteration. Returns the rhai commands, in execution order.
+fn looped_rhai_matches_the_worker(path: &str) -> Vec<Trace> {
+    let (pb, d) = compiled(path);
     let mut trace = Vec::new();
-    let module = drive_trace_into(&pb, &d, &json!({}), &mut trace);
-    let rhai: Vec<&Trace> = trace.iter().filter(|t| t.kind == "rhai").collect();
-    // Exactly the commands both sides were handed. The drive stops at the
-    // first failure, so this is iteration 0.
-    assert_eq!(rhai.len(), 1, "{trace:#?}");
-    let t = rhai[0];
-    assert_eq!(t.step, "greet");
-    assert_eq!(
-        t.config["args"],
-        json!({"_index": 0, "_total": 3, "city": "Mount Shasta", "greeting": "hello"}),
-        "what a looped rhai step's args are"
-    );
-    let module_err = module.expect_err("the module must fail a looped rhai step, as the worker does");
-    match worker_execute(t) {
-        Err(noetl_tools::ToolError::Configuration(msg)) => {
-            assert!(msg.starts_with("Invalid rhai config: "), "{msg}");
-            assert!(msg.contains("expected a string"), "{msg}");
-            assert_eq!(module_err, format!("step 'greet': {msg}"), "same error text on both sides");
-            eprintln!("looped rhai step, worker and module: {msg}");
-        }
-        other => panic!("worker: expected ToolError::Configuration, got {other:?}"),
+    let out = drive_trace_into(&pb, &d, &json!({}), &mut trace)
+        .unwrap_or_else(|e| panic!("the module must run a looped rhai step: {e}\n{trace:#?}"));
+    assert_eq!(out.status, "COMPLETED", "{out:?}");
+    let rhai: Vec<Trace> = trace.into_iter().filter(|t| t.kind == "rhai").collect();
+    for (i, t) in rhai.iter().enumerate() {
+        let mine = t
+            .result
+            .as_ref()
+            .unwrap_or_else(|| panic!("rhai command {i} (step {}) has no result", t.step));
+        let worker = worker_execute(t)
+            .unwrap_or_else(|e| panic!("worker, rhai command {i} (step {}): {e:?}", t.step))
+            .data
+            .unwrap_or_else(|| panic!("worker, rhai command {i} (step {}): no data", t.step));
+        assert_eq!(
+            serde_json::to_vec(&worker).unwrap(),
+            serde_json::to_vec(mine).unwrap(),
+            "rhai command {i}, step {}",
+            t.step
+        );
     }
+    rhai
+}
+
+/// A rhai step under `loop:`. The iterator item, `_index` and `_total` reach
+/// the script through the command context (typed rhai scope variables), not
+/// `config.args`: orchestrate-core's `build_iteration_command` does not inject
+/// them into a rhai command's args, because the worker's rhai tool reads
+/// `args` as `HashMap<String, String>` and refused the numbers (`Invalid rhai
+/// config`). So the loop runs on both sides, the authored args arrive
+/// untouched, and the worker and the module agree on every iteration.
+#[test]
+fn a_looped_rhai_step_matches_the_worker() {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/loop/loop_rhai.yaml");
+    let rhai = looped_rhai_matches_the_worker(p);
+    assert_eq!(rhai.len(), 3, "{rhai:#?}");
+    let cities = ["Mount Shasta", "Weed", "Dunsmuir"];
+    let mut seen = Vec::new();
+    for t in &rhai {
+        assert_eq!(t.step, "greet");
+        assert_eq!(t.config["args"], json!({"greeting": "hello"}), "authored args only");
+        let r = t.result.as_ref().unwrap();
+        assert!(r["index"].is_i64(), "index must be an integer: {r}");
+        let index = r["index"].as_i64().unwrap();
+        assert_eq!(json!(index), t.context["_index"], "{r}");
+        let city = cities[index as usize];
+        assert_eq!(r["line"], json!(format!("hello {city}")), "{r}");
+        seen.push(index);
+    }
+    seen.sort();
+    assert_eq!(seen, vec![0, 1, 2]);
+    // The plain `RhaiTool::execute_script` path agrees too.
+    assert_eq!(assert_parity(p, json!({})), 3);
+}
+
+/// Loop items of every JSON type except float (6 items: integer, string,
+/// object, array, bool, null) reach the rhai scope with their own type
+/// (rhai `type_of`), identically on the worker and in the module, and with no
+/// `args` created on a rhai step that authored none.
+#[test]
+fn looped_rhai_items_of_every_type_match_the_worker() {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/loop/loop_rhai_typed.yaml");
+    // Must match the playbook's `workload.items` (6 items). Floats are not
+    // covered here on purpose: rendering the loop collection
+    // `{{ workload.items }}` stringifies them (2.5 -> "2.5"), a separate
+    // pre-existing behaviour.
+    let items = [
+        json!(42),
+        json!("Weed"),
+        json!({"city": "Dunsmuir", "elev": 2289}),
+        json!([1, "two", null]),
+        json!(true),
+        Value::Null,
+    ];
+    let types = ["i64", "string", "map", "array", "bool", "()"];
+    let rhai = looped_rhai_matches_the_worker(p);
+    assert_eq!(rhai.len(), items.len(), "{rhai:#?}");
+    let mut seen = Vec::new();
+    for t in &rhai {
+        assert_eq!(t.step, "echo");
+        assert!(t.config.get("args").is_none(), "no args created: {}", t.config);
+        let r = t.result.as_ref().unwrap();
+        assert!(r["index"].is_i64() && r["total"].is_i64(), "{r}");
+        let i = r["index"].as_i64().unwrap() as usize;
+        assert_eq!(r["total"], json!(items.len()), "{r}");
+        assert_eq!(r["item"], items[i], "{r}");
+        assert_eq!(r["iter_item"], items[i], "{r}");
+        assert_eq!(r["rhai_type"], json!(types[i]), "{r}");
+        seen.push(i);
+    }
+    seen.sort();
+    assert_eq!(seen, (0..items.len()).collect::<Vec<_>>());
+    assert_eq!(assert_parity(p, json!({})), items.len());
 }
 
 /// Measured loop bounds for `let i = 0; while i < N { i += 1 } i` against

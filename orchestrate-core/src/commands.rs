@@ -234,7 +234,23 @@ impl CommandBuilder {
         // shell `$item`, etc.) need the literal binding.  Safe for
         // tools without an `args` convention — the field just goes
         // unused.
-        if let Some(serde_json::Value::Object(cfg)) = tool_command.config.as_mut() {
+        //
+        // Except `rhai`: the worker's rhai tool deserializes its config
+        // as `RhaiConfig { args: HashMap<String, String> }`, so a number
+        // (`_index`, `_total`, a numeric item) or any non-string item in
+        // `args` makes every looped rhai step fail with `Invalid rhai
+        // config: invalid type: integer `0`, expected a string`. Rhai does
+        // not need the injection: the worker (and the compiled module,
+        // plugins/playbook-wasm) already puts every `Command.context`
+        // variable into the rhai scope as a typed value, and the item,
+        // `_index`, `_total` and `iter.*` are in that context above (as
+        // native JSON, so `_index` is an integer in the script). So for
+        // rhai the authored `args` are left exactly as written, and no
+        // empty `args` object is created when none was authored.
+        let inject_iter_args = tool_command.kind != "rhai";
+        if let Some(serde_json::Value::Object(cfg)) =
+            tool_command.config.as_mut().filter(|_| inject_iter_args)
+        {
             let args_entry = cfg
                 .entry("args".to_string())
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -728,6 +744,154 @@ mod tests {
         assert_eq!(args.get("item"), Some(&serde_json::json!("test_value")));
         assert_eq!(args.get("_index"), Some(&serde_json::json!(2)));
         assert_eq!(args.get("_total"), Some(&serde_json::json!(5)));
+    }
+
+    /// A looped `rhai` step, with or without authored `args`.
+    fn make_rhai_loop_step(args: Option<serde_json::Value>) -> Step {
+        Step {
+            step: "greet".to_string(),
+            desc: None,
+            spec: None,
+            when: None,
+            args: None,
+            vars: None,
+            set_vars: None,
+            r#loop: None,
+            tool: ToolDefinition::Single(Box::new(ToolSpec {
+                kind: ToolKind::Rhai,
+                auth: None,
+                libs: None,
+                args,
+                code: Some("#{ item: item, index: _index }".to_string()),
+                url: None,
+                method: None,
+                query: None,
+                command: None,
+                connection: None,
+                params: None,
+                headers: None,
+                eval: None,
+                output_select: None,
+                extra: HashMap::new(),
+            })),
+            next: None,
+        }
+    }
+
+    fn rhai_iterator(item: serde_json::Value) -> IteratorMetadata {
+        IteratorMetadata {
+            parent_execution_id: 100,
+            iterator_step: "greet".to_string(),
+            index: 1,
+            total: 3,
+            item,
+            item_var: "item".to_string(),
+        }
+    }
+
+    /// The worker's rhai tool reads `args` as `HashMap<String, String>`, so a
+    /// looped rhai command must not get the iterator item, `_index` or
+    /// `_total` injected into `config.args` (numbers there fail the worker's
+    /// config parse). The authored args stay exactly as written.
+    #[test]
+    fn test_build_iteration_command_rhai_leaves_authored_args_untouched() {
+        let builder = CommandBuilder::new();
+        let step = make_rhai_loop_step(Some(serde_json::json!({"greeting": "hello"})));
+        let command = builder
+            .build_iteration_command(
+                1,
+                2,
+                3,
+                4,
+                &step,
+                &HashMap::new(),
+                rhai_iterator(serde_json::json!("Weed")),
+            )
+            .unwrap();
+
+        assert_eq!(command.tool.kind, "rhai");
+        let cfg = command.tool.config.as_ref().expect("tool config present");
+        assert_eq!(
+            cfg.get("args"),
+            Some(&serde_json::json!({"greeting": "hello"})),
+            "authored rhai args must not gain item/_index/_total"
+        );
+        let args = cfg["args"].as_object().unwrap();
+        for k in ["item", "_index", "_total"] {
+            assert!(!args.contains_key(k), "rhai args must not carry {k}");
+        }
+    }
+
+    /// No authored args on a looped rhai step: no `args` key is created.
+    #[test]
+    fn test_build_iteration_command_rhai_creates_no_args() {
+        let builder = CommandBuilder::new();
+        let step = make_rhai_loop_step(None);
+        let command = builder
+            .build_iteration_command(
+                1,
+                2,
+                3,
+                4,
+                &step,
+                &HashMap::new(),
+                rhai_iterator(serde_json::json!(7)),
+            )
+            .unwrap();
+        let cfg = command.tool.config.as_ref().expect("tool config present");
+        assert!(
+            cfg.get("args").is_none(),
+            "no args object may be created for rhai: {cfg}"
+        );
+        assert!(cfg.get("code").is_some());
+    }
+
+    /// The rhai scope gets the iteration variables from `Command.context`:
+    /// flat and under `iter`, as native JSON (an integer `_index`, the item
+    /// with its own type), for every item type.
+    #[test]
+    fn test_build_iteration_command_rhai_context_keeps_typed_values() {
+        let builder = CommandBuilder::new();
+        let items = [
+            serde_json::json!(42),
+            serde_json::json!(2.5),
+            serde_json::json!("Dunsmuir"),
+            serde_json::json!({"city": "Weed", "elev": 3466}),
+            serde_json::json!([1, "two", null]),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+        ];
+        for item in items {
+            for args in [None, Some(serde_json::json!({"greeting": "hello"}))] {
+                let step = make_rhai_loop_step(args.clone());
+                let command = builder
+                    .build_iteration_command(
+                        1,
+                        2,
+                        3,
+                        4,
+                        &step,
+                        &HashMap::new(),
+                        rhai_iterator(item.clone()),
+                    )
+                    .unwrap();
+                let cfg = command.tool.config.as_ref().unwrap();
+                assert_eq!(cfg.get("args"), args.as_ref(), "item {item}");
+
+                let ctx = command.context.as_ref().expect("iteration context");
+                assert_eq!(ctx.get("item"), Some(&item), "item {item}");
+                assert_eq!(ctx.get("_index"), Some(&serde_json::json!(1)));
+                assert!(ctx["_index"].is_i64(), "_index stays an integer");
+                assert_eq!(ctx.get("_total"), Some(&serde_json::json!(3)));
+                assert!(ctx["_total"].is_i64(), "_total stays an integer");
+                assert_eq!(
+                    ctx.get("iter"),
+                    Some(&serde_json::json!({"item": item, "_index": 1, "_total": 3})),
+                    "item {item}"
+                );
+                assert_eq!(command.iterator.as_ref().unwrap().index, 1);
+            }
+        }
     }
 
     #[test]
