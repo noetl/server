@@ -5,17 +5,47 @@ with the result each one produces. It is Phase 0 of the plan for
 noetl/server#623 (mixed-template guards are always truthy; plain strings are
 coerced, e.g. `"02134"` becomes `2134`).
 
-Phase 0 changes no behaviour. The `today` rows pin what the server renderer
-(`noetl-orchestrate-core`, `template::TemplateRenderer`) does now, including the
-surprising cases, so a later strict mode and the CLI executor can be checked
-against the same table.
+The `today` rows pin what the server renderer (`noetl-orchestrate-core`,
+`template::TemplateRenderer`) does by default, including the surprising cases.
+The `strict` rows pin the opt-in strict typing added in Phase 1 (core 0.3.7).
 
 Consumers:
 
-- **Server**: `tests/template_parity.rs` checks the table shape and asserts
-  every `today` row against the core renderer.
+- **Server**: `tests/template_parity.rs` checks the table shape, asserts every
+  `today` row against the default renderer (`TemplateRenderer::new()`) and every
+  `strict` row against the strict renderer
+  (`TemplateRenderer::with_strict_types(true)`).
 - **CLI** (`noetl/cli` executor, follow-up PR): should load the same table and
-  assert the same `today` rows against its own renderer and guard evaluator.
+  assert the same rows against its own renderer and guard evaluator.
+
+## Phase 1 (core 0.3.7): what changed and what did not
+
+Default behaviour is unchanged: every `today` row still holds.
+
+- **Strict typing, opt-in.** The server reads `NOETL_TEMPLATE_STRICT_TYPES`
+  once at startup (house vocabulary `1|true|yes|on`, default off) and passes it
+  to the drive (in-process orchestrator, start-step dispatch, and the
+  `system/orchestrate` plug-in input as `template_strict_types`). With it on,
+  the leaves of tool configs, HTTP headers / params / body and `set:` are typed
+  only when the whole leaf is one `{{ ... }}` expression (`"{{ n }}"` with
+  `n: 3` is the number 3). Plain and mixed leaves stay strings: `"02134"`,
+  `"True"`, `""` and `"id-{{ n }}"` are sent as written.
+- **Not affected by the flag:** loop `in:` (rendered with `render_to_value`,
+  always typed, so `in: "[1,2,3]"` stays a list) and `when:` guard evaluation.
+- **Known residual:** typing reads the rendered text, so `"{{ zip }}"` where
+  `zip` is the string `"02134"` still becomes 2134 in strict mode (row
+  `strict-render-exact-token-numeric-string`).
+- **Mixed guards** (`"{{ a }} == 'false'"`, `"{{ a }} and x"`,
+  `"prefix {{ false }}"`): the parser reports a `mixed_template_guard` warning
+  (step `when`, router-arc `when`, list `next[].when`; `/api/dsl/validate` and
+  other warning consumers show it). The runtime still evaluates them as before
+  (truthy text) in both modes; strict consumers such as the CLI's `--strict`
+  refuse them at admission. Write `"{{ a == 'false' }}"` or `"a == 'false'"`.
+  The detector is `template::is_mixed_template_guard`.
+- **Not reached by the flag yet:** templates the worker re-renders itself
+  (deferred `keychain.*` leaves, unresolved pipeline sub-task fields), and the
+  worker-built `OrchestrateInput` of the stateless off-server drive until the
+  worker forwards `template_strict_types`.
 
 ## Schema (version 1)
 
@@ -55,13 +85,12 @@ How a consumer evaluates a row:
 - `today`: the current behaviour. Asserted by the server test now, and by the
   CLI once it consumes the table. A change that breaks a `today` row is a
   behaviour change and needs to be deliberate.
-- `strict`: the proposed behaviour from the noetl/server#623 plan (Phase 1: only
-  exact-token leaves such as `"{{ n }}"` are typed; plain and mixed strings stay
-  strings; mixed guards are warned about or refused). These rows depend on
-  owner decisions that are not made yet. They are checked for shape only and
-  are **skipped** by the server test, which prints the skipped ids. They will be
-  asserted once a strict mode exists. When the defaults flip (Phase 3), the
-  affected `today` rows are updated to the strict results.
+- `strict`: the behaviour with `NOETL_TEMPLATE_STRICT_TYPES` on
+  (noetl/server#623 Phase 1: only exact-token leaves such as `"{{ n }}"` are
+  typed; plain and mixed strings stay strings; guard evaluation is unchanged,
+  mixed guards are a parse-time warning). Asserted by the server test against
+  `TemplateRenderer::with_strict_types(true)`. When the defaults flip (Phase 3),
+  the affected `today` rows are updated to the strict results.
 
 Any other mode value fails the shape check. A `strict` row may describe the same
 input as a `today` row with a different `expected`; ids stay unique (the
@@ -70,6 +99,7 @@ convention is a `strict-` prefix).
 ## Adding a row
 
 1. Pick a new unique `id`.
-2. For a `today` row, write down what the server does now, not what it should do.
+2. For a `today` row, write down what the server does now, not what it should do;
+   for a `strict` row, what it does with `NOETL_TEMPLATE_STRICT_TYPES` on.
    Run `cargo test --test template_parity` to confirm.
 3. Put the reason in `note`, with the issue reference if there is one.

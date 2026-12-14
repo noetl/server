@@ -27,7 +27,9 @@
 //!    but no runtime reads (step `vars`, router-arc `args`, list-form
 //!    `next[].set`, top-level `vars`, `step.spec.timeout`/`on_error`,
 //!    `loop.spec.max_in_flight`, the advisory `loop.spec.frame` fields,
-//!    `workbook[].sink`, `tool.eval`). Warnings never fail a parse.
+//!    `workbook[].sink`, `tool.eval`), and for `when:` guards that mix `{{ }}`
+//!    tokens with other text (`mixed_template_guard`: step `when`, router-arc
+//!    `when`, list `next[].when`). Warnings never fail a parse.
 //!    Unknown keys only warn, with two exceptions that are hard parse errors
 //!    and get no `unknown_key` warning (the parse error is the only verdict):
 //!    (a) inside `next`, a complex or custom-tagged key directly on a list
@@ -119,7 +121,8 @@ impl ParseOptions {
 /// A non-fatal finding: the playbook parses, but something in it has no effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ParseWarning {
-    /// Stable rule id: [`RULE_UNKNOWN_KEY`] or [`RULE_IGNORED_FIELD`].
+    /// Stable rule id: [`RULE_UNKNOWN_KEY`], [`RULE_IGNORED_FIELD`] or
+    /// [`RULE_MIXED_TEMPLATE_GUARD`].
     pub rule: &'static str,
     /// Human-readable explanation, including what to write instead when known.
     pub message: String,
@@ -134,6 +137,14 @@ pub struct ParseWarning {
 pub const RULE_UNKNOWN_KEY: &str = "unknown_key";
 /// A key the grammar accepts but the engine does not act on.
 pub const RULE_IGNORED_FIELD: &str = "ignored_field";
+/// A `when:` guard (step, router arc or list `next[]` entry) that mixes
+/// `{{ }}` tokens with other text, e.g. `"{{ a }} == 'false'"`. The runtime
+/// renders it and tests the rendered text for truthiness, so it almost always
+/// fires (noetl/server#623). Detected by
+/// [`crate::template::is_mixed_template_guard`]. A deprecation warning: the
+/// server still runs such a guard unchanged; strict consumers (the CLI's
+/// `--strict`) refuse it.
+pub const RULE_MIXED_TEMPLATE_GUARD: &str = "mixed_template_guard";
 
 /// A successfully parsed playbook plus its warnings.
 #[derive(Debug, Clone)]
@@ -954,6 +965,12 @@ pub fn playbook_warnings(value: &serde_yaml::Value) -> Vec<ParseWarning> {
                     format!("{path}.vars"),
                 );
             }
+            w.mixed_guard(
+                field(step, "when"),
+                name.as_deref(),
+                &label,
+                format!("{path}.when"),
+            );
             if let Some(spec) = field(step, "spec").and_then(|v| v.as_mapping()) {
                 w.unknown_keys(
                     spec,
@@ -1081,6 +1098,36 @@ impl Warnings {
         self.push(
             RULE_IGNORED_FIELD,
             format!("{at}'{what}' is parsed but ignored: {why}"),
+            step,
+            path,
+        );
+    }
+
+    /// `mixed_template_guard` when `when` is a string guard that mixes `{{ }}`
+    /// tokens with other text ([`crate::template::is_mixed_template_guard`]).
+    /// A non-string `when` is the decoder's business, not this rule's.
+    fn mixed_guard(
+        &mut self,
+        when: Option<&serde_yaml::Value>,
+        step: Option<&str>,
+        label: &str,
+        path: String,
+    ) {
+        let Some(guard) = when.and_then(|v| v.as_str()) else {
+            return;
+        };
+        if !crate::template::is_mixed_template_guard(guard) {
+            return;
+        }
+        self.push(
+            RULE_MIXED_TEMPLATE_GUARD,
+            format!(
+                "Step '{label}': guard {path} = {guard:?} mixes template tokens with other text. \
+                 The runtime renders it and treats any non-empty text as true, so the comparison \
+                 outside the braces is never evaluated and the guard almost always fires. Write the \
+                 whole condition as one expression, e.g. \"{{{{ a == 'false' }}}}\", or without \
+                 braces, e.g. \"a == 'false'\". (noetl/server#623; a parse error in a future major.)"
+            ),
             step,
             path,
         );
@@ -1314,6 +1361,12 @@ impl Warnings {
                         let Some(am) = arc.as_mapping() else { continue };
                         let apath = format!("{path}.arcs[{j}]");
                         self.unknown_member_keys(am, ARC_KEYS, &["args"], &apath, step);
+                        self.mixed_guard(
+                            next_field(arc, "when"),
+                            step,
+                            label,
+                            format!("{apath}.when"),
+                        );
                         if next_field(arc, "args").is_some() {
                             self.push(
                                 RULE_IGNORED_FIELD,
@@ -1336,6 +1389,12 @@ impl Warnings {
                     };
                     let ipath = format!("{path}[{j}]");
                     self.unknown_member_keys(im, TARGET_KEYS, &["set"], &ipath, step);
+                    self.mixed_guard(
+                        next_field(item, "when"),
+                        step,
+                        label,
+                        format!("{ipath}.when"),
+                    );
                     if next_field(item, "set").is_some() {
                         self.push(
                             RULE_IGNORED_FIELD,
@@ -2757,6 +2816,87 @@ workflow:
         // `set` decodes as a legacy target with no place for it.
         let second = parsed.playbook.get_step("second").unwrap();
         assert!(matches!(second.next, Some(NextSpec::Targets(_))));
+    }
+
+    /// noetl/server#623: one `mixed_template_guard` playbook per guard
+    /// location, with `guard` placed at step `when`, router-arc `when` or list
+    /// `next[].when`.
+    fn mixed_guard_doc(location: &str, guard: &str) -> String {
+        let g = serde_json::to_string(guard).unwrap();
+        doc(&match location {
+            "step" => format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next: [ end ]\n  \
+                 - step: end\n    when: {g}\n    tool: {{ kind: noop }}\n"
+            ),
+            "arc" => format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next:\n      arcs:\n        \
+                 - step: end\n          when: {g}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ),
+            "list" => format!(
+                "workflow:\n  - step: start\n    tool: {{ kind: noop }}\n    next:\n      \
+                 - step: end\n        when: {g}\n  - step: end\n    tool: {{ kind: noop }}\n"
+            ),
+            other => panic!("unknown location {other}"),
+        })
+    }
+
+    fn mixed_guard_warnings(yaml: &str) -> Vec<ParseWarning> {
+        let parsed = parse_playbook_with(yaml, &ParseOptions::default())
+            .unwrap_or_else(|e| panic!("warnings never fail a parse: {e}\n{yaml}"));
+        parsed
+            .warnings
+            .into_iter()
+            .filter(|w| w.rule == RULE_MIXED_TEMPLATE_GUARD)
+            .collect()
+    }
+
+    #[test]
+    fn mixed_template_guards_warn_once_with_step_and_path() {
+        for guard in ["{{ a }} and x", "prefix {{ false }}", "{{ a }} == 'false'"] {
+            for (location, step, path) in [
+                ("step", "end", "workflow[1].when"),
+                ("arc", "start", "workflow[0].next.arcs[0].when"),
+                ("list", "start", "workflow[0].next[0].when"),
+            ] {
+                let yaml = mixed_guard_doc(location, guard);
+                let w = mixed_guard_warnings(&yaml);
+                assert_eq!(w.len(), 1, "{guard:?} at {location}: {w:?}");
+                assert_eq!(w[0].rule, "mixed_template_guard");
+                assert_eq!(w[0].step.as_deref(), Some(step), "{guard:?} at {location}");
+                assert_eq!(w[0].path, path, "{guard:?} at {location}");
+                assert!(
+                    w[0].message.contains(&format!("{guard:?}"))
+                        && w[0].message.contains("{{ a == 'false' }}"),
+                    "the message quotes the guard and the fix: {}",
+                    w[0].message
+                );
+                // The only finding: nothing else in these documents warns.
+                let all = parse_playbook_with(&yaml, &ParseOptions::default())
+                    .unwrap()
+                    .warnings;
+                assert_eq!(all, w, "{guard:?} at {location}");
+                // The execute path neither walks nor refuses (runtime unchanged).
+                assert!(parse_playbook(&yaml).is_ok(), "{guard:?} at {location}");
+            }
+        }
+    }
+
+    #[test]
+    fn whole_expression_and_bare_guards_do_not_warn() {
+        for guard in ["{{ x == 'y' }}", "n > 5"] {
+            for location in ["step", "arc", "list"] {
+                let w = mixed_guard_warnings(&mixed_guard_doc(location, guard));
+                assert!(w.is_empty(), "{guard:?} at {location}: {w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_template_guard_walk_is_skipped_without_warnings() {
+        let yaml = mixed_guard_doc("step", "{{ a }} == 'false'");
+        let parsed = parse_playbook_with(&yaml, &ParseOptions::default().without_warnings())
+            .expect("parses");
+        assert!(parsed.warnings.is_empty());
     }
 
     #[test]

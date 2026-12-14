@@ -487,6 +487,21 @@ pub struct AppConfig {
     #[serde(default)]
     pub atomic_item_context: bool,
 
+    /// **Template rendering options** (noetl/server#623). Not an envy field:
+    /// [`AppConfig::from_env`] sets `strict_types` from
+    /// `NOETL_TEMPLATE_STRICT_TYPES` through the house vocabulary
+    /// ([`crate::env_flag::TEMPLATE_STRICT_TYPES`], default off), once, at
+    /// startup. The drive (in-process, the start-step dispatch and the
+    /// `system/orchestrate` input) receives it explicitly; the renderer never
+    /// reads the environment.
+    ///
+    /// With `strict_types` on, tool-config and `set:` leaves are typed only when
+    /// the whole leaf is one `{{ ... }}` expression; plain and mixed strings
+    /// (`"02134"`, `"True"`, `""`, `"id-{{ n }}"`) stay strings. Loop `in:` is
+    /// unaffected. **Default off** — today's typing, unchanged.
+    #[serde(skip)]
+    pub template_options: noetl_orchestrate_core::template::TemplateOptions,
+
     /// **Attach the per-execution event tail to the off-server drive dispatch**
     /// (noetl/ai-meta#156).  Envy maps `NOETL_OFFSERVER_ATTACH_TAIL`.
     ///
@@ -1212,8 +1227,16 @@ impl AppConfig {
     /// Load configuration from environment variables.
     ///
     /// Environment variables are prefixed with `NOETL_`.
+    ///
+    /// Also reads `NOETL_TEMPLATE_STRICT_TYPES` (house vocabulary, default off,
+    /// an unrecognised value is off with one WARN) into
+    /// [`Self::template_options`]: the one read of that flag in the process.
     pub fn from_env() -> Result<Self, envy::Error> {
-        Self::from_vars(std::env::vars())
+        let mut config = Self::from_vars(std::env::vars())?;
+        config.template_options = config
+            .template_options
+            .with_strict_types(crate::env_flag::TEMPLATE_STRICT_TYPES.enabled());
+        Ok(config)
     }
 
     /// Load configuration from an iterator of `(name, value)` pairs.
@@ -1323,6 +1346,8 @@ impl Default for AppConfig {
             // noetl/ai-meta#115 Phase 5: full-context dispatch by default; the
             // atomic-working-item minimal-slice narrowing is opt-in (and staged).
             atomic_item_context: false,
+            // noetl/server#623: today's template typing unless the flag is on.
+            template_options: Default::default(),
             // noetl/ai-meta#156: the off-server tail-attach accelerator is off by
             // default — the ring is never populated, no dispatch carries
             // `tail_events`, prod/default behavior + memory cost are unchanged.
@@ -1423,6 +1448,27 @@ mod tests {
         let err = AppConfig::from_vars(vars(&[("NOETL_EVENT_PUBLISH_BATCH", "yes please")]))
             .expect_err("a non-bool value must not parse");
         assert!(err.to_string().contains("EVENT_PUBLISH_BATCH"), "{err}");
+    }
+
+    /// noetl/server#623: `NOETL_TEMPLATE_STRICT_TYPES` is not an envy field, so
+    /// a house-vocabulary value envy's bool parse would refuse (`yes`, `on`)
+    /// never aborts startup; only `from_env` reads it (through the `OffFlag`).
+    /// The default is off.
+    #[test]
+    fn template_strict_types_is_not_an_envy_field() {
+        assert!(!AppConfig::default().template_options.strict_types);
+        for v in ["yes", "on", "1", "bogus"] {
+            let cfg = AppConfig::from_vars(vars(&[("NOETL_TEMPLATE_STRICT_TYPES", v)]))
+                .unwrap_or_else(|e| panic!("{v}: must not be an envy parse error: {e}"));
+            assert!(
+                !cfg.template_options.strict_types,
+                "{v}: from_vars leaves it to from_env"
+            );
+        }
+        assert_eq!(
+            crate::env_flag::TEMPLATE_STRICT_TYPES.var(),
+            "NOETL_TEMPLATE_STRICT_TYPES"
+        );
     }
 
     #[test]

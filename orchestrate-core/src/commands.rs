@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreResult;
 use crate::playbook::{CursorClaim, Step, ToolCall, ToolDefinition, ToolSpec};
-use crate::template::TemplateRenderer;
+use crate::template::{TemplateOptions, TemplateRenderer};
 
 /// Command to be executed by a worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,9 +96,17 @@ impl CommandBuilder {
     /// to the minimal working-item slice (RFC noetl/ai-meta#115 Phase 5).
     /// `enabled = false` is identical to [`Self::new`].
     pub fn with_atomic_item_context(enabled: bool) -> Self {
+        Self::with_options(enabled, TemplateOptions::default())
+    }
+
+    /// Like [`Self::with_atomic_item_context`], with explicit template options
+    /// for the tool-config render (noetl/server#623: `strict_types` types only
+    /// exact-token leaves). `with_options(false, TemplateOptions::default())` is
+    /// identical to [`Self::new`].
+    pub fn with_options(atomic_item_context: bool, template: TemplateOptions) -> Self {
         Self {
-            renderer: TemplateRenderer::new(),
-            atomic_item_context: enabled,
+            renderer: TemplateRenderer::with_options(template),
+            atomic_item_context,
         }
     }
 

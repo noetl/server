@@ -20,7 +20,7 @@ use crate::state::{
     apply_set_mutations, extract_user_data, ExecutionState, StepState, WorkflowState,
     CURSOR_FRAME_LIMITS_KEY,
 };
-use crate::template::TemplateRenderer;
+use crate::template::{TemplateOptions, TemplateRenderer};
 
 /// Merge iterator metadata into the step-enter context so
 /// `state.apply_event` can stamp `iterations_expected` (and a
@@ -398,10 +398,20 @@ impl WorkflowOrchestrator {
     /// command context to the minimal working-item slice (RFC noetl/ai-meta#115
     /// Phase 5 / tenet 6).  `enabled = false` is identical to [`Self::new`].
     pub fn with_atomic_item_context(enabled: bool) -> Self {
+        Self::with_options(enabled, TemplateOptions::default())
+    }
+
+    /// Like [`Self::with_atomic_item_context`], with explicit template options
+    /// (noetl/server#623). They reach the two places that render
+    /// `render_value` leaves: the command builder (tool configs) and step/arc
+    /// `set:`. The condition evaluator is deliberately left on default options:
+    /// it renders only `when:` guards (unchanged by the options) and loop
+    /// `in:` (`render_to_value`, always typed).
+    pub fn with_options(atomic_item_context: bool, template: TemplateOptions) -> Self {
         Self {
             evaluator: ConditionEvaluator::new(),
-            command_builder: CommandBuilder::with_atomic_item_context(enabled),
-            renderer: TemplateRenderer::new(),
+            command_builder: CommandBuilder::with_options(atomic_item_context, template),
+            renderer: TemplateRenderer::with_options(template),
         }
     }
 

@@ -1854,8 +1854,11 @@ async fn generate_initial_commands(
     // Build command context by merging playbook workload (defaults) with execution payload (overrides)
     // RFC noetl/ai-meta#115 Phase 5: narrow the initial command's worker-bound
     // context to its minimal slice when the atomic-item-context flag is on.
-    let command_builder = crate::engine::commands::CommandBuilder::with_atomic_item_context(
+    // noetl/server#623: the start step's tool config is rendered with the
+    // template options read once at startup (`NOETL_TEMPLATE_STRICT_TYPES`).
+    let command_builder = crate::engine::commands::CommandBuilder::with_options(
         state.config.atomic_item_context,
+        state.config.template_options,
     );
     let mut context = HashMap::new();
 
@@ -1890,6 +1893,9 @@ async fn generate_initial_commands(
         // JSON array.  Unlike orchestrator.rs (which coerces numbers to
         // ranges and strings to splits), the initial-dispatch boundary
         // enforces strict array typing so callers pass an explicit list.
+        // Default template options on purpose (noetl/server#623): `in:` is a
+        // string in the grammar, so `in: "[1,2,3]"` must keep parsing as a list
+        // when NOETL_TEMPLATE_STRICT_TYPES is on (`render_to_value` always types).
         let renderer = crate::template::TemplateRenderer::new();
         let raw_value =
             renderer.render_to_value(loop_cfg.in_expr.as_deref().unwrap_or(""), &context)?;

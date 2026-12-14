@@ -234,6 +234,11 @@ mod spec {
         "src/handlers/ehdb_projection_mirror_queue.rs::init",
         "migrated: shape B (env_bool deleted)",
     );
+    pub const TEMPLATE_STRICT_TYPES: FlagSpec = house(
+        "NOETL_TEMPLATE_STRICT_TYPES",
+        "src/config/app.rs::AppConfig::from_env",
+        "new (noetl/server#623): exact-token-only template typing; read once at startup",
+    );
 }
 
 pub const CHAIN_ADVANCE: OffFlag = OffFlag::new(&spec::CHAIN_ADVANCE);
@@ -248,6 +253,9 @@ pub const EHDB_PROJECTION_PARITY_ENABLED: OffFlag =
     OffFlag::new(&spec::EHDB_PROJECTION_PARITY_ENABLED);
 pub const EHDB_EVENTLOG_MIRROR_ASYNC: OffFlag = OffFlag::new(&spec::EHDB_EVENTLOG_MIRROR_ASYNC);
 pub const EHDB_PROJECTION_MIRROR_ASYNC: OffFlag = OffFlag::new(&spec::EHDB_PROJECTION_MIRROR_ASYNC);
+/// `NOETL_TEMPLATE_STRICT_TYPES` (noetl/server#623): read once by
+/// `AppConfig::from_env` into `AppConfig::template_options`, never per render.
+pub const TEMPLATE_STRICT_TYPES: OffFlag = OffFlag::new(&spec::TEMPLATE_STRICT_TYPES);
 
 /// Every [`OffFlag`]; the typed-coverage guard pairs these with [`FLAGS`].
 pub const OFF_FLAGS: &[OffFlag] = &[
@@ -261,6 +269,7 @@ pub const OFF_FLAGS: &[OffFlag] = &[
     EHDB_PROJECTION_PARITY_ENABLED,
     EHDB_EVENTLOG_MIRROR_ASYNC,
     EHDB_PROJECTION_MIRROR_ASYNC,
+    TEMPLATE_STRICT_TYPES,
 ];
 
 // ---------------------------------------------------------------------------
@@ -361,6 +370,8 @@ pub const FLAGS: &[FlagSpec] = &[
     spec::EHDB_PROJECTION_MIRROR_ASYNC,
     strict("NOETL_EHDB_ARCHIVE_ENABLED", "src/services/event_archive.rs::RetentionConfig::from_env"),
     strict("NOETL_EHDB_PRUNE_ENABLED", "src/services/event_archive.rs::RetentionConfig::from_env"),
+    // ---- New house-parsed OffFlags (born on the house vocabulary) ----
+    spec::TEMPLATE_STRICT_TYPES,
     // ---- Gates: route-mounting direct reads ----
     raw("NOETL_MCP_SERVER", "src/handlers/mcp_server.rs:83", EQ_TRUE, Class::Gate, false, "mounts /mcp route"),
     raw("NOETL_AGENT_ENDPOINT", "src/handlers/agent_endpoint.rs:101", EQ_TRUE, Class::Gate, false, "mounts agent endpoint routes"),
@@ -870,7 +881,11 @@ mod guards {
         }
         let vars: BTreeSet<_> = OFF_FLAGS.iter().map(|f| f.var()).collect();
         assert_eq!(vars.len(), OFF_FLAGS.len(), "duplicate OffFlag");
-        assert_eq!(OFF_FLAGS.len(), 10, "design §2: ten OffFlag sites");
+        assert_eq!(
+            OFF_FLAGS.len(),
+            11,
+            "design §2: ten OffFlag sites, plus NOETL_TEMPLATE_STRICT_TYPES (noetl/server#623)"
+        );
     }
 
     /// Design §2: the migrated set, and nothing else, uses the house parse.
@@ -897,6 +912,8 @@ mod guards {
                 "NOETL_RESULT_TIER_GC",
                 "NOETL_RESULT_TIER_GC_SINK_GATE",
                 "NOETL_STATE_SHARD_GC",
+                // Not a migration: a new flag born house-parsed (noetl/server#623).
+                "NOETL_TEMPLATE_STRICT_TYPES",
             ]
         );
         for f in FLAGS

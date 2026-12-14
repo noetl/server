@@ -161,6 +161,7 @@ workflow:
         playbook,
         trigger_event_type: Some("command.completed".to_string()),
         atomic_item_context: false,
+        template_strict_types: false,
     }
 }
 
@@ -197,6 +198,7 @@ workflow:
         playbook,
         trigger_event_type: None,
         atomic_item_context: false,
+        template_strict_types: false,
     }
 }
 

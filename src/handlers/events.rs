@@ -3652,6 +3652,10 @@ async fn dispatch_offserver_stateless_drive(
         // (oldest→newest).  The worker applies them to its WAL index before
         // building, so a warm-index hop serves on the first build attempt.
         "tail_events": tail_events,
+        // noetl/server#623: the template typing mode read at startup, for the
+        // worker to forward onto the `OrchestrateInput` it builds (off when
+        // absent).
+        "template_strict_types": state.config.template_options.strict_types,
     });
 
     crate::handlers::execute::dispatch_orchestrate_command(
@@ -4230,6 +4234,10 @@ pub(crate) async fn trigger_orchestrator_inner(
             // server-built `run_state` fallback reads it directly; the worker
             // forwards it onto its from_events `OrchestrateInput` (Phase 5b).
             "atomic_item_context": state.config.atomic_item_context,
+            // noetl/server#623: the guest has no environment; carry the
+            // template typing mode the server read at startup. The plug-in
+            // defaults it to off when absent (older hosts).
+            "template_strict_types": state.config.template_options.strict_types,
         });
         crate::handlers::execute::dispatch_orchestrate_command(
             state,
@@ -4258,8 +4266,11 @@ pub(crate) async fn trigger_orchestrator_inner(
     // In-process drive (the `NOETL_ORCHESTRATE_PLUGIN_DRIVE=false` fallback).
     // RFC noetl/ai-meta#115 Phase 5: narrow each command's worker-bound context
     // to the minimal working-item slice when the atomic-item-context flag is on.
-    let orchestrator =
-        WorkflowOrchestrator::with_atomic_item_context(state.config.atomic_item_context);
+    // noetl/server#623: same template options as the plug-in drive gets.
+    let orchestrator = WorkflowOrchestrator::with_options(
+        state.config.atomic_item_context,
+        state.config.template_options,
+    );
     let ws = cache.state.as_mut().unwrap();
     let result = match orchestrator.evaluate_state(
         ws,

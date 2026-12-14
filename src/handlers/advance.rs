@@ -336,6 +336,7 @@ async fn begin(
         "playbook": &*playbook,
         "expected_head": expected_head,
         "tail_events": tail_events,
+        "template_strict_types": state.config.template_options.strict_types,
     });
     cache.orchestrate_in_flight = true;
     cache.orchestrate_in_flight_since = Some(std::time::Instant::now());

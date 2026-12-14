@@ -22,6 +22,7 @@ use noetl_orchestrate_core::event::Event;
 use noetl_orchestrate_core::orchestrator::{OrchestrationResult, WorkflowOrchestrator};
 use noetl_orchestrate_core::playbook::Playbook;
 use noetl_orchestrate_core::state::WorkflowState;
+use noetl_orchestrate_core::template::TemplateOptions;
 use serde::{Deserialize, Serialize};
 
 /// The plug-in's input contract — the drive read-set the scheduler hands in.
@@ -45,6 +46,12 @@ pub struct OrchestrateInput {
     /// with full-context dispatch exactly as before.
     #[serde(default)]
     pub atomic_item_context: bool,
+    /// Type only exact-token leaves of tool configs and `set:` (the server's
+    /// `NOETL_TEMPLATE_STRICT_TYPES`, noetl/server#623). The guest has no
+    /// environment, so the host passes the value it read at startup.
+    /// `#[serde(default)]`: an older host that omits it renders as before.
+    #[serde(default)]
+    pub template_strict_types: bool,
 }
 
 /// The plug-in's **state** input contract — an already-built `WorkflowState`
@@ -68,6 +75,23 @@ pub struct OrchestrateStateInput {
     /// slice (RFC noetl/ai-meta#115 Phase 5).  Back-compatible default (false).
     #[serde(default)]
     pub atomic_item_context: bool,
+    /// Exact-token-only typing (noetl/server#623); see
+    /// [`OrchestrateInput::template_strict_types`]. Back-compatible default
+    /// (false).
+    #[serde(default)]
+    pub template_strict_types: bool,
+}
+
+/// The drive for one input: atomic-item-context and template options as the
+/// host sent them.
+fn orchestrator_for(
+    atomic_item_context: bool,
+    template_strict_types: bool,
+) -> WorkflowOrchestrator {
+    WorkflowOrchestrator::with_options(
+        atomic_item_context,
+        TemplateOptions::default().with_strict_types(template_strict_types),
+    )
 }
 
 /// The error envelope returned when evaluation fails, so the scheduler can tell
@@ -93,7 +117,7 @@ fn orchestrate_inner(input: &[u8]) -> Result<Vec<u8>, String> {
     let parsed: OrchestrateInput =
         serde_json::from_slice(input).map_err(|e| format!("decode OrchestrateInput: {e}"))?;
     reject_duplicate_keys(input, "OrchestrateInput")?;
-    let orchestrator = WorkflowOrchestrator::with_atomic_item_context(parsed.atomic_item_context);
+    let orchestrator = orchestrator_for(parsed.atomic_item_context, parsed.template_strict_types);
     let result: OrchestrationResult = orchestrator
         .evaluate(
             &parsed.events,
@@ -120,7 +144,7 @@ fn orchestrate_state_inner(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut parsed: OrchestrateStateInput =
         serde_json::from_slice(input).map_err(|e| format!("decode OrchestrateStateInput: {e}"))?;
     reject_duplicate_keys(input, "OrchestrateStateInput")?;
-    let orchestrator = WorkflowOrchestrator::with_atomic_item_context(parsed.atomic_item_context);
+    let orchestrator = orchestrator_for(parsed.atomic_item_context, parsed.template_strict_types);
     let result: OrchestrationResult = orchestrator
         .evaluate_state(
             &mut parsed.state,
@@ -276,6 +300,7 @@ workflow:
             playbook,
             trigger_event_type: trigger,
             atomic_item_context: false,
+            template_strict_types: false,
         };
         let input_bytes = serde_json::to_vec(&input).expect("encode input");
         let output_bytes = orchestrate(&input_bytes);
@@ -349,6 +374,7 @@ workflow:
             playbook,
             trigger_event_type: None,
             atomic_item_context: false,
+            template_strict_types: false,
         };
         let out = orchestrate_state(&serde_json::to_vec(&input).unwrap());
         let plugin: OrchestrationResult =
@@ -360,6 +386,95 @@ workflow:
             "state-path commands diverge from native evaluate_state"
         );
         assert!(!plugin.commands.is_empty(), "expected a first command");
+    }
+
+    /// noetl/server#623: `template_strict_types` reaches the guest's drive (a
+    /// plain `"02134"` tool-config leaf stays a string only when it is set), the
+    /// guest agrees with the native drive in both modes, and an input from an
+    /// older host (no field) decodes as off.
+    #[test]
+    fn template_strict_types_reaches_the_drive() {
+        let yaml = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: test, path: test }
+workflow:
+  - step: start
+    tool: { kind: python, code: "result = {}", zip: "02134" }
+"#;
+        let playbook: Playbook = serde_yaml::from_str(yaml).unwrap();
+        let started = Event {
+            event_id: 1,
+            execution_id: 12345,
+            catalog_id: 67890,
+            event_type: "playbook_started".to_string(),
+            node_name: None,
+            status: String::new(),
+            context: Some(serde_json::json!({ "workload": {}, "path": "test" })),
+            result: None,
+            meta: None,
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            parent_execution_id: None,
+            attempt: None,
+        };
+        let events = vec![started];
+        let state = WorkflowState::from_events(&events).expect("build state");
+        let latest_ts = events.last().map(|e| e.timestamp);
+
+        let zip_of = |r: &OrchestrationResult| -> serde_json::Value {
+            let c = r.commands.first().expect("a first command");
+            c.tool.config.as_ref().expect("tool config")["zip"].clone()
+        };
+        for strict in [false, true] {
+            let native = orchestrator_for(false, strict)
+                .evaluate_state(&mut state.clone(), latest_ts, &playbook, None)
+                .expect("native evaluate_state");
+            let input = OrchestrateStateInput {
+                state: state.clone(),
+                latest_ts,
+                playbook: playbook.clone(),
+                trigger_event_type: None,
+                atomic_item_context: false,
+                template_strict_types: strict,
+            };
+            let out = orchestrate_state(&serde_json::to_vec(&input).unwrap());
+            let plugin: OrchestrationResult =
+                serde_json::from_slice(&out).expect("decode OrchestrationResult (not an error)");
+            assert_eq!(
+                serde_json::to_value(&native.commands).unwrap(),
+                serde_json::to_value(&plugin.commands).unwrap(),
+                "strict={strict}: guest diverges from the native drive"
+            );
+            let want = if strict {
+                serde_json::json!("02134")
+            } else {
+                serde_json::json!(2134)
+            };
+            assert_eq!(zip_of(&plugin), want, "strict={strict}");
+        }
+
+        // An older host omits the field: it decodes as off.
+        let mut old = serde_json::to_value(OrchestrateStateInput {
+            state,
+            latest_ts,
+            playbook,
+            trigger_event_type: None,
+            atomic_item_context: false,
+            template_strict_types: true,
+        })
+        .unwrap();
+        old.as_object_mut().unwrap().remove("template_strict_types");
+        let decoded: OrchestrateStateInput = serde_json::from_value(old.clone()).unwrap();
+        assert!(!decoded.template_strict_types);
+        let plugin: OrchestrationResult =
+            serde_json::from_slice(&orchestrate_state(&serde_json::to_vec(&old).unwrap()))
+                .expect("decode OrchestrationResult (not an error)");
+        assert_eq!(zip_of(&plugin), serde_json::json!(2134));
+        let old_events: OrchestrateInput = serde_json::from_value(serde_json::json!({
+            "events": [], "playbook": decoded.playbook
+        }))
+        .unwrap();
+        assert!(!old_events.template_strict_types);
     }
 
     /// A malformed input yields the error envelope, not a panic — the scheduler

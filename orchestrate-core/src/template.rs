@@ -9,9 +9,45 @@ use std::collections::HashMap;
 
 use crate::error::{CoreError, CoreResult};
 
+/// Rendering options for a [`TemplateRenderer`] (noetl/server#623).
+///
+/// Chosen once by whoever builds the renderer and carried by it; the renderer
+/// never reads the environment. The server reads `NOETL_TEMPLATE_STRICT_TYPES`
+/// once at startup and passes the result in explicitly (also to the
+/// `system/orchestrate` plug-in, which has no environment).
+///
+/// `#[non_exhaustive]`: build it with [`TemplateOptions::default`] and the
+/// `with_*` methods so new options do not break callers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TemplateOptions {
+    /// Type only exact-token leaves in [`TemplateRenderer::render_value`] and
+    /// its `render_value_deferring_*` variants (tool configs, headers, params,
+    /// body, `set:`). Default `false`: every leaf is typed, as before.
+    ///
+    /// When `true`, a leaf whose whole text is one `{{ ... }}` expression
+    /// (`"{{ n }}"`) is typed exactly as today, and every other leaf, plain
+    /// (`"02134"`, `"True"`, `""`) or mixed (`"id-{{ n }}"`), stays a JSON
+    /// string with the rendered text.
+    ///
+    /// Known residual: typing reads the RENDERED text, not the source value, so
+    /// `"{{ zip }}"` where `zip` is the string `"02134"` still becomes the number
+    /// 2134 in strict mode.
+    pub strict_types: bool,
+}
+
+impl TemplateOptions {
+    /// Turn exact-token-only typing on or off (see [`Self::strict_types`]).
+    pub fn with_strict_types(mut self, on: bool) -> Self {
+        self.strict_types = on;
+        self
+    }
+}
+
 /// Template renderer with custom filters and context.
 pub struct TemplateRenderer {
     env: Environment<'static>,
+    options: TemplateOptions,
 }
 
 impl Default for TemplateRenderer {
@@ -21,7 +57,26 @@ impl Default for TemplateRenderer {
 }
 
 impl TemplateRenderer {
-    /// Create a new template renderer with custom filters.
+    /// A renderer with these options. [`Self::new`] is
+    /// `with_options(TemplateOptions::default())`.
+    pub fn with_options(options: TemplateOptions) -> Self {
+        let mut renderer = Self::new();
+        renderer.options = options;
+        renderer
+    }
+
+    /// A renderer with [`TemplateOptions::strict_types`] set to `on`.
+    pub fn with_strict_types(on: bool) -> Self {
+        Self::with_options(TemplateOptions::default().with_strict_types(on))
+    }
+
+    /// The options this renderer was built with.
+    pub fn options(&self) -> TemplateOptions {
+        self.options
+    }
+
+    /// Create a new template renderer with custom filters (default options:
+    /// every leaf typed, as before noetl/server#623).
     pub fn new() -> Self {
         let mut env = Environment::new();
 
@@ -71,7 +126,10 @@ impl TemplateRenderer {
         env.add_test("sequence", test_sequence);
         env.add_test("mapping", test_mapping);
 
-        Self { env }
+        Self {
+            env,
+            options: TemplateOptions::default(),
+        }
     }
 
     /// Render a template string with the given context.
@@ -99,6 +157,15 @@ impl TemplateRenderer {
 
     /// Render a template and return the result as a JSON value.
     /// Attempts to parse the rendered string as JSON if it looks like JSON.
+    ///
+    /// ⚠ Always types the result, whatever [`TemplateOptions::strict_types`]
+    /// says (noetl/server#623). Its direct callers are the loop `in:` paths
+    /// (`evaluator::evaluate_loop`, the server's start-step fan-out, the
+    /// compiled-playbook drive), where `in` is a string in the grammar and a
+    /// literal list is written `in: "[1,2,3]"`. Applying strict typing here
+    /// would turn that list into a string and fail the loop. Strict typing is
+    /// applied only to the leaves of [`Self::render_value`] and its
+    /// `render_value_deferring_*` variants.
     pub fn render_to_value(
         &self,
         template: &str,
@@ -188,14 +255,38 @@ impl TemplateRenderer {
         serde_json::from_str::<serde_json::Value>(&rendered).ok()
     }
 
+    /// Render one string leaf of a structure rendered by [`Self::render_value`]
+    /// or a `render_value_deferring_*` variant.
+    ///
+    /// Default options: [`Self::render_to_value`] (every leaf typed). With
+    /// [`TemplateOptions::strict_types`]: only an exact-token leaf
+    /// ([`is_exact_template_token`]) is typed; any other leaf is rendered to
+    /// text and kept as a JSON string, so `"02134"`, `"True"`, `""` and
+    /// `"id-{{ n }}"` stay strings (noetl/server#623).
+    fn render_leaf(
+        &self,
+        template: &str,
+        context: &HashMap<String, serde_json::Value>,
+    ) -> CoreResult<serde_json::Value> {
+        if self.options.strict_types && !is_exact_template_token(template) {
+            return self
+                .render(template, context)
+                .map(serde_json::Value::String);
+        }
+        self.render_to_value(template, context)
+    }
+
     /// Render a nested structure (dict or list) recursively.
+    ///
+    /// String leaves are typed per [`TemplateOptions::strict_types`] (see
+    /// [`Self::render_leaf`]); object keys are always rendered as text.
     pub fn render_value(
         &self,
         value: &serde_json::Value,
         context: &HashMap<String, serde_json::Value>,
     ) -> CoreResult<serde_json::Value> {
         match value {
-            serde_json::Value::String(s) => self.render_to_value(s, context),
+            serde_json::Value::String(s) => self.render_leaf(s, context),
             serde_json::Value::Object(map) => {
                 let mut result = serde_json::Map::new();
                 for (k, v) in map {
@@ -239,7 +330,7 @@ impl TemplateRenderer {
                 if self.template_has_unresolved_path(s, context) {
                     Ok(serde_json::Value::String(s.clone()))
                 } else {
-                    self.render_to_value(s, context)
+                    self.render_leaf(s, context)
                 }
             }
             serde_json::Value::Object(map) => {
@@ -321,7 +412,7 @@ impl TemplateRenderer {
                 if self.template_references_keychain(s) {
                     Ok(serde_json::Value::String(s.clone()))
                 } else {
-                    self.render_to_value(s, context)
+                    self.render_leaf(s, context)
                 }
             }
             serde_json::Value::Object(map) => {
@@ -370,6 +461,13 @@ impl TemplateRenderer {
     }
 
     /// Evaluate a condition expression.
+    ///
+    /// Unchanged by [`TemplateOptions`]. A mixed guard
+    /// ([`is_mixed_template_guard`], e.g. `"{{ a }} == 'false'"`) is rendered
+    /// and its TEXT is judged truthy, so it almost always fires; the parser
+    /// reports it as `mixed_template_guard` (noetl/server#623) and strict
+    /// consumers refuse it at admission. It is deliberately not refused here:
+    /// that would fail running executions of stored playbooks mid-flight.
     pub fn evaluate_condition(
         &self,
         condition: &str,
@@ -426,6 +524,36 @@ fn parse_engine_bool(s: &str) -> Option<bool> {
 
 pub(crate) fn contains_template_syntax(s: &str) -> bool {
     (s.contains("{{") && s.contains("}}")) || (s.contains("{%") && s.contains("%}"))
+}
+
+/// True when the whole of `s` (ignoring surrounding whitespace) is exactly one
+/// `{{ ... }}` expression: `"{{ n }}"`, `"{{ x == 'y' }}"`. Not `"id-{{ n }}"`,
+/// not `"{{ a }}{{ b }}"`, not plain text. The same test as
+/// [`TemplateRenderer`]'s single-expression `| tojson` retry.
+///
+/// Strict typing ([`TemplateOptions::strict_types`]) types only these leaves.
+pub fn is_exact_template_token(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("{{") && t.ends_with("}}") && t.matches("{{").count() == 1
+}
+
+/// A `when:` guard that mixes `{{ }}` tokens with other text, so the runtime
+/// renders it and tests the rendered TEXT for truthiness: `"{{ a }} == 'false'"`
+/// renders `b == 'false'` (truthy), `"prefix {{ false }}"` renders
+/// `prefix False` (truthy). The comparison outside the braces is never
+/// evaluated. noetl/server#623.
+///
+/// Not mixed: a single whole-string expression (`"{{ x == 'y' }}"`, evaluated
+/// by the engine) and plain expression text without `{{` (`"n > 5"`, wrapped in
+/// `{{ }}` and evaluated). Two adjacent tokens (`"{{ a }}{{ b }}"`) ARE mixed:
+/// they also render to concatenated text.
+///
+/// Same semantics, character for character, as the CLI executor's
+/// `condition::is_mixed_template_guard` (noetl/cli), so the CLI can use this
+/// one instead of its copy.
+pub fn is_mixed_template_guard(guard: &str) -> bool {
+    let t = guard.trim();
+    t.contains("{{") && !is_exact_template_token(t)
 }
 
 /// True when the dotted `path` resolves to a present key in `context`.
@@ -1293,5 +1421,243 @@ mod summary_stub_deferral {
             "an ordinary object is not a stub"
         );
         assert!(!is_summary_stub(&json!("text")), "a scalar is not a stub");
+    }
+}
+
+/// noetl/server#623 Phase 1: exact-token-only typing behind
+/// [`TemplateOptions::strict_types`], and the mixed-guard detector.
+#[cfg(test)]
+mod strict_types {
+    use super::*;
+    use serde_json::json;
+
+    fn ctx(pairs: &[(&str, serde_json::Value)]) -> HashMap<String, serde_json::Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    fn strict() -> TemplateRenderer {
+        TemplateRenderer::with_strict_types(true)
+    }
+
+    #[test]
+    fn options_default_off_and_builders_set_them() {
+        assert!(!TemplateRenderer::new().options().strict_types);
+        assert!(!TemplateRenderer::default().options().strict_types);
+        assert!(!TemplateOptions::default().strict_types);
+        assert!(strict().options().strict_types);
+        assert!(
+            TemplateRenderer::with_options(TemplateOptions::default().with_strict_types(true))
+                .options()
+                .strict_types
+        );
+        assert!(
+            !TemplateRenderer::with_strict_types(false)
+                .options()
+                .strict_types
+        );
+    }
+
+    /// The acceptance case: a plain leaf keeps its text, leading zero included.
+    #[test]
+    fn strict_plain_leaves_stay_strings() {
+        let r = strict();
+        let c = ctx(&[]);
+        assert_eq!(r.render_value(&json!("02134"), &c).unwrap(), json!("02134"));
+        assert_eq!(r.render_value(&json!("True"), &c).unwrap(), json!("True"));
+        assert_eq!(r.render_value(&json!("true"), &c).unwrap(), json!("true"));
+        assert_eq!(r.render_value(&json!("1"), &c).unwrap(), json!("1"));
+        assert_eq!(r.render_value(&json!("None"), &c).unwrap(), json!("None"));
+        assert_eq!(
+            r.render_value(&json!(""), &c).unwrap(),
+            json!(""),
+            "an empty leaf stays the empty string, not null"
+        );
+        assert_eq!(
+            r.render_value(&json!("[1,2]"), &c).unwrap(),
+            json!("[1,2]"),
+            "plain JSON-looking text is not parsed in a config leaf"
+        );
+    }
+
+    #[test]
+    fn strict_mixed_leaf_stays_a_string() {
+        let r = strict();
+        let c = ctx(&[("n", json!(3))]);
+        assert_eq!(
+            r.render_value(&json!("id-{{ n }}"), &c).unwrap(),
+            json!("id-3")
+        );
+        assert_eq!(
+            r.render_value(&json!("{{ n }}{{ n }}"), &c).unwrap(),
+            json!("33"),
+            "two tokens are not one exact token: the text stays a string"
+        );
+    }
+
+    #[test]
+    fn strict_exact_token_is_still_typed() {
+        let r = strict();
+        let c = ctx(&[
+            ("n", json!(3)),
+            ("flag", json!(false)),
+            ("obj", json!({"a": [1, null]})),
+        ]);
+        assert_eq!(r.render_value(&json!("{{ n }}"), &c).unwrap(), json!(3));
+        assert_eq!(r.render_value(&json!(" {{ n }} "), &c).unwrap(), json!(3));
+        assert_eq!(
+            r.render_value(&json!("{{ flag }}"), &c).unwrap(),
+            json!(false)
+        );
+        assert_eq!(
+            r.render_value(&json!("{{ obj }}"), &c).unwrap(),
+            json!({"a": [1, null]})
+        );
+    }
+
+    /// Documented residual: typing reads the rendered text, so an exact token
+    /// over a numeric-looking STRING value is still typed as a number.
+    #[test]
+    fn strict_exact_token_over_a_numeric_string_is_still_typed() {
+        let r = strict();
+        let c = ctx(&[("zip", json!("02134"))]);
+        assert_eq!(
+            r.render_value(&json!("{{ zip }}"), &c).unwrap(),
+            json!(2134)
+        );
+    }
+
+    #[test]
+    fn strict_applies_to_nested_object_and_array_leaves() {
+        let r = strict();
+        let c = ctx(&[("n", json!(3)), ("token", json!("abc"))]);
+        let config = json!({
+            "headers": {"Authorization": "Bearer {{ token }}", "X-Id": "{{ n }}", "X-Zip": "02134"},
+            "params": {"page": "1", "active": "true", "limit": "{{ n }}"},
+            "body": {"zip": "02134", "flag": "True", "note": "", "list": ["007", "{{ n }}", 5, true, null]}
+        });
+        let want = json!({
+            "headers": {"Authorization": "Bearer abc", "X-Id": 3, "X-Zip": "02134"},
+            "params": {"page": "1", "active": "true", "limit": 3},
+            "body": {"zip": "02134", "flag": "True", "note": "", "list": ["007", 3, 5, true, null]}
+        });
+        assert_eq!(r.render_value(&config, &c).unwrap(), want);
+        assert_eq!(
+            r.render_value_deferring_keychain(&config, &c).unwrap(),
+            want,
+            "the keychain-deferring walk types leaves the same way"
+        );
+        assert_eq!(
+            r.render_value_deferring_unresolved(&config, &c).unwrap(),
+            want,
+            "the unresolved-deferring walk types leaves the same way"
+        );
+    }
+
+    /// Deferred leaves are returned verbatim in both modes.
+    #[test]
+    fn strict_keeps_deferred_leaves_verbatim() {
+        let r = strict();
+        let c = ctx(&[]);
+        let v = json!({"k": "{{ keychain.api.key }}", "u": "{{ iter.missing }}"});
+        assert_eq!(
+            r.render_value_deferring_keychain(&v, &c).unwrap()["k"],
+            v["k"]
+        );
+        assert_eq!(
+            r.render_value_deferring_unresolved(&v, &c).unwrap()["u"],
+            v["u"]
+        );
+    }
+
+    /// The default renderer is unchanged: plain leaves are typed as before
+    /// (the parity table's `today` rows pin the same cases).
+    #[test]
+    fn default_mode_still_types_plain_leaves() {
+        let r = TemplateRenderer::new();
+        let c = ctx(&[("n", json!(3))]);
+        assert_eq!(
+            r.render_value(&json!({"zip": "02134", "flag": "True", "note": ""}), &c)
+                .unwrap(),
+            json!({"zip": 2134, "flag": true, "note": null})
+        );
+        assert_eq!(
+            r.render_value(&json!("id-{{ n }}"), &c).unwrap(),
+            json!("id-3")
+        );
+        assert_eq!(r.render_value(&json!("{{ n }}"), &c).unwrap(), json!(3));
+    }
+
+    /// Loop `in:` goes through `render_to_value`, which stays typed in strict
+    /// mode: a literal `"[1,2,3]"` is still a list.
+    #[test]
+    fn strict_does_not_change_render_to_value_for_loops() {
+        let r = strict();
+        let c = ctx(&[("items", json!(["a", "b"]))]);
+        assert_eq!(r.render_to_value("[1,2,3]", &c).unwrap(), json!([1, 2, 3]));
+        assert_eq!(
+            r.render_to_value("{{ items }}", &c).unwrap(),
+            json!(["a", "b"])
+        );
+        assert_eq!(r.render_to_value("02134", &c).unwrap(), json!(2134));
+    }
+
+    /// Runtime guard evaluation is unchanged in strict mode: mixed guards are
+    /// still truthy (the parser warns; strict consumers refuse at admission).
+    #[test]
+    fn mixed_guards_evaluate_the_same_in_both_modes() {
+        let c = ctx(&[("a", json!(false)), ("x", json!("y"))]);
+        for r in [TemplateRenderer::new(), strict()] {
+            for g in ["{{ a }} == 'false'", "{{ a }} and x", "prefix {{ false }}"] {
+                assert!(r.evaluate_condition(g, &c).unwrap(), "{g} stays truthy");
+            }
+            assert!(r.evaluate_condition("{{ x == 'y' }}", &c).unwrap());
+            assert!(!r.evaluate_condition("{{ x == 'z' }}", &c).unwrap());
+        }
+    }
+
+    #[test]
+    fn exact_token_detector() {
+        for t in ["{{ n }}", "  {{ n }}\n", "{{ x == 'y' }}", "{{n}}"] {
+            assert!(is_exact_template_token(t), "{t:?}");
+        }
+        for t in [
+            "",
+            "02134",
+            "id-{{ n }}",
+            "{{ n }}-id",
+            "{{ a }}{{ b }}",
+            "{{ a }} == 'x'",
+            "{% if a %}1{% endif %}",
+            "n > 5",
+        ] {
+            assert!(!is_exact_template_token(t), "{t:?}");
+        }
+    }
+
+    /// The CLI executor's `is_mixed_template_guard` cases, plus the issue's.
+    #[test]
+    fn mixed_guard_detector() {
+        for g in [
+            "{{ a }} == 'false'",
+            "{{ a }} and x",
+            "prefix {{ false }}",
+            "{{ n }} > 5",
+            "{{ a }}{{ b }}",
+            "  {{ a }} == 'x'  ",
+        ] {
+            assert!(is_mixed_template_guard(g), "{g:?} is mixed");
+        }
+        for g in [
+            "{{ x == 'y' }}",
+            "  {{ x == 'y' }}  ",
+            "n > 5",
+            "",
+            "{% if a %}true{% endif %}",
+        ] {
+            assert!(!is_mixed_template_guard(g), "{g:?} is not mixed");
+        }
     }
 }
