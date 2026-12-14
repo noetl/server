@@ -41,11 +41,22 @@ Default behaviour is unchanged: every `today` row still holds.
   other warning consumers show it). The runtime still evaluates them as before
   (truthy text) in both modes; strict consumers such as the CLI's `--strict`
   refuse them at admission. Write `"{{ a == 'false' }}"` or `"a == 'false'"`.
-  The detector is `template::is_mixed_template_guard`.
-- **Not reached by the flag yet:** templates the worker re-renders itself
-  (deferred `keychain.*` leaves, unresolved pipeline sub-task fields), and the
-  worker-built `OrchestrateInput` of the stateless off-server drive until the
-  worker forwards `template_strict_types`.
+  The detector is `template::is_mixed_template_guard`, a delimiter-aware scan
+  (quoted strings and nested brackets inside a tag are skipped; the tag ends at
+  the first syntactic `}}`): `"{{ x == '{{' }}"` is one expression and does not
+  warn, `"{{ a }} == 'x' }}"` and `"{{ a }}{{ b }}"` warn, and `"x == '{{'"`
+  (no syntactic tag) does not. A guard with any `{% %}` block is not judged.
+  The CLI's copy still counts raw `{{` substrings; it should adopt this scanner
+  in Phase 2.
+- **Not reached by the flag yet:**
+  - templates the worker re-renders itself (deferred `keychain.*` leaves,
+    unresolved pipeline sub-task fields);
+  - the worker-built `OrchestrateInput` of the stateless off-server drive and
+    the local drive (`NOETL_STATE_BUILDER=offserver` with the plug-in drive)
+    until the worker forwards `template_strict_types`; the server logs one
+    WARN at startup when the flag is on with that topology;
+  - compiled playbooks (`plugins/playbook-wasm`, `src/lib.rs`): they always
+    build a default renderer, so their configs keep today's typing.
 
 ## Schema (version 1)
 

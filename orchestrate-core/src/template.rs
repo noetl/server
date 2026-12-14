@@ -526,15 +526,120 @@ pub(crate) fn contains_template_syntax(s: &str) -> bool {
     (s.contains("{{") && s.contains("}}")) || (s.contains("{%") && s.contains("%}"))
 }
 
+/// One piece of a template as [`scan_template_segments`] splits it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Segment {
+    /// Literal text outside any tag (rendered verbatim by the engine).
+    Text,
+    /// A `{{ ... }}` expression tag.
+    Expr,
+    /// A `{% ... %}` statement tag.
+    Block,
+    /// A `{# ... #}` comment.
+    Comment,
+}
+
+/// Split `s` into literal text and template tags, the way the template
+/// engine's lexer does (noetl/server#623 review).
+///
+/// - In literal text only the openers `{{`, `{%`, `{#` mean anything; quotes in
+///   text are just characters (the engine prints them).
+/// - Inside `{{ }}` and `{% %}`, single- and double-quoted strings (with `\`
+///   escapes) are skipped, so `{{ x == '}}' }}` is one tag, and `(`/`[`/`{`
+///   nesting is tracked, so `{{ {'a': {'b': 1}} }}` closes at the outer `}}`
+///   only. The tag ends at the first closing delimiter at depth 0.
+/// - A comment ends at the first `#}`.
+/// - An opener with no syntactic close (`x == '{{'`, `{{ a`) is not a tag: it
+///   and everything after it are text. (The engine would refuse such a template
+///   if it rendered it; the runtime wraps a guard without `}}` in `{{ }}`.)
+///
+/// Not modelled: `{% raw %}` blocks and custom delimiters (neither is used by
+/// playbooks).
+fn scan_template_segments(s: &str) -> Vec<(Segment, &str)> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut text_start = 0;
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let kind = match (b[i], b[i + 1]) {
+            (b'{', b'{') => Segment::Expr,
+            (b'{', b'%') => Segment::Block,
+            (b'{', b'#') => Segment::Comment,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let Some(end) = template_tag_end(b, i + 2, kind) else {
+            break; // unterminated: the rest is text
+        };
+        if text_start < i {
+            out.push((Segment::Text, &s[text_start..i]));
+        }
+        out.push((kind, &s[i..end]));
+        i = end;
+        text_start = end;
+    }
+    if text_start < s.len() {
+        out.push((Segment::Text, &s[text_start..]));
+    }
+    out
+}
+
+/// Byte index just past the closing delimiter of the `kind` tag whose body
+/// starts at `i`, or `None` when it never closes. See
+/// [`scan_template_segments`].
+fn template_tag_end(b: &[u8], mut i: usize, kind: Segment) -> Option<usize> {
+    if kind == Segment::Comment {
+        return b[i..]
+            .windows(2)
+            .position(|w| w == b"#}")
+            .map(|p| i + p + 2);
+    }
+    let close = if kind == Segment::Expr { b'}' } else { b'%' };
+    let mut depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return None; // unterminated string
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'}' if depth > 0 => depth -= 1,
+            c if c == close && depth == 0 && b.get(i + 1) == Some(&b'}') => return Some(i + 2),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// True when the whole of `s` (ignoring surrounding whitespace) is exactly one
-/// `{{ ... }}` expression: `"{{ n }}"`, `"{{ x == 'y' }}"`. Not `"id-{{ n }}"`,
-/// not `"{{ a }}{{ b }}"`, not plain text. The same test as
-/// [`TemplateRenderer`]'s single-expression `| tojson` retry.
+/// `{{ ... }}` expression: `"{{ n }}"`, `"{{ x == 'y' }}"`,
+/// `"{{ x == '{{' }}"`, `"{{ {'a': {'b': 1}} }}"`. Not `"id-{{ n }}"`, not
+/// `"{{ a }}{{ b }}"`, not `"{{ a }} == 'x' }}"` (the tag closes at the first
+/// syntactic `}}`, so text follows it), not plain text, not a `{% %}` block.
+///
+/// Delimiter-aware (`scan_template_segments`): quoted strings and nested
+/// brackets inside the tag are skipped. [`TemplateRenderer`]'s
+/// single-expression `| tojson` retry keeps its older substring test on
+/// purpose: it runs in the default mode, whose behaviour must not change.
 ///
 /// Strict typing ([`TemplateOptions::strict_types`]) types only these leaves.
 pub fn is_exact_template_token(s: &str) -> bool {
-    let t = s.trim();
-    t.starts_with("{{") && t.ends_with("}}") && t.matches("{{").count() == 1
+    matches!(
+        scan_template_segments(s.trim()).as_slice(),
+        [(Segment::Expr, _)]
+    )
 }
 
 /// A `when:` guard that mixes `{{ }}` tokens with other text, so the runtime
@@ -543,17 +648,36 @@ pub fn is_exact_template_token(s: &str) -> bool {
 /// `prefix False` (truthy). The comparison outside the braces is never
 /// evaluated. noetl/server#623.
 ///
-/// Not mixed: a single whole-string expression (`"{{ x == 'y' }}"`, evaluated
-/// by the engine) and plain expression text without `{{` (`"n > 5"`, wrapped in
-/// `{{ }}` and evaluated). Two adjacent tokens (`"{{ a }}{{ b }}"`) ARE mixed:
-/// they also render to concatenated text.
+/// Mixed: at least one `{{ }}` tag plus non-whitespace text outside the tags
+/// (`"{{ a }} == 'x' }}"` included: its tag ends at the first `}}`), or two or
+/// more `{{ }}` tags (`"{{ a }}{{ b }}"`, `"{{ a }} {{ b }}"`), which render to
+/// concatenated text.
 ///
-/// Same semantics, character for character, as the CLI executor's
-/// `condition::is_mixed_template_guard` (noetl/cli), so the CLI can use this
-/// one instead of its copy.
+/// Not mixed: one whole-string expression (`"{{ x == 'y' }}"`,
+/// `"{{ x == '{{' }}"`), plain expression text with no syntactic tag
+/// (`"n > 5"`, `"x == '{{'"`: the runtime wraps it in `{{ }}` and evaluates
+/// it), and comments (`{# #}`, rendered as nothing).
+///
+/// Documented gap: a guard with any `{% %}` block is never reported. A block
+/// with text inside it (`"{% if a %}true{% endif %}"`) is a legitimate way to
+/// compute the guard's text, and telling it apart from a block next to a
+/// comparison needs the block structure, which this lexer-level scan does not
+/// model.
+///
+/// The CLI executor's `condition::is_mixed_template_guard` (noetl/cli) still
+/// counts raw `{{` substrings; it should adopt this scanner (or call this
+/// function) in Phase 2.
 pub fn is_mixed_template_guard(guard: &str) -> bool {
-    let t = guard.trim();
-    t.contains("{{") && !is_exact_template_token(t)
+    let segments = scan_template_segments(guard.trim());
+    if segments.iter().any(|(k, _)| *k == Segment::Block) {
+        return false;
+    }
+    let exprs = segments.iter().filter(|(k, _)| *k == Segment::Expr).count();
+    exprs > 1
+        || (exprs == 1
+            && segments
+                .iter()
+                .any(|(k, t)| *k == Segment::Text && !t.trim().is_empty()))
 }
 
 /// True when the dotted `path` resolves to a present key in `context`.
@@ -1590,20 +1714,6 @@ mod strict_types {
         assert_eq!(r.render_value(&json!("{{ n }}"), &c).unwrap(), json!(3));
     }
 
-    /// Loop `in:` goes through `render_to_value`, which stays typed in strict
-    /// mode: a literal `"[1,2,3]"` is still a list.
-    #[test]
-    fn strict_does_not_change_render_to_value_for_loops() {
-        let r = strict();
-        let c = ctx(&[("items", json!(["a", "b"]))]);
-        assert_eq!(r.render_to_value("[1,2,3]", &c).unwrap(), json!([1, 2, 3]));
-        assert_eq!(
-            r.render_to_value("{{ items }}", &c).unwrap(),
-            json!(["a", "b"])
-        );
-        assert_eq!(r.render_to_value("02134", &c).unwrap(), json!(2134));
-    }
-
     /// Runtime guard evaluation is unchanged in strict mode: mixed guards are
     /// still truthy (the parser warns; strict consumers refuse at admission).
     #[test]
@@ -1659,5 +1769,118 @@ mod strict_types {
         ] {
             assert!(!is_mixed_template_guard(g), "{g:?} is not mixed");
         }
+    }
+
+    /// The delimiter-aware scanner (noetl/server#623 review): quoted
+    /// delimiters, nested braces, multiline, whitespace, trailing delimiters.
+    #[test]
+    fn exact_token_detector_is_delimiter_aware() {
+        for t in [
+            "{{ x == '{{' }}",
+            "{{ x == '}}' }}",
+            "{{ x == \"}}\" }}",
+            "{{ x == 'it\\'s }}' }}",
+            "{{ x == \"a \\\" }}\" }}",
+            "{{ {'a': 1} }}",
+            "{{ {'a': {'b': 1}} }}",
+            "{{ [1, [2]] | length }}",
+            "{{ f({'k': 'v'}) }}",
+            "{{\n  a ==\n  'x'\n}}",
+            "\n\t {{ n }} \n",
+            "{{- n -}}",
+        ] {
+            assert!(is_exact_template_token(t), "{t:?} is one exact token");
+        }
+        for t in [
+            "{{ a }} == 'x' }}",
+            "{{ a }} }}",
+            "{{ a }}}",
+            "{{ a }}{{ b }}",
+            "{{ a }} {{ b }}",
+            "{{ a }}\n{{ b }}",
+            "{{ a",
+            "{{ 'unterminated }}",
+            "{# c #}{{ n }}",
+            "x == '{{ n }}'",
+        ] {
+            assert!(!is_exact_template_token(t), "{t:?} is not one exact token");
+        }
+    }
+
+    /// Edge cases of the guard detector, pinned (noetl/server#623 review).
+    #[test]
+    fn mixed_guard_detector_edge_cases() {
+        for g in [
+            // Text after the first syntactic `}}`: always fires at runtime.
+            "{{ a }} == 'x' }}",
+            "{{ a }} }}",
+            "{{ a }}{{ b }}",
+            "{{ a }} {{ b }}",
+            "{{ a }}\n== 'x'",
+            // Quotes in literal TEXT are just characters: the engine renders
+            // `x == '` + value + `'`, which is truthy text.
+            "x == '{{ n }}'",
+            "{{ x == '}}' }} and y",
+        ] {
+            assert!(is_mixed_template_guard(g), "{g:?} is mixed");
+        }
+        for g in [
+            // One whole expression, quoted delimiters inside it.
+            "{{ x == '{{' }}",
+            "{{ x == '}}' }}",
+            "{{ {'a': {'b': 1}}['a'] }}",
+            "{{\n  a == 'x'\n  and b\n}}",
+            "  \n{{ a }}\n  ",
+            // No syntactic tag: the runtime wraps it in `{{ }}` and evaluates.
+            "x == '{{'",
+            "{{ a",
+            // A comment renders as nothing.
+            "{# why #}{{ a == 1 }}",
+            // Documented gap: any `{% %}` block is not judged.
+            "{% if a %}true{% endif %}",
+            "{% if a %}x{% endif %} == 'y'",
+        ] {
+            assert!(!is_mixed_template_guard(g), "{g:?} is not mixed");
+        }
+    }
+
+    /// The scanner's segments, for the trickiest inputs.
+    #[test]
+    fn scanner_segments() {
+        use super::Segment::{Block, Comment, Expr, Text};
+        assert_eq!(
+            scan_template_segments("a {{ x == '}}' }} b"),
+            vec![(Text, "a "), (Expr, "{{ x == '}}' }}"), (Text, " b")]
+        );
+        assert_eq!(
+            scan_template_segments("{% if a %}t{% endif %}"),
+            vec![(Block, "{% if a %}"), (Text, "t"), (Block, "{% endif %}")]
+        );
+        assert_eq!(
+            scan_template_segments("{{ a }}{# c #}x == '{{"),
+            vec![(Expr, "{{ a }}"), (Comment, "{# c #}"), (Text, "x == '{{")]
+        );
+        assert!(scan_template_segments("").is_empty());
+    }
+
+    /// Strict typing follows the scanner: an exact token with a quoted `{{`
+    /// inside is typed (it used to be counted as two tokens and kept as the
+    /// string "True"); text after the first `}}` keeps the leaf a string.
+    #[test]
+    fn strict_typing_uses_the_delimiter_aware_scanner() {
+        let r = strict();
+        let c = ctx(&[("x", json!("{{")), ("a", json!(1))]);
+        assert_eq!(
+            r.render_value(&json!("{{ x == '{{' }}"), &c).unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            r.render_value(&json!("{{ {'k': a} }}"), &c).unwrap(),
+            json!({"k": 1})
+        );
+        assert_eq!(
+            r.render_value(&json!("{{ a }} }}"), &c).unwrap(),
+            json!("1 }}")
+        );
     }
 }

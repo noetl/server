@@ -135,17 +135,23 @@ impl OffFlag {
     /// Unset or non-UTF-8 → `false`; unrecognised → `false` plus one WARN per
     /// variable per process; otherwise [`parse`].
     pub fn enabled(&self) -> bool {
-        let raw = std::env::var(self.0.var).ok();
-        if let Some(v) = raw.as_deref() {
+        self.enabled_from(std::env::var(self.0.var).ok().as_deref())
+    }
+
+    /// [`enabled`](Self::enabled) for an already-read raw value (`None` =
+    /// unset): the same answer and the same once-per-variable WARN for an
+    /// unrecognised value, without touching the environment.
+    pub fn enabled_from(&self, raw: Option<&str>) -> bool {
+        if let Some(v) = raw {
             if !v.trim().is_empty() && parse(v).is_none() {
                 warn_once(self.0.var, v);
             }
         }
-        Self::eval(raw.as_deref())
+        Self::eval(raw)
     }
 
     /// The pure core of [`enabled`](Self::enabled): no environment, no logging.
-    fn eval(raw: Option<&str>) -> bool {
+    pub(crate) fn eval(raw: Option<&str>) -> bool {
         raw.and_then(parse).unwrap_or(false)
     }
 }
@@ -888,7 +894,8 @@ mod guards {
         );
     }
 
-    /// Design §2: the migrated set, and nothing else, uses the house parse.
+    /// Design §2: exactly the migrated set uses the house parse, plus flags
+    /// born on the house vocabulary after the migration (listed with a note).
     #[test]
     fn migrated_set_is_exactly_the_design() {
         let mut house: Vec<&str> = FLAGS

@@ -491,9 +491,26 @@ pub struct AppConfig {
     /// [`AppConfig::from_env`] sets `strict_types` from
     /// `NOETL_TEMPLATE_STRICT_TYPES` through the house vocabulary
     /// ([`crate::env_flag::TEMPLATE_STRICT_TYPES`], default off), once, at
-    /// startup. The drive (in-process, the start-step dispatch and the
-    /// `system/orchestrate` input) receives it explicitly; the renderer never
-    /// reads the environment.
+    /// startup ([`template_options_from_raw`]). The renderer never reads the
+    /// environment.
+    ///
+    /// Where it takes effect: the in-process drive, the start-step dispatch,
+    /// and the server-built `system/orchestrate` input (`run_state` with the
+    /// server's `state`), which carry it explicitly.
+    ///
+    /// Where it does NOT take effect yet:
+    /// - The worker-built drive input (`NOETL_STATE_BUILDER=offserver` with
+    ///   the plug-in drive: the stateless off-server drive and the local
+    ///   drive). The server only sends `template_strict_types` in the dispatch
+    ///   args; the worker builds the `OrchestrateInput` and must forward it,
+    ///   which it does not do yet, so those drives keep today's typing (the
+    ///   start step, dispatched by the server, is strict). `from_env` logs one
+    ///   WARN at startup for this combination
+    ///   ([`Self::template_strict_types_startup_warning`]).
+    /// - Compiled playbooks (`plugins/playbook-wasm`): they always build a
+    ///   default renderer, so their configs keep today's typing.
+    /// - Templates the worker re-renders itself (deferred `keychain.*` and
+    ///   unresolved pipeline sub-task leaves).
     ///
     /// With `strict_types` on, tool-config and `set:` leaves are typed only when
     /// the whole leaf is one `{{ ... }}` expression; plain and mixed strings
@@ -1223,6 +1240,18 @@ fn default_offserver_tail_cap() -> usize {
     64
 }
 
+/// The template options for a raw `NOETL_TEMPLATE_STRICT_TYPES` value (`None` =
+/// unset): house vocabulary, so a recognised "on" spelling turns strict typing
+/// on, and unset, empty, "off" spellings and unrecognised values leave it off
+/// (noetl/server#623). Pure: [`AppConfig::from_env`] reads the variable and
+/// logs; this only decides.
+pub fn template_options_from_raw(
+    raw: Option<&str>,
+) -> noetl_orchestrate_core::template::TemplateOptions {
+    noetl_orchestrate_core::template::TemplateOptions::default()
+        .with_strict_types(crate::env_flag::OffFlag::eval(raw))
+}
+
 impl AppConfig {
     /// Load configuration from environment variables.
     ///
@@ -1231,12 +1260,47 @@ impl AppConfig {
     /// Also reads `NOETL_TEMPLATE_STRICT_TYPES` (house vocabulary, default off,
     /// an unrecognised value is off with one WARN) into
     /// [`Self::template_options`]: the one read of that flag in the process.
+    ///
+    /// When that turns strict typing on together with the stateless off-server
+    /// drive, it also logs one WARN
+    /// ([`Self::template_strict_types_startup_warning`]): this is called once,
+    /// at startup.
     pub fn from_env() -> Result<Self, envy::Error> {
         let mut config = Self::from_vars(std::env::vars())?;
-        config.template_options = config
-            .template_options
-            .with_strict_types(crate::env_flag::TEMPLATE_STRICT_TYPES.enabled());
+        let flag = crate::env_flag::TEMPLATE_STRICT_TYPES;
+        let raw = std::env::var(flag.var()).ok();
+        // Same answer as `template_options_from_raw`; `enabled_from` also logs
+        // the house WARN for an unrecognised value.
+        let _ = flag.enabled_from(raw.as_deref());
+        config.template_options = template_options_from_raw(raw.as_deref());
+        if let Some(msg) = config.template_strict_types_startup_warning() {
+            tracing::warn!(
+                target: "noetl_server::config",
+                var = flag.var(),
+                "{msg}"
+            );
+        }
         Ok(config)
+    }
+
+    /// The startup WARN for `NOETL_TEMPLATE_STRICT_TYPES` (noetl/server#623
+    /// review), or `None`. Strict typing is on, but drives whose
+    /// `OrchestrateInput` the WORKER builds (the stateless off-server drive:
+    /// `orchestrate_plugin_drive` with `state_builder=offserver`, incl. the
+    /// local drive) render with default typing until the worker forwards
+    /// `template_strict_types`. Pure, so it is unit-tested.
+    pub fn template_strict_types_startup_warning(&self) -> Option<String> {
+        let worker_built = self.orchestrate_plugin_drive
+            && matches!(self.state_builder, StateBuilder::Offserver);
+        (self.template_options.strict_types && worker_built).then(|| {
+            "NOETL_TEMPLATE_STRICT_TYPES is on, but strict template typing is NOT in effect \
+             for worker-forwarded drive paths (NOETL_STATE_BUILDER=offserver with the \
+             plug-in drive: the stateless off-server drive and the local drive) until the \
+             worker forwards `template_strict_types` onto the OrchestrateInput it builds; \
+             those drives keep today's typing. (Compiled playbooks always keep today's \
+             typing.)"
+                .to_string()
+        })
     }
 
     /// Load configuration from an iterator of `(name, value)` pairs.
@@ -1469,6 +1533,70 @@ mod tests {
             crate::env_flag::TEMPLATE_STRICT_TYPES.var(),
             "NOETL_TEMPLATE_STRICT_TYPES"
         );
+    }
+
+    /// noetl/server#623 review: the raw-value decision behind `from_env`, on /
+    /// off / unset / invalid.
+    #[test]
+    fn template_options_from_raw_values() {
+        assert!(!template_options_from_raw(None).strict_types, "unset");
+        for on in ["1", "true", "yes", "on", " TRUE ", "On"] {
+            assert!(template_options_from_raw(Some(on)).strict_types, "{on:?}");
+        }
+        for off in ["0", "false", "no", "off", "\tOFF\n"] {
+            assert!(!template_options_from_raw(Some(off)).strict_types, "{off:?}");
+        }
+        for invalid in ["", "  ", "enabled", "y", "2", "bogus"] {
+            assert!(
+                !template_options_from_raw(Some(invalid)).strict_types,
+                "{invalid:?}: unrecognised is off"
+            );
+        }
+        assert_eq!(
+            template_options_from_raw(None),
+            noetl_orchestrate_core::template::TemplateOptions::default(),
+            "unset is exactly the default options"
+        );
+    }
+
+    /// noetl/server#623 review: the startup WARN fires only with strict typing
+    /// on AND the worker-built (stateless off-server) drive topology.
+    #[test]
+    fn template_strict_types_startup_warning_only_for_worker_built_drives() {
+        let strict = template_options_from_raw(Some("on"));
+        for (strict_on, plugin_drive, builder, warns) in [
+            (true, true, StateBuilder::Offserver, true),
+            (true, true, StateBuilder::Server, false),
+            (true, false, StateBuilder::Offserver, false),
+            (false, true, StateBuilder::Offserver, false),
+            (false, false, StateBuilder::Server, false),
+        ] {
+            let cfg = AppConfig {
+                template_options: if strict_on {
+                    strict
+                } else {
+                    Default::default()
+                },
+                orchestrate_plugin_drive: plugin_drive,
+                state_builder: builder,
+                ..AppConfig::default()
+            };
+            let w = cfg.template_strict_types_startup_warning();
+            assert_eq!(
+                w.is_some(),
+                warns,
+                "strict={strict_on} plugin_drive={plugin_drive} builder={builder:?}: {w:?}"
+            );
+            if let Some(msg) = w {
+                assert!(
+                    msg.contains("NOT in effect") && msg.contains("template_strict_types"),
+                    "{msg}"
+                );
+            }
+        }
+        assert!(AppConfig::default()
+            .template_strict_types_startup_warning()
+            .is_none());
     }
 
     #[test]

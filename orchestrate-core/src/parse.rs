@@ -1123,8 +1123,10 @@ impl Warnings {
             RULE_MIXED_TEMPLATE_GUARD,
             format!(
                 "Step '{label}': guard {path} = {guard:?} mixes template tokens with other text. \
-                 The runtime renders it and treats any non-empty text as true, so the comparison \
-                 outside the braces is never evaluated and the guard almost always fires. Write the \
+                 The runtime renders it and tests the rendered TEXT for truthiness: the comparison \
+                 outside the braces is never evaluated, and arbitrary rendered text is truthy unless \
+                 it is one of the runtime's false-like spellings (empty, false, 0, no, none, null, \
+                 off, {{}}, []), so the guard almost always fires. Write the \
                  whole condition as one expression, e.g. \"{{{{ a == 'false' }}}}\", or without \
                  braces, e.g. \"a == 'false'\". (noetl/server#623; a parse error in a future major.)"
             ),
@@ -2883,11 +2885,41 @@ workflow:
 
     #[test]
     fn whole_expression_and_bare_guards_do_not_warn() {
-        for guard in ["{{ x == 'y' }}", "n > 5"] {
+        for guard in [
+            "{{ x == 'y' }}",
+            "n > 5",
+            "{{ a }}",
+            // Quoted delimiters inside one expression are not a second token.
+            "{{ x == '{{' }}",
+            // No syntactic tag: the runtime wraps it in `{{ }}`.
+            "x == '{{'",
+        ] {
             for location in ["step", "arc", "list"] {
                 let w = mixed_guard_warnings(&mixed_guard_doc(location, guard));
                 assert!(w.is_empty(), "{guard:?} at {location}: {w:?}");
             }
+        }
+        // A non-string `when:` is the decoder's business, not this rule's.
+        for location in ["step", "arc", "list"] {
+            let yaml = mixed_guard_doc(location, "PLACEHOLDER")
+                .replace("\"PLACEHOLDER\"", "true");
+            assert!(yaml.contains("when: true"), "{yaml}");
+            let v: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            let w: Vec<_> = playbook_warnings(&v)
+                .into_iter()
+                .filter(|w| w.rule == RULE_MIXED_TEMPLATE_GUARD)
+                .collect();
+            assert!(w.is_empty(), "when: true at {location}: {w:?}");
+        }
+    }
+
+    /// Detector edge cases reach the parse warning: text after the first
+    /// syntactic `}}` warns (noetl/server#623 review).
+    #[test]
+    fn text_after_the_first_closing_delimiter_warns() {
+        for guard in ["{{ a }} == 'x' }}", "{{ a }} {{ b }}"] {
+            let w = mixed_guard_warnings(&mixed_guard_doc("step", guard));
+            assert_eq!(w.len(), 1, "{guard:?}: {w:?}");
         }
     }
 
