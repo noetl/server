@@ -490,8 +490,8 @@ pub struct AppConfig {
     /// **Template rendering options** (noetl/server#623). Not an envy field:
     /// [`AppConfig::from_env`] sets `strict_types` from
     /// `NOETL_TEMPLATE_STRICT_TYPES` through the house vocabulary
-    /// ([`crate::env_flag::TEMPLATE_STRICT_TYPES`], default off), once, at
-    /// startup (same answer as `template_options_from_raw`). The renderer never reads the
+    /// ([`crate::env_flag::TEMPLATE_STRICT_TYPES`] and its `enabled_from`,
+    /// default off), once, at startup. The renderer never reads the
     /// environment.
     ///
     /// Where it takes effect: the in-process drive, the start-step dispatch,
@@ -503,8 +503,9 @@ pub struct AppConfig {
     ///   the plug-in drive: the stateless off-server drive and the local
     ///   drive). The server only sends `template_strict_types` in the dispatch
     ///   args (and only when on: absent means off); the worker builds the
-    ///   `OrchestrateInput` and must forward it, which it does not do yet, so those drives keep today's typing (the
-    ///   start step, dispatched by the server, is strict). `from_env` logs one
+    ///   `OrchestrateInput` and must forward it, which it does not do yet, so
+    ///   those drives keep today's typing (the start step, dispatched by the
+    ///   server, is strict). `from_env` logs one
     ///   WARN at startup for this combination
     ///   ([`Self::template_strict_types_startup_warning`]).
     /// - Compiled playbooks (`plugins/playbook-wasm`): they always build a
@@ -1240,20 +1241,6 @@ fn default_offserver_tail_cap() -> usize {
     64
 }
 
-/// The template options for a raw `NOETL_TEMPLATE_STRICT_TYPES` value (`None` =
-/// unset): house vocabulary, so a recognised "on" spelling turns strict typing
-/// on, and unset, empty, "off" spellings and unrecognised values leave it off
-/// (noetl/server#623). Pure (no environment, no logging), so the vocabulary is
-/// unit-tested here; [`AppConfig::from_env`] reaches the same answer through
-/// `OffFlag::enabled_from`, which also logs the WARN for an unrecognised value.
-#[cfg(test)]
-pub fn template_options_from_raw(
-    raw: Option<&str>,
-) -> noetl_orchestrate_core::template::TemplateOptions {
-    noetl_orchestrate_core::template::TemplateOptions::default()
-        .with_strict_types(crate::env_flag::OffFlag::eval(raw))
-}
-
 impl AppConfig {
     /// Load configuration from environment variables.
     ///
@@ -1271,9 +1258,9 @@ impl AppConfig {
         let mut config = Self::from_vars(std::env::vars())?;
         let flag = crate::env_flag::TEMPLATE_STRICT_TYPES;
         let raw = std::env::var(flag.var()).ok();
-        // Evaluated once. Same answer as the pure `template_options_from_raw`
-        // (both end in `OffFlag::eval`); `enabled_from` also logs the house
-        // WARN for an unrecognised value.
+        // Evaluated once (house vocabulary, unit-tested through
+        // `enabled_from` itself); it also logs the house WARN for an
+        // unrecognised value.
         config.template_options = noetl_orchestrate_core::template::TemplateOptions::default()
             .with_strict_types(flag.enabled_from(raw.as_deref()));
         if let Some(msg) = config.template_strict_types_startup_warning() {
@@ -1538,26 +1525,33 @@ mod tests {
         );
     }
 
-    /// noetl/server#623 review: the raw-value decision behind `from_env`, on /
-    /// off / unset / invalid.
+    /// noetl/server#623 review r3: the raw-value decision `from_env` makes,
+    /// tested through the very call it uses
+    /// (`env_flag::TEMPLATE_STRICT_TYPES.enabled_from`), on / off / unset /
+    /// invalid, and the `TemplateOptions` it builds from it.
     #[test]
-    fn template_options_from_raw_values() {
-        assert!(!template_options_from_raw(None).strict_types, "unset");
+    fn template_strict_types_flag_values() {
+        use noetl_orchestrate_core::template::TemplateOptions;
+        let flag = crate::env_flag::TEMPLATE_STRICT_TYPES;
+        let options = |raw: Option<&str>| {
+            TemplateOptions::default().with_strict_types(flag.enabled_from(raw))
+        };
+        assert!(!flag.enabled_from(None), "unset");
         for on in ["1", "true", "yes", "on", " TRUE ", "On"] {
-            assert!(template_options_from_raw(Some(on)).strict_types, "{on:?}");
+            assert!(flag.enabled_from(Some(on)), "{on:?}");
+            assert!(options(Some(on)).strict_types, "{on:?}");
         }
         for off in ["0", "false", "no", "off", "\tOFF\n"] {
-            assert!(!template_options_from_raw(Some(off)).strict_types, "{off:?}");
+            assert!(!flag.enabled_from(Some(off)), "{off:?}");
+            assert!(!options(Some(off)).strict_types, "{off:?}");
         }
         for invalid in ["", "  ", "enabled", "y", "2", "bogus"] {
-            assert!(
-                !template_options_from_raw(Some(invalid)).strict_types,
-                "{invalid:?}: unrecognised is off"
-            );
+            assert!(!flag.enabled_from(Some(invalid)), "{invalid:?}: unrecognised is off");
+            assert!(!options(Some(invalid)).strict_types, "{invalid:?}");
         }
         assert_eq!(
-            template_options_from_raw(None),
-            noetl_orchestrate_core::template::TemplateOptions::default(),
+            options(None),
+            TemplateOptions::default(),
             "unset is exactly the default options"
         );
     }
@@ -1566,7 +1560,8 @@ mod tests {
     /// on AND the worker-built (stateless off-server) drive topology.
     #[test]
     fn template_strict_types_startup_warning_only_for_worker_built_drives() {
-        let strict = template_options_from_raw(Some("on"));
+        let strict = noetl_orchestrate_core::template::TemplateOptions::default()
+            .with_strict_types(crate::env_flag::TEMPLATE_STRICT_TYPES.enabled_from(Some("on")));
         for (strict_on, plugin_drive, builder, warns) in [
             (true, true, StateBuilder::Offserver, true),
             (true, true, StateBuilder::Server, false),

@@ -50,7 +50,9 @@ pub struct OrchestrateInput {
     /// `NOETL_TEMPLATE_STRICT_TYPES`, noetl/server#623). The guest has no
     /// environment, so the host passes the value it read at startup.
     /// `#[serde(default)]`: an older host that omits it renders as before.
-    #[serde(default)]
+    /// Serialized only when `true`, so a default-mode input keeps its old
+    /// wire shape (absent means off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub template_strict_types: bool,
 }
 
@@ -77,8 +79,8 @@ pub struct OrchestrateStateInput {
     pub atomic_item_context: bool,
     /// Exact-token-only typing (noetl/server#623); see
     /// [`OrchestrateInput::template_strict_types`]. Back-compatible default
-    /// (false).
-    #[serde(default)]
+    /// (false); serialized only when `true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub template_strict_types: bool,
 }
 
@@ -475,6 +477,24 @@ workflow:
         }))
         .unwrap();
         assert!(!old_events.template_strict_types);
+
+        // Review r3 (Claude P3-5): serialized only when on, both structs.
+        let off = serde_json::to_value(&old_events).unwrap();
+        assert!(off.get("template_strict_types").is_none(), "{off}");
+        let on = serde_json::to_value(OrchestrateInput {
+            template_strict_types: true,
+            ..old_events
+        })
+        .unwrap();
+        assert_eq!(on["template_strict_types"], serde_json::json!(true));
+        let off_state = serde_json::to_value(&decoded).unwrap();
+        assert!(off_state.get("template_strict_types").is_none());
+        let on_state = serde_json::to_value(OrchestrateStateInput {
+            template_strict_types: true,
+            ..decoded
+        })
+        .unwrap();
+        assert_eq!(on_state["template_strict_types"], serde_json::json!(true));
     }
 
     /// A malformed input yields the error envelope, not a panic — the scheduler

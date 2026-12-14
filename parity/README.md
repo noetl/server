@@ -45,23 +45,29 @@ Default behaviour is unchanged: every `today` row still holds.
   (quoted strings and nested brackets inside a tag are skipped; the tag ends at
   the first syntactic `}}`): `"{{ x == '{{' }}"` is one expression and does not
   warn, `"{{ a }} == 'x' }}"` and `"{{ a }}{{ b }}"` warn, and `"x == '{{'"`
-  (no syntactic tag) does not. Only the top level counts, outside any
-  `{% %}` block (depth from each tag's first word: `if`/`for`/`with`/
-  `filter`/`macro`/`call`/`autoescape`/`block` and a `set` without `=` open,
-  `end*` closes): `"{% set v = a %}{{ v }} == 'false'"` and
-  `"{{ a }} == 'x'{% if b %}{% endif %}"` warn, `"{% if a %}true{% endif %}"`
-  does not. Documented gaps, all "no warning" (no false positives): a block
-  structure it does not understand (unknown tag word, `{% raw %}`, unbalanced
-  or unclosed blocks), an unterminated tag (`"{{ a }} == {{ b"`: the runtime
-  refuses to render it), and a block's output next to text
-  (`"{% if a %}x{% endif %} == 'y'"`). The CLI's copy still counts raw `{{`
-  substrings; it must adopt this core function in Phase 2.
+  (no syntactic tag) does not. Bracket nesting inside a tag is strict: a
+  `)`/`]`/`}` that closes nothing or the wrong opener makes the tag malformed
+  (`"{{ ) }} == 'x'"`), and a malformed or unterminated tag
+  (`"{{ a }} == {{ b"`) is not warned: the runtime refuses to render it, which
+  is the finding. `{# #}` comments render as nothing and do not stop the check.
+  **Deliberate scope limit:** guards containing `{% %}` blocks are not
+  analyzed; no false positives; a later phase can add block analysis. Any guard
+  with a `{% %}` block or statement tag gets no warning, including these, which
+  do render truthy text and are intentionally NOT warned:
+  `"{{ a }}{% if b %}x{% endif %}"`, `"{% if b %}{{ a }} == 'x'{% endif %}"`,
+  `"{% set v = a %}{{ v }} == 'false'"`. The whole-block guard
+  `"{% if a %}true{% endif %}"` is not warned either. The CLI's copy still
+  counts raw `{{` substrings; it must adopt this core function in Phase 2.
 - **Strict exact tokens:** a leaf is exact when it is one `{{ ... }}` tag with
   only whitespace and `{# #}` comments around it (`"{{ n }}{# note #}"` is
-  typed like `"{{ n }}"`). Its structured/null `| tojson` retry takes the
-  expression from the scanner's tag with `-`/`+` trim markers stripped, so
-  `"{{ {'marker': '{{', 'value': n} }}"` and `"{{- obj -}}"` keep a `null`
-  field as `null`. The default-mode and loop retry is unchanged.
+  typed like `"{{ n }}"`). When its first render looks like a JSON container
+  but does not parse, it is retried as `{{ (<expr>) | tojson }}`, with the
+  expression taken from the scanner's tag (`-`/`+` trim markers stripped),
+  parenthesised so `tojson` covers the whole expression, and without the
+  default mode's `tojson` substring test. So `"{{ {'marker': '{{', 'value': n} }}"`,
+  `"{{- obj -}}"`, `"{{ tojson_obj }}"`, `"{{ obj if c else 1 }}"` and
+  `"{{ obj or {} }}"` keep a `null` field as `null`. The default-mode and loop
+  retry is unchanged.
 - **Not reached by the flag yet:**
   - templates the worker re-renders itself (deferred `keychain.*` leaves,
     unresolved pipeline sub-task fields);

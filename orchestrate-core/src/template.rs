@@ -187,8 +187,9 @@ impl TemplateRenderer {
     /// behaviour.  See noetl/ai-meta#89.
     ///
     /// Default mode and [`Self::render_to_value`] (loops) only: its raw
-    /// `{{` count and plain slice are kept as they were. Strict exact leaves
-    /// use the scanner-aware [`Self::retry_expr_as_json`] (noetl/server#623).
+    /// `{{` count, plain slice, `tojson` substring test and unparenthesised
+    /// `| tojson` are kept as they were. Strict exact leaves use
+    /// [`Self::retry_strict_expr_as_json`] (noetl/server#623).
     fn retry_single_expr_as_json(
         &self,
         template: &str,
@@ -198,22 +199,39 @@ impl TemplateRenderer {
         if !(t.starts_with("{{") && t.ends_with("}}") && t.matches("{{").count() == 1) {
             return None;
         }
-        self.retry_expr_as_json(t[2..t.len() - 2].trim(), context)
-    }
-
-    /// Render `{{ <inner> | tojson }}` and parse it as JSON; `None` when
-    /// `inner` is empty, already uses `tojson`, or the result does not parse.
-    fn retry_expr_as_json(
-        &self,
-        inner: &str,
-        context: &HashMap<String, serde_json::Value>,
-    ) -> Option<serde_json::Value> {
+        let inner = t[2..t.len() - 2].trim();
         if inner.is_empty() || inner.contains("tojson") {
             return None;
         }
         let json_tmpl = format!("{{{{ {} | tojson }}}}", inner);
         let rendered = self.render(&json_tmpl, context).ok()?;
         serde_json::from_str::<serde_json::Value>(&rendered).ok()
+    }
+
+    /// The strict exact-leaf retry (noetl/server#623): render
+    /// `{{ (<inner>) | tojson }}` and parse it as JSON. Called on the same
+    /// trigger as the legacy retry (the first render looks like a container
+    /// but is not valid JSON), without its `tojson` substring test, so
+    /// `{{ tojson_obj }}` and `{{ {'marker': 'tojson', 'v': n} }}` are
+    /// retried too. The parentheses make `tojson` apply to the whole
+    /// expression: `{{ obj if c else 1 }}`, `{{ obj or {} }}`.
+    ///
+    /// `None` (keep the first render as a string) when `inner` is empty, the
+    /// retry fails to render or parse, or it yields a JSON string: that
+    /// string is the first render's text, which the caller keeps anyway.
+    fn retry_strict_expr_as_json(
+        &self,
+        inner: &str,
+        context: &HashMap<String, serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        if inner.is_empty() {
+            return None;
+        }
+        let json_tmpl = format!("{{{{ ({}) | tojson }}}}", inner);
+        let rendered = self.render(&json_tmpl, context).ok()?;
+        serde_json::from_str::<serde_json::Value>(&rendered)
+            .ok()
+            .filter(|v| !v.is_string())
     }
 
     /// Render one string leaf of a structure rendered by [`Self::render_value`]
@@ -226,9 +244,10 @@ impl TemplateRenderer {
     /// `"id-{{ n }}"` stay strings (noetl/server#623).
     ///
     /// A strict exact leaf is typed like [`Self::render_to_value`], but its
-    /// structured/null `| tojson` retry takes the expression from the
-    /// scanner's tag (trim markers stripped), so `"{{ {'m': '{{', 'v': n} }}"`
-    /// and `"{{- obj -}}"` round-trip a `null` field like `"{{ obj }}"` does.
+    /// structured/null `| tojson` retry ([`Self::retry_strict_expr_as_json`])
+    /// takes the expression from the scanner's tag (trim markers stripped),
+    /// so `"{{ {'m': '{{', 'v': n} }}"`, `"{{- obj -}}"`, `"{{ tojson_obj }}"`
+    /// and `"{{ obj or {} }}"` round-trip a `null` field like `"{{ obj }}"`.
     fn render_leaf(
         &self,
         template: &str,
@@ -239,7 +258,9 @@ impl TemplateRenderer {
                 Some(tag) => {
                     let inner = expr_tag_inner(tag);
                     let rendered = self.render(template, context)?;
-                    Ok(type_rendered_text(rendered, || self.retry_expr_as_json(inner, context)))
+                    Ok(type_rendered_text(rendered, || {
+                        self.retry_strict_expr_as_json(inner, context)
+                    }))
                 }
                 None => self
                     .render(template, context)
@@ -583,11 +604,14 @@ enum Segment {
 /// - Inside `{{ }}` and `{% %}`, single- and double-quoted strings (with `\`
 ///   escapes) are skipped, so `{{ x == '}}' }}` is one tag, and `(`/`[`/`{`
 ///   nesting is tracked, so `{{ {'a': {'b': 1}} }}` closes at the outer `}}`
-///   only. The tag ends at the first closing delimiter at depth 0.
+///   only. The tag ends at the first closing delimiter with nothing open.
 /// - A comment ends at the first `#}`.
 /// - An opener with no syntactic close (`x == '{{'`, `{{ a`) is not a tag: it
 ///   and everything after it are text. (The engine would refuse such a template
 ///   if it rendered it; the runtime wraps a guard without `}}` in `{{ }}`.)
+/// - So is a malformed tag: a `)`, `]` or `}` inside it that closes nothing
+///   (`{{ ) }}`, `{{ a } }}`) or the wrong opener (`{{ (a] }}`). The engine
+///   refuses those too.
 ///
 /// Not modelled: `{% raw %}` blocks and custom delimiters (neither is used by
 /// playbooks).
@@ -599,9 +623,10 @@ fn scan_template_segments(s: &str) -> Vec<(Segment, &str)> {
 }
 
 /// [`scan_template_segments`] plus whether the scan stopped at an opener that
-/// never closes (`"{{ a }} == {{ b"`, `"{{ a }} {# x"`). The engine refuses
-/// such a template when it renders it, so callers judging the template's
-/// SHAPE (the mixed-guard warning) skip it: the runtime error is the finding.
+/// never closes (`"{{ a }} == {{ b"`, `"{{ a }} {# x"`) or at a malformed tag
+/// (`"{{ ) }} == 'x'"`). The engine refuses such a template when it renders
+/// it, so callers judging the template's SHAPE (the mixed-guard warning) skip
+/// it: the runtime error is the finding.
 fn scan_template(s: &str) -> (Vec<(Segment, &str)>, bool) {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -620,7 +645,7 @@ fn scan_template(s: &str) -> (Vec<(Segment, &str)>, bool) {
         };
         let Some(end) = template_tag_end(b, i + 2, kind) else {
             unterminated = true;
-            break; // unterminated: the rest is text
+            break; // unterminated or malformed: the rest is text
         };
         if text_start < i {
             out.push((Segment::Text, &s[text_start..i]));
@@ -636,8 +661,8 @@ fn scan_template(s: &str) -> (Vec<(Segment, &str)>, bool) {
 }
 
 /// Byte index just past the closing delimiter of the `kind` tag whose body
-/// starts at `i`, or `None` when it never closes. See
-/// [`scan_template_segments`].
+/// starts at `i`, or `None` when it never closes or is malformed (a closer
+/// with no matching opener). See [`scan_template_segments`].
 fn template_tag_end(b: &[u8], mut i: usize, kind: Segment) -> Option<usize> {
     if kind == Segment::Comment {
         return b[i..]
@@ -646,7 +671,8 @@ fn template_tag_end(b: &[u8], mut i: usize, kind: Segment) -> Option<usize> {
             .map(|p| i + p + 2);
     }
     let close = if kind == Segment::Expr { b'}' } else { b'%' };
-    let mut depth = 0usize;
+    // The closer each open `(`/`[`/`{` expects, innermost last.
+    let mut open: Vec<u8> = Vec::new();
     while i < b.len() {
         match b[i] {
             q @ (b'\'' | b'"') => {
@@ -661,10 +687,16 @@ fn template_tag_end(b: &[u8], mut i: usize, kind: Segment) -> Option<usize> {
                     return None; // unterminated string
                 }
             }
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' => depth = depth.saturating_sub(1),
-            b'}' if depth > 0 => depth -= 1,
-            c if c == close && depth == 0 && b.get(i + 1) == Some(&b'}') => return Some(i + 2),
+            b'(' => open.push(b')'),
+            b'[' => open.push(b']'),
+            b'{' => open.push(b'}'),
+            c @ (b')' | b']' | b'}') if !open.is_empty() => {
+                if open.pop() != Some(c) {
+                    return None; // mismatched closer: malformed
+                }
+            }
+            c if c == close && open.is_empty() && b.get(i + 1) == Some(&b'}') => return Some(i + 2),
+            b')' | b']' | b'}' => return None, // unmatched closer: malformed
             _ => {}
         }
         i += 1;
@@ -729,97 +761,41 @@ fn expr_tag_inner(tag: &str) -> &str {
 /// `prefix False` (truthy). The comparison outside the braces is never
 /// evaluated. noetl/server#623.
 ///
-/// Only the TOP LEVEL counts, outside any `{% %}` block (depth 0). Mixed: at
-/// least one top-level `{{ }}` tag plus non-whitespace top-level text
-/// (`"{{ a }} == 'x' }}"` included: its tag ends at the first `}}`;
-/// `"{% set v = a %}{{ v }} == 'false'"`; `"{{ a }} == 'x'{% if b %}{% endif %}"`),
-/// or two or more top-level `{{ }}` tags (`"{{ a }}{{ b }}"`,
-/// `"{{ a }} {{ b }}"`), which render to concatenated text.
+/// Mixed: at least one `{{ }}` tag plus non-whitespace text outside the tags
+/// (`"{{ a }} == 'x' }}"` included: its tag ends at the first `}}`), or two or
+/// more `{{ }}` tags (`"{{ a }}{{ b }}"`, `"{{ a }} {{ b }}"`), which render to
+/// concatenated text.
 ///
 /// Not mixed: one whole-string expression (`"{{ x == 'y' }}"`,
 /// `"{{ x == '{{' }}"`), plain expression text with no syntactic tag
 /// (`"n > 5"`, `"x == '{{'"`: the runtime wraps it in `{{ }}` and evaluates
-/// it), comments (`{# #}`, rendered as nothing), and text or tags inside a
-/// block (`"{% if a %}true{% endif %}"`, a legitimate way to compute the
-/// guard's text).
+/// it), and comments (`{# #}`, rendered as nothing).
 ///
-/// Block depth comes from each `{% %}` tag's first word: `if`, `for`, `with`,
-/// `filter`, `macro`, `call`, `autoescape`, `block` and a `set` without `=`
-/// open a block, `end*` closes one, `elif`/`else` (and `include`, `import`,
-/// `from`, `extends`, `do`, `break`, `continue`, an assigning `set`) keep the
-/// depth.
+/// Deliberate scope limit: guards containing `{% %}` blocks are not analyzed;
+/// no false positives; a later phase can add block analysis. Any guard with a
+/// `{% %}` block or statement tag returns `false`, including these, which do
+/// render truthy text and are intentionally NOT warned:
+/// `"{{ a }}{% if b %}x{% endif %}"`, `"{% if b %}{{ a }} == 'x'{% endif %}"`,
+/// `"{% set v = a %}{{ v }} == 'false'"`. The whole-block guard
+/// `"{% if a %}true{% endif %}"` (a legitimate way to compute the guard's
+/// text) is not warned either.
 ///
-/// Documented gaps, all "do not warn" so there are no false positives: a
-/// guard whose block structure is not understood (an unknown or empty tag
-/// word, `{% raw %}`, an unbalanced `end*`, a block left open), a guard with
-/// an unterminated tag (`"{{ a }} == {{ b"`, `"{{ a }} {# x"`: the runtime
-/// refuses to render it, which is the finding), and a block's OUTPUT next to
-/// text (`"{% if a %}x{% endif %} == 'y'"`): only `{{ }}` tags count as
-/// expressions.
+/// Also not warned, for the same reason: a guard with an unterminated or
+/// malformed tag (`"{{ a }} == {{ b"`, `"{{ a }} {# x"`, `"{{ ) }} == 'x'"`).
+/// The runtime refuses to render it, which is the finding.
 ///
 /// Phase 2: the CLI copy (noetl/cli `executor/src/condition.rs:149`, which
 /// still counts raw `{{` substrings) must adopt this core function.
 pub fn is_mixed_template_guard(guard: &str) -> bool {
-    let (segments, unterminated) = scan_template(guard.trim());
-    if unterminated {
+    let (segments, malformed) = scan_template(guard.trim());
+    if malformed || segments.iter().any(|(k, _)| *k == Segment::Block) {
         return false;
     }
-    let mut depth = 0usize;
-    let mut exprs = 0usize;
-    let mut text = false;
-    for (kind, t) in segments {
-        match kind {
-            Segment::Block => match block_tag_effect(t) {
-                Some(BlockEffect::Open) => depth += 1,
-                Some(BlockEffect::Close) => match depth.checked_sub(1) {
-                    Some(d) => depth = d,
-                    None => return false, // unbalanced: not understood
-                },
-                Some(BlockEffect::Keep) => {}
-                None => return false, // unknown tag: not understood
-            },
-            Segment::Expr if depth == 0 => exprs += 1,
-            Segment::Text if depth == 0 && !t.trim().is_empty() => text = true,
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return false; // a block left open: not understood
-    }
+    let exprs = segments.iter().filter(|(k, _)| *k == Segment::Expr).count();
+    let text = segments
+        .iter()
+        .any(|(k, t)| *k == Segment::Text && !t.trim().is_empty());
     exprs > 1 || (exprs == 1 && text)
-}
-
-/// How a `{% %}` tag changes block depth (see [`is_mixed_template_guard`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockEffect {
-    Open,
-    Close,
-    Keep,
-}
-
-/// The depth effect of one `{% ... %}` tag from the scanner, from its first
-/// word; `None` when the tag is not understood (the caller then does not
-/// warn).
-fn block_tag_effect(tag: &str) -> Option<BlockEffect> {
-    // The scanner's Block segments start with `{%` and end with `%}` (ASCII).
-    let body = tag.strip_prefix("{%")?.strip_suffix("%}")?;
-    let is_marker = |c: char| c == '-' || c == '+';
-    let body = body.strip_prefix(is_marker).unwrap_or(body);
-    let body = body.strip_suffix(is_marker).unwrap_or(body);
-    let word = body.split_whitespace().next()?;
-    Some(match word {
-        "if" | "for" | "with" | "filter" | "macro" => BlockEffect::Open,
-        "call" | "autoescape" | "block" => BlockEffect::Open,
-        // `{% set x = v %}` assigns; `{% set x %}...{% endset %}` is a block.
-        "set" if body.contains('=') => BlockEffect::Keep,
-        "set" => BlockEffect::Open,
-        "elif" | "else" | "do" | "break" | "continue" => BlockEffect::Keep,
-        "include" | "import" | "from" | "extends" => BlockEffect::Keep,
-        // `raw` is an opener whose body the scanner does not model.
-        "raw" => return None,
-        w if w.starts_with("end") => BlockEffect::Close,
-        _ => return None,
-    })
 }
 
 /// True when the dotted `path` resolves to a present key in `context`.
@@ -1971,13 +1947,9 @@ mod strict_types {
             // `x == '` + value + `'`, which is truthy text.
             "x == '{{ n }}'",
             "{{ x == '}}' }} and y",
-            // Top-level token plus text next to a `{% %}` tag (r2: blocks no
-            // longer switch the check off).
-            "{% set v = a %}{{ v }} == 'false'",
-            "{{ a }} == 'x'{% if b %}{% endif %}",
-            "{%- set v = a -%}{{ v }} and x",
-            "{% if b %}y{% endif %}{{ a }} == 'x'",
-            "{% if b %}{{ c }}{% endif %}{{ a }}{{ d }}",
+            // Valid nested containers inside a tag, then text.
+            "{{ {'a': [1, (2)]} }} == 'x'",
+            "{{ f([a], {'k': (b)}) }} and y",
         ] {
             assert!(is_mixed_template_guard(g), "{g:?} is mixed");
         }
@@ -1993,31 +1965,59 @@ mod strict_types {
             "{{ a",
             // A comment renders as nothing.
             "{# why #}{{ a == 1 }}",
-            // Whole blocks compute the guard's text: text and tokens inside a
-            // block are not top level.
+            // A whole block computes the guard's text: legitimate.
             "{% if a %}true{% endif %}",
-            "{% if a %}true{% elif b %}{{ c }} x{% else %}false{% endif %}",
             "{%- if a -%} true {%- endif -%}",
-            "{% for i in xs %}{{ i }},{% endfor %}",
-            "{% set v %}{{ a }} b{% endset %}{{ v }}",
-            "{% set v = a %}{{ v }}",
-            "{{ a }}{% if b %}x{% endif %}",
-            // Documented gap: a block's OUTPUT is not counted as a token.
-            "{% if a %}x{% endif %} == 'y'",
-            // Not understood, so not judged (no false positives).
-            "{% raw %}{{ a }}{% endraw %} == 'x'",
-            "{% unknown %}{{ a }} == 'x'",
-            "{% %}{{ a }} == 'x'",
-            "{% endif %}{{ a }} == 'x'",
-            "{% if b %}{{ a }} == 'x'",
             // Unterminated after a valid tag: the runtime refuses to render it.
             "{{ a }} == {{ b",
             "{{ a }} {# x",
             "{{ a }} == 'x' {% if b",
             "{{ a }} == '{{'",
+            // Malformed: a closer with no (or the wrong) opener (Codex r3 P3).
+            "{{ ) }} == 'x'",
+            "{{ ] }} == 'x'",
+            "{{ a } }} == 'x'",
+            "{{ (a] }} == 'x'",
+            "x {{ f(a)) }}",
         ] {
             assert!(!is_mixed_template_guard(g), "{g:?} is not mixed");
         }
+    }
+
+    /// Deliberate scope limit (noetl/server#623 review r3): a guard with any
+    /// `{% %}` block or statement tag is not analyzed, so it is never warned,
+    /// even when it renders truthy text. No false positives; a later phase can
+    /// add block analysis.
+    #[test]
+    fn mixed_guard_detector_skips_guards_with_blocks() {
+        for g in [
+            // Out of scope: these DO render truthy text, but are not warned.
+            "{{ a }}{% if b %}x{% endif %}",
+            "{% if b %}{{ a }} == 'x'{% endif %}",
+            "{% set v = a %}{{ v }} == 'false'",
+            "{% if b %}{{ a }} == 'x'{% else %}false{% endif %}",
+            "{{ a }} == 'x'{% if b %}{% endif %}",
+            "{%- set v = a -%}{{ v }} and x",
+            "{% if b %}y{% endif %}{{ a }} == 'x'",
+            "{% if a %}x{% endif %} == 'y'",
+            // Out of scope: malformed block structure (the runtime refuses).
+            "{% if b %}{% endfor %}{{ a }} == 'x'",
+            "{% else %}{{ a }} == 'x'",
+            "{% raw %}{{ a }}{% endraw %} == 'x'",
+            "{% unknown %}{{ a }} == 'x'",
+            "{% %}{{ a }} == 'x'",
+            "{% if b %}{{ a }} == 'x'",
+            // Legitimate whole-block guards.
+            "{% if a %}true{% endif %}",
+            "{% if a %}true{% elif b %}{{ c }} x{% else %}false{% endif %}",
+            "{% for i in xs %}{{ i }},{% endfor %}",
+            "{% set v %}{{ a }} b{% endset %}{{ v }}",
+            "{% set v = a %}{{ v }}",
+        ] {
+            assert!(!is_mixed_template_guard(g), "{g:?} is not warned (out of scope)");
+        }
+        // Comments are not blocks: a guard with one is still analyzed.
+        assert!(is_mixed_template_guard("{# c #}{{ a }} == 'x'"));
     }
 
     /// The scanner reports an opener that never closes (r2), and only then.
@@ -2044,28 +2044,44 @@ mod strict_types {
         }
     }
 
-    /// Block-tag depth effects (r2).
+    /// Codex r3 P3: bracket nesting inside a tag is strict, like the engine's
+    /// lexer. A `)`, `]` or `}` that closes nothing, or the wrong opener,
+    /// makes the tag malformed; valid nested containers still scan as one tag.
     #[test]
-    fn block_tag_effects() {
-        use super::BlockEffect::{Close, Keep, Open};
-        for (tag, want) in [
-            ("{% if a %}", Some(Open)),
-            ("{%- for x in y -%}", Some(Open)),
-            ("{%+ with a = 1 %}", Some(Open)),
-            ("{% set v %}", Some(Open)),
-            ("{% set v | upper %}", Some(Open)),
-            ("{% set v = a %}", Some(Keep)),
-            ("{% elif b %}", Some(Keep)),
-            ("{% else %}", Some(Keep)),
-            ("{% endif %}", Some(Close)),
-            ("{%- endfor -%}", Some(Close)),
-            ("{% endset %}", Some(Close)),
-            ("{% raw %}", None),
-            ("{% %}", None),
-            ("{% bogus %}", None),
+    fn scanner_rejects_unmatched_closers() {
+        for s in [
+            "{{ ) }}",
+            "{{ ] }}",
+            "{{ a } }}",
+            "{{ ) }} == 'x'",
+            "{{ ] }} == 'x'",
+            "{{ } }} == 'x'",
+            "{{ (a] }}",
+            "{{ [a) }}",
+            "{{ {'a': 1) }}",
+            "{{ f(a)) }}",
+            "{% if a) %}",
+            "{% set v = } %}",
+            "{{ a }} == {{ ) }}",
         ] {
-            assert_eq!(block_tag_effect(tag), want, "{tag:?}");
+            assert!(scan_template(s).1, "{s:?} is malformed");
+            assert!(!is_exact_template_token(s), "{s:?} is not an exact token");
+            assert!(!is_mixed_template_guard(s), "{s:?} is not warned");
         }
+        for s in [
+            "{{ (a) }}",
+            "{{ [a, [b]] }}",
+            "{{ {'a': {'b': (1)}} }}",
+            "{{ f([a], {'k': (b)}) }}",
+            "{{ ')' ~ ']' ~ '}' }}",
+            "{% set v = {'a': [1]} %}",
+        ] {
+            let (segments, malformed) = scan_template(s);
+            assert!(!malformed, "{s:?} is well formed");
+            assert_eq!(segments.len(), 1, "{s:?} is one tag");
+        }
+        assert!(!scan_template("{% if (a) %}t{% endif %}").1);
+        assert!(is_exact_template_token("{{ {'a': [1, (2)]} }}"));
     }
 
     /// Adversarial and non-ASCII scanner inputs (r2): no panic, the segments
@@ -2166,6 +2182,47 @@ mod strict_types {
         );
     }
 
+    /// Codex r3 P2 / Claude r3 P3-2: the strict exact-leaf retry has no
+    /// `tojson` substring test, and wraps the expression in parentheses so
+    /// `| tojson` applies to all of it.
+    #[test]
+    fn strict_exact_leaf_retry_has_no_substring_test_and_parenthesises() {
+        let r = strict();
+        let c = ctx(&[
+            ("n", json!(null)),
+            ("c", json!(true)),
+            ("tojson_obj", json!({"a": null})),
+            ("obj", json!({"a": null, "b": [1, null]})),
+        ]);
+        assert_eq!(
+            r.render_value(&json!("{{ tojson_obj }}"), &c).unwrap(),
+            json!({"a": null})
+        );
+        assert_eq!(
+            r.render_value(&json!("{{ {'marker': 'tojson', 'value': n} }}"), &c)
+                .unwrap(),
+            json!({"marker": "tojson", "value": null})
+        );
+        for t in ["{{ obj if c else 1 }}", "{{ obj or {} }}"] {
+            assert_eq!(
+                r.render_value(&json!(t), &c).unwrap(),
+                json!({"a": null, "b": [1, null]}),
+                "{t:?}"
+            );
+        }
+        // An explicit `| tojson` renders valid JSON: no retry, typed as before.
+        assert_eq!(
+            r.render_value(&json!("{{ obj | tojson }}"), &c).unwrap(),
+            json!({"a": null, "b": [1, null]})
+        );
+        // A string that only looks like a container stays that string.
+        let s = ctx(&[("s", json!("[not json"))]);
+        assert_eq!(
+            r.render_value(&json!("{{ s ~ ']' }}"), &s).unwrap(),
+            json!("[not json]")
+        );
+    }
+
     /// Codex r2 P3 / Claude P3-3: comments next to a strict exact token do
     /// not make it a string.
     #[test]
@@ -2207,6 +2264,22 @@ mod strict_types {
                 .unwrap(),
             quoted
         );
+        // Legacy `tojson` substring test and unparenthesised retry, kept
+        // (review r3): these stay strings in the default mode.
+        let c = ctx(&[
+            ("c", json!(true)),
+            ("tojson_obj", json!({"a": null})),
+            ("obj", json!({"a": null})),
+        ]);
+        for t in [
+            "{{ tojson_obj }}",
+            "{{ obj if c else 1 }}",
+            "{{ obj or {} }}",
+        ] {
+            let v = r.render_value(&json!(t), &c).unwrap();
+            assert!(v.is_string(), "{t:?} legacy retry: {v:?}");
+            assert_eq!(r.render_to_value(t, &c).unwrap(), v, "{t:?}");
+        }
     }
 
     /// The scanner's segments, for the trickiest inputs.

@@ -2852,8 +2852,13 @@ workflow:
             .collect()
     }
 
-    /// The raw-YAML warning walk alone (no validation), for guards the strict
-    /// parser rejects outright (e.g. block or unterminated guards).
+    /// The raw-YAML warning walk alone (no validation), only for guards the
+    /// parser rejects. `is_valid_jinja_expression` accepts any guard that
+    /// contains `{{` (or no `{` at all), so of the guards here only a `{{`-less
+    /// block guard such as `"{% if a %}true{% endif %}"` is rejected (at step,
+    /// arc and list level alike). Every guard the parser accepts goes through
+    /// [`mixed_guard_warnings`] (the full parse), so what reaches
+    /// `ParsedPlaybook.warnings` stays pinned.
     fn walk_mixed_guard_warnings(yaml: &str) -> Vec<ParseWarning> {
         let v: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
         playbook_warnings(&v)
@@ -2903,16 +2908,25 @@ workflow:
             "{{ x == '{{' }}",
             // No syntactic tag: the runtime wraps it in `{{ }}`.
             "x == '{{'",
-            // A whole block computes the guard's text.
-            "{% if a %}true{% endif %}",
-            // Unterminated after a valid tag: the runtime errors instead.
+            // Unterminated or malformed after a valid tag: the runtime errors
+            // instead.
             "{{ a }} == {{ b",
             "{{ a }} {# x",
+            "{{ ) }} == 'x'",
         ] {
             for location in ["step", "arc", "list"] {
-                let w = walk_mixed_guard_warnings(&mixed_guard_doc(location, guard));
+                // Accepted by the parser: the full parse carries no warning.
+                let w = mixed_guard_warnings(&mixed_guard_doc(location, guard));
                 assert!(w.is_empty(), "{guard:?} at {location}: {w:?}");
             }
+        }
+        // A whole block computes the guard's text. Rejected by the parser
+        // (no `{{`), so only the raw walk can be checked.
+        for location in ["step", "arc", "list"] {
+            let yaml = mixed_guard_doc(location, "{% if a %}true{% endif %}");
+            assert!(parse_playbook_with(&yaml, &ParseOptions::default()).is_err());
+            let w = walk_mixed_guard_warnings(&yaml);
+            assert!(w.is_empty(), "whole block at {location}: {w:?}");
         }
         // A non-string `when:` is the decoder's business, not this rule's.
         for location in ["step", "arc", "list"] {
@@ -2928,19 +2942,34 @@ workflow:
         }
     }
 
-    /// Detector edge cases reach the parse warning: text after the first
-    /// syntactic `}}` warns, and so does a top-level token plus text next to a
-    /// `{% %}` block (noetl/server#623 review).
+    /// Detector edge cases reach `ParsedPlaybook.warnings` through the full
+    /// parse: text after the first syntactic `}}` warns, and so do two tokens
+    /// (noetl/server#623 review).
     #[test]
     fn text_after_the_first_closing_delimiter_warns() {
+        for guard in ["{{ a }} == 'x' }}", "{{ a }} {{ b }}"] {
+            for location in ["step", "arc", "list"] {
+                let w = mixed_guard_warnings(&mixed_guard_doc(location, guard));
+                assert_eq!(w.len(), 1, "{guard:?} at {location}: {w:?}");
+            }
+        }
+    }
+
+    /// Deliberate scope limit (noetl/server#623 review r3): guards containing
+    /// `{% %}` blocks are not analyzed, so the parser accepts them (they
+    /// contain `{{`) and does not warn, even when they render truthy text.
+    #[test]
+    fn guards_with_blocks_are_not_warned_out_of_scope() {
         for guard in [
-            "{{ a }} == 'x' }}",
-            "{{ a }} {{ b }}",
+            "{{ a }}{% if b %}x{% endif %}",
+            "{% if b %}{{ a }} == 'x'{% endif %}",
             "{% set v = a %}{{ v }} == 'false'",
             "{{ a }} == 'x'{% if b %}{% endif %}",
         ] {
-            let w = walk_mixed_guard_warnings(&mixed_guard_doc("step", guard));
-            assert_eq!(w.len(), 1, "{guard:?}: {w:?}");
+            for location in ["step", "arc", "list"] {
+                let w = mixed_guard_warnings(&mixed_guard_doc(location, guard));
+                assert!(w.is_empty(), "{guard:?} at {location} (out of scope): {w:?}");
+            }
         }
     }
 

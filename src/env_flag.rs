@@ -151,7 +151,7 @@ impl OffFlag {
     }
 
     /// The pure core of [`enabled`](Self::enabled): no environment, no logging.
-    pub(crate) fn eval(raw: Option<&str>) -> bool {
+    fn eval(raw: Option<&str>) -> bool {
         raw.and_then(parse).unwrap_or(false)
     }
 }

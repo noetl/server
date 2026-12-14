@@ -339,9 +339,10 @@ async fn begin(
     });
     // noetl/server#623: only when on, so the default payload is unchanged
     // (the plug-in defaults an absent key to off).
-    if state.config.template_options.strict_types {
-        args["template_strict_types"] = serde_json::Value::Bool(true);
-    }
+    crate::handlers::execute::insert_template_strict(
+        &mut args,
+        state.config.template_options.strict_types,
+    );
     cache.orchestrate_in_flight = true;
     cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
     drop(cache);

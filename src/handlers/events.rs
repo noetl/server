@@ -3656,9 +3656,10 @@ async fn dispatch_offserver_stateless_drive(
     // noetl/server#623: the template typing mode read at startup, for the
     // worker to forward onto the `OrchestrateInput` it builds. Sent only when
     // on, so the default payload is unchanged (absent means off).
-    if state.config.template_options.strict_types {
-        input["template_strict_types"] = serde_json::Value::Bool(true);
-    }
+    crate::handlers::execute::insert_template_strict(
+        &mut input,
+        state.config.template_options.strict_types,
+    );
 
     crate::handlers::execute::dispatch_orchestrate_command(
         state,
@@ -4241,9 +4242,10 @@ pub(crate) async fn trigger_orchestrator_inner(
         // typing mode the server read at startup. Sent only when on, so the
         // default payload is unchanged; the plug-in defaults it to off when
         // absent (older hosts too).
-        if state.config.template_options.strict_types {
-            input["template_strict_types"] = serde_json::Value::Bool(true);
-        }
+        crate::handlers::execute::insert_template_strict(
+            &mut input,
+            state.config.template_options.strict_types,
+        );
         crate::handlers::execute::dispatch_orchestrate_command(
             state,
             execution_id,
