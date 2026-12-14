@@ -491,7 +491,7 @@ pub struct AppConfig {
     /// [`AppConfig::from_env`] sets `strict_types` from
     /// `NOETL_TEMPLATE_STRICT_TYPES` through the house vocabulary
     /// ([`crate::env_flag::TEMPLATE_STRICT_TYPES`], default off), once, at
-    /// startup ([`template_options_from_raw`]). The renderer never reads the
+    /// startup (same answer as `template_options_from_raw`). The renderer never reads the
     /// environment.
     ///
     /// Where it takes effect: the in-process drive, the start-step dispatch,
@@ -502,8 +502,8 @@ pub struct AppConfig {
     /// - The worker-built drive input (`NOETL_STATE_BUILDER=offserver` with
     ///   the plug-in drive: the stateless off-server drive and the local
     ///   drive). The server only sends `template_strict_types` in the dispatch
-    ///   args; the worker builds the `OrchestrateInput` and must forward it,
-    ///   which it does not do yet, so those drives keep today's typing (the
+    ///   args (and only when on: absent means off); the worker builds the
+    ///   `OrchestrateInput` and must forward it, which it does not do yet, so those drives keep today's typing (the
     ///   start step, dispatched by the server, is strict). `from_env` logs one
     ///   WARN at startup for this combination
     ///   ([`Self::template_strict_types_startup_warning`]).
@@ -1243,8 +1243,10 @@ fn default_offserver_tail_cap() -> usize {
 /// The template options for a raw `NOETL_TEMPLATE_STRICT_TYPES` value (`None` =
 /// unset): house vocabulary, so a recognised "on" spelling turns strict typing
 /// on, and unset, empty, "off" spellings and unrecognised values leave it off
-/// (noetl/server#623). Pure: [`AppConfig::from_env`] reads the variable and
-/// logs; this only decides.
+/// (noetl/server#623). Pure (no environment, no logging), so the vocabulary is
+/// unit-tested here; [`AppConfig::from_env`] reaches the same answer through
+/// `OffFlag::enabled_from`, which also logs the WARN for an unrecognised value.
+#[cfg(test)]
 pub fn template_options_from_raw(
     raw: Option<&str>,
 ) -> noetl_orchestrate_core::template::TemplateOptions {
@@ -1269,10 +1271,11 @@ impl AppConfig {
         let mut config = Self::from_vars(std::env::vars())?;
         let flag = crate::env_flag::TEMPLATE_STRICT_TYPES;
         let raw = std::env::var(flag.var()).ok();
-        // Same answer as `template_options_from_raw`; `enabled_from` also logs
-        // the house WARN for an unrecognised value.
-        let _ = flag.enabled_from(raw.as_deref());
-        config.template_options = template_options_from_raw(raw.as_deref());
+        // Evaluated once. Same answer as the pure `template_options_from_raw`
+        // (both end in `OffFlag::eval`); `enabled_from` also logs the house
+        // WARN for an unrecognised value.
+        config.template_options = noetl_orchestrate_core::template::TemplateOptions::default()
+            .with_strict_types(flag.enabled_from(raw.as_deref()));
         if let Some(msg) = config.template_strict_types_startup_warning() {
             tracing::warn!(
                 target: "noetl_server::config",

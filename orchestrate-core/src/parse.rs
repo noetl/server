@@ -2852,6 +2852,16 @@ workflow:
             .collect()
     }
 
+    /// The raw-YAML warning walk alone (no validation), for guards the strict
+    /// parser rejects outright (e.g. block or unterminated guards).
+    fn walk_mixed_guard_warnings(yaml: &str) -> Vec<ParseWarning> {
+        let v: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        playbook_warnings(&v)
+            .into_iter()
+            .filter(|w| w.rule == RULE_MIXED_TEMPLATE_GUARD)
+            .collect()
+    }
+
     #[test]
     fn mixed_template_guards_warn_once_with_step_and_path() {
         for guard in ["{{ a }} and x", "prefix {{ false }}", "{{ a }} == 'false'"] {
@@ -2893,9 +2903,14 @@ workflow:
             "{{ x == '{{' }}",
             // No syntactic tag: the runtime wraps it in `{{ }}`.
             "x == '{{'",
+            // A whole block computes the guard's text.
+            "{% if a %}true{% endif %}",
+            // Unterminated after a valid tag: the runtime errors instead.
+            "{{ a }} == {{ b",
+            "{{ a }} {# x",
         ] {
             for location in ["step", "arc", "list"] {
-                let w = mixed_guard_warnings(&mixed_guard_doc(location, guard));
+                let w = walk_mixed_guard_warnings(&mixed_guard_doc(location, guard));
                 assert!(w.is_empty(), "{guard:?} at {location}: {w:?}");
             }
         }
@@ -2914,11 +2929,17 @@ workflow:
     }
 
     /// Detector edge cases reach the parse warning: text after the first
-    /// syntactic `}}` warns (noetl/server#623 review).
+    /// syntactic `}}` warns, and so does a top-level token plus text next to a
+    /// `{% %}` block (noetl/server#623 review).
     #[test]
     fn text_after_the_first_closing_delimiter_warns() {
-        for guard in ["{{ a }} == 'x' }}", "{{ a }} {{ b }}"] {
-            let w = mixed_guard_warnings(&mixed_guard_doc("step", guard));
+        for guard in [
+            "{{ a }} == 'x' }}",
+            "{{ a }} {{ b }}",
+            "{% set v = a %}{{ v }} == 'false'",
+            "{{ a }} == 'x'{% if b %}{% endif %}",
+        ] {
+            let w = walk_mixed_guard_warnings(&mixed_guard_doc("step", guard));
             assert_eq!(w.len(), 1, "{guard:?}: {w:?}");
         }
     }

@@ -328,7 +328,7 @@ async fn begin(
     let tail_events = state.chain_tails.snapshot(execution_id);
 
     // The SAME args `dispatch_offserver_stateless_drive` builds, plus the tail.
-    let args = serde_json::json!({
+    let mut args = serde_json::json!({
         "__offserver_build__": true,
         "__stateless__": true,
         "execution_id": execution_id,
@@ -336,8 +336,12 @@ async fn begin(
         "playbook": &*playbook,
         "expected_head": expected_head,
         "tail_events": tail_events,
-        "template_strict_types": state.config.template_options.strict_types,
     });
+    // noetl/server#623: only when on, so the default payload is unchanged
+    // (the plug-in defaults an absent key to off).
+    if state.config.template_options.strict_types {
+        args["template_strict_types"] = serde_json::Value::Bool(true);
+    }
     cache.orchestrate_in_flight = true;
     cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
     drop(cache);

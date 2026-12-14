@@ -3635,7 +3635,7 @@ async fn dispatch_offserver_stateless_drive(
         crate::metrics::record_offserver_tail_attached(tail_events.len());
     }
 
-    let input = serde_json::json!({
+    let mut input = serde_json::json!({
         "__offserver_build__": true,
         // No server-built `state` fallback rides the stateless command; the
         // worker self-sources the spine from the WAL.  The marker tells the
@@ -3652,11 +3652,13 @@ async fn dispatch_offserver_stateless_drive(
         // (oldest→newest).  The worker applies them to its WAL index before
         // building, so a warm-index hop serves on the first build attempt.
         "tail_events": tail_events,
-        // noetl/server#623: the template typing mode read at startup, for the
-        // worker to forward onto the `OrchestrateInput` it builds (off when
-        // absent).
-        "template_strict_types": state.config.template_options.strict_types,
     });
+    // noetl/server#623: the template typing mode read at startup, for the
+    // worker to forward onto the `OrchestrateInput` it builds. Sent only when
+    // on, so the default payload is unchanged (absent means off).
+    if state.config.template_options.strict_types {
+        input["template_strict_types"] = serde_json::Value::Bool(true);
+    }
 
     crate::handlers::execute::dispatch_orchestrate_command(
         state,
@@ -4213,7 +4215,7 @@ pub(crate) async fn trigger_orchestrator_inner(
                 crate::metrics::record_offserver_tail_attached(tail_events.len());
             }
         }
-        let input = serde_json::json!({
+        let mut input = serde_json::json!({
             "state": cache.state.as_ref().expect("state present after rebuild"),
             "latest_ts": latest_ts,
             "playbook": &playbook,
@@ -4234,11 +4236,14 @@ pub(crate) async fn trigger_orchestrator_inner(
             // server-built `run_state` fallback reads it directly; the worker
             // forwards it onto its from_events `OrchestrateInput` (Phase 5b).
             "atomic_item_context": state.config.atomic_item_context,
-            // noetl/server#623: the guest has no environment; carry the
-            // template typing mode the server read at startup. The plug-in
-            // defaults it to off when absent (older hosts).
-            "template_strict_types": state.config.template_options.strict_types,
         });
+        // noetl/server#623: the guest has no environment; carry the template
+        // typing mode the server read at startup. Sent only when on, so the
+        // default payload is unchanged; the plug-in defaults it to off when
+        // absent (older hosts too).
+        if state.config.template_options.strict_types {
+            input["template_strict_types"] = serde_json::Value::Bool(true);
+        }
         crate::handlers::execute::dispatch_orchestrate_command(
             state,
             execution_id,
