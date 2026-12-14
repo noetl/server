@@ -104,7 +104,10 @@ How a consumer evaluates a row:
 
 - `render`: render `template` against the context and compare the resulting
   JSON value with `expected` exactly. On the server this is
-  `TemplateRenderer::render_value` (a string goes through `render_to_value`).
+  `TemplateRenderer::render_value`. In default mode a string leaf goes through
+  `render_to_value` (every leaf is typed); in strict mode a leaf is typed only
+  when `is_exact_template_token` accepts it, and every other leaf stays the
+  rendered string.
 - `guard`: evaluate `template` as a `when:` condition and compare the boolean
   with `expected`. On the server this is `TemplateRenderer::evaluate_condition`:
   text without `{{ }}` / `{% %}` is wrapped in `{{ }}`, then the rendered text is

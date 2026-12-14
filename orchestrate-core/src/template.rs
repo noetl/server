@@ -26,7 +26,9 @@ pub struct TemplateOptions {
     /// body, `set:`). Default `false`: every leaf is typed, as before.
     ///
     /// When `true`, a leaf whose whole text is one `{{ ... }}` expression
-    /// (`"{{ n }}"`) is typed exactly as today, and every other leaf, plain
+    /// (`"{{ n }}"`) is typed (with a structured-value retry that also covers
+    /// quoted delimiters, trim markers and `tojson` names, see
+    /// `retry_strict_expr_as_json`), and every other leaf, plain
     /// (`"02134"`, `"True"`, `""`) or mixed (`"id-{{ n }}"`), stays a JSON
     /// string with the rendered text.
     ///
