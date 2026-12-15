@@ -17,7 +17,10 @@
 //! ```
 
 use noetl_orchestrate_core::event::Event;
-use noetl_orchestrate_plugin::{orchestrate, OrchestrateInput};
+use noetl_orchestrate_core::state::WorkflowState;
+use noetl_orchestrate_plugin::{
+    orchestrate, orchestrate_state, OrchestrateInput, OrchestrateStateInput,
+};
 use wasmtime::{Engine, Instance, Module, Store};
 
 const WASM_PATH: &str = concat!(
@@ -56,9 +59,14 @@ impl WasmHarness {
         Some(Self { engine, module })
     }
 
-    /// One invocation — fresh `Store`/`Instance` per call, exactly as the worker
-    /// host does (isolates each claim).
+    /// One invocation of the `run` export — fresh `Store`/`Instance` per call,
+    /// exactly as the worker host does (isolates each claim).
     fn run(&self, input: &[u8]) -> Vec<u8> {
+        self.call("run", input)
+    }
+
+    /// One invocation of `entry` (`run` or `run_state`; same packed-`i64` ABI).
+    fn call(&self, entry: &str, input: &[u8]) -> Vec<u8> {
         let mut store = Store::new(&self.engine, ());
         let instance =
             Instance::new(&mut store, &self.module, &[]).expect("instantiate (0 imports)");
@@ -69,8 +77,8 @@ impl WasmHarness {
             .get_typed_func::<i32, i32>(&mut store, "alloc")
             .expect("export alloc");
         let run = instance
-            .get_typed_func::<(i32, i32), i64>(&mut store, "run")
-            .expect("export run");
+            .get_typed_func::<(i32, i32), i64>(&mut store, entry)
+            .unwrap_or_else(|e| panic!("export {entry}: {e}"));
 
         let len = i32::try_from(input.len()).expect("input fits i32");
         let in_ptr = alloc.call(&mut store, len).expect("alloc");
@@ -161,6 +169,7 @@ workflow:
         playbook,
         trigger_event_type: Some("command.completed".to_string()),
         atomic_item_context: false,
+        template_strict_types: false,
     }
 }
 
@@ -197,6 +206,7 @@ workflow:
         playbook,
         trigger_event_type: None,
         atomic_item_context: false,
+        template_strict_types: false,
     }
 }
 
@@ -247,5 +257,116 @@ fn wasm_run_matches_native() {
             .and_then(|c| c.as_array())
             .expect("commands array");
         assert!(!cmds.is_empty(), "[{name}] expected non-empty commands");
+    }
+}
+
+/// noetl/server#623: a start step whose tool config carries the plain leaf
+/// `"02134"` and the exact token `"{{ n }}"` (`n` = 7 from the workload).
+const STRICT_TYPES_PLAYBOOK: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: strict, path: strict }
+workload:
+  n: 7
+workflow:
+  - step: start
+    tool: { kind: python, code: "result = {}", zip: "02134", n: "{{ n }}" }
+"#;
+
+fn strict_types_started() -> Event {
+    let mut e = mk(1, "playbook_started", None);
+    e.context = Some(serde_json::json!({ "workload": { "n": 7 }, "path": "strict" }));
+    e
+}
+
+/// Drop `template_strict_types` when `strict` is `None` (an older host).
+fn with_strict(mut v: serde_json::Value, strict: Option<bool>) -> serde_json::Value {
+    let obj = v.as_object_mut().expect("input object");
+    match strict {
+        Some(on) => {
+            obj.insert("template_strict_types".into(), serde_json::json!(on));
+        }
+        None => {
+            obj.remove("template_strict_types");
+        }
+    }
+    v
+}
+
+/// The `run` input ([`OrchestrateInput`]).
+fn strict_types_run_input(strict: Option<bool>) -> serde_json::Value {
+    let input = OrchestrateInput {
+        events: vec![strict_types_started()],
+        playbook: serde_yaml::from_str(STRICT_TYPES_PLAYBOOK).unwrap(),
+        trigger_event_type: None,
+        atomic_item_context: false,
+        template_strict_types: false,
+    };
+    with_strict(serde_json::to_value(input).unwrap(), strict)
+}
+
+/// The `run_state` input ([`OrchestrateStateInput`], the server-built drive's
+/// entry).
+fn strict_types_state_input(strict: Option<bool>) -> serde_json::Value {
+    let events = vec![strict_types_started()];
+    let input = OrchestrateStateInput {
+        state: WorkflowState::from_events(&events).expect("build state"),
+        latest_ts: events.last().map(|e| e.timestamp),
+        playbook: serde_yaml::from_str(STRICT_TYPES_PLAYBOOK).unwrap(),
+        trigger_event_type: None,
+        atomic_item_context: false,
+        template_strict_types: false,
+    };
+    with_strict(serde_json::to_value(input).unwrap(), strict)
+}
+
+/// noetl/server#623: strict typing through the REAL wasm, on both entries.
+/// `template_strict_types: true` keeps the plain leaf `"02134"` a string while
+/// the exact token `"{{ n }}"` is still typed; `false` and an omitted key (the
+/// guest's serde default, as an older host sends) type it as before.
+/// native == wasm in every case.
+#[test]
+fn wasm_strict_types_match_native_on_run_and_run_state() {
+    let Some(harness) = WasmHarness::load() else {
+        return; // artifact not built — see WasmHarness::load
+    };
+    type Native = fn(&[u8]) -> Vec<u8>;
+    type Input = fn(Option<bool>) -> serde_json::Value;
+    let entries: [(&str, Native, Input); 2] = [
+        ("run", orchestrate, strict_types_run_input),
+        ("run_state", orchestrate_state, strict_types_state_input),
+    ];
+    for (entry, native_fn, input_for) in entries {
+        for (strict, want_zip) in [
+            (Some(true), serde_json::json!("02134")),
+            (Some(false), serde_json::json!(2134)),
+            (None, serde_json::json!(2134)),
+        ] {
+            let input = serde_json::to_vec(&input_for(strict)).unwrap();
+            let native_v: serde_json::Value =
+                serde_json::from_slice(&native_fn(&input)).expect("native JSON");
+            let wasm_v: serde_json::Value =
+                serde_json::from_slice(&harness.call(entry, &input)).expect("wasm JSON");
+            assert!(
+                wasm_v.get("error").is_none(),
+                "[{entry} strict={strict:?}] wasm error envelope: {wasm_v}"
+            );
+            assert_eq!(
+                native_v, wasm_v,
+                "[{entry} strict={strict:?}] wasm command set diverges from native"
+            );
+            let cmds = wasm_v["commands"].as_array().expect("commands array");
+            let start = cmds
+                .iter()
+                .find(|c| c["step_name"] == "start")
+                .unwrap_or_else(|| panic!("[{entry} strict={strict:?}] no start command: {wasm_v}"));
+            let config = &start["tool"]["config"];
+            assert_eq!(config["zip"], want_zip, "[{entry} strict={strict:?}] {config}");
+            assert_eq!(
+                config["n"],
+                serde_json::json!(7),
+                "[{entry} strict={strict:?}] the exact token stays typed: {config}"
+            );
+        }
     }
 }

@@ -1727,6 +1727,19 @@ where
         .await
 }
 
+/// Add `template_strict_types: true` to an orchestrate command's args object
+/// when `on` (noetl/server#623). When off the key is left out, so the default
+/// payload is unchanged; the plug-in and the worker treat an absent key as
+/// off (older hosts too). A non-object `args` is left as it is.
+pub(crate) fn insert_template_strict(args: &mut serde_json::Value, on: bool) {
+    if !on {
+        return;
+    }
+    if let Some(map) = args.as_object_mut() {
+        map.insert("template_strict_types".to_string(), serde_json::Value::Bool(true));
+    }
+}
+
 /// Dispatch the worker-driven orchestrate "meta" command (noetl/ai-meta#108
 /// slice 3): issue `system/orchestrate` (entry `run_state`) as a single wasm
 /// command under the reserved `__orchestrate__` step, carrying the serialized
@@ -1854,8 +1867,11 @@ async fn generate_initial_commands(
     // Build command context by merging playbook workload (defaults) with execution payload (overrides)
     // RFC noetl/ai-meta#115 Phase 5: narrow the initial command's worker-bound
     // context to its minimal slice when the atomic-item-context flag is on.
-    let command_builder = crate::engine::commands::CommandBuilder::with_atomic_item_context(
+    // noetl/server#623: the start step's tool config is rendered with the
+    // template options read once at startup (`NOETL_TEMPLATE_STRICT_TYPES`).
+    let command_builder = crate::engine::commands::CommandBuilder::with_options(
         state.config.atomic_item_context,
+        state.config.template_options,
     );
     let mut context = HashMap::new();
 
@@ -1890,6 +1906,9 @@ async fn generate_initial_commands(
         // JSON array.  Unlike orchestrator.rs (which coerces numbers to
         // ranges and strings to splits), the initial-dispatch boundary
         // enforces strict array typing so callers pass an explicit list.
+        // Default template options on purpose (noetl/server#623): `in:` is a
+        // string in the grammar, so `in: "[1,2,3]"` must keep parsing as a list
+        // when NOETL_TEMPLATE_STRICT_TYPES is on (`render_to_value` always types).
         let renderer = crate::template::TemplateRenderer::new();
         let raw_value =
             renderer.render_to_value(loop_cfg.in_expr.as_deref().unwrap_or(""), &context)?;
@@ -2335,6 +2354,30 @@ async fn publish_command_notification(
 
 #[cfg(test)]
 mod tests {
+
+    /// noetl/server#623 review r3 (Claude P3-4): the orchestrate args carry
+    /// `template_strict_types` only when the flag is on.
+    #[test]
+    fn insert_template_strict_only_when_on() {
+        use super::insert_template_strict;
+        let base = serde_json::json!({"execution_id": 1, "tail_events": []});
+
+        let mut off = base.clone();
+        insert_template_strict(&mut off, false);
+        assert_eq!(off, base, "off: the payload is unchanged");
+        assert!(off.get("template_strict_types").is_none(), "off: key absent");
+
+        let mut on = base.clone();
+        insert_template_strict(&mut on, true);
+        assert_eq!(on["template_strict_types"], serde_json::json!(true));
+        assert_eq!(on.as_object().unwrap().len(), base.as_object().unwrap().len() + 1);
+        assert_eq!(on["execution_id"], serde_json::json!(1), "other keys kept");
+
+        // Not an object: left alone (no panic, nothing inserted).
+        let mut not_obj = serde_json::json!([1, 2]);
+        insert_template_strict(&mut not_obj, true);
+        assert_eq!(not_obj, serde_json::json!([1, 2]));
+    }
 
     #[test]
     fn pool_routes_match_prefix_and_default_off() {

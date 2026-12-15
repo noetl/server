@@ -3635,7 +3635,7 @@ async fn dispatch_offserver_stateless_drive(
         crate::metrics::record_offserver_tail_attached(tail_events.len());
     }
 
-    let input = serde_json::json!({
+    let mut input = serde_json::json!({
         "__offserver_build__": true,
         // No server-built `state` fallback rides the stateless command; the
         // worker self-sources the spine from the WAL.  The marker tells the
@@ -3653,6 +3653,13 @@ async fn dispatch_offserver_stateless_drive(
         // building, so a warm-index hop serves on the first build attempt.
         "tail_events": tail_events,
     });
+    // noetl/server#623: the template typing mode read at startup, for the
+    // worker to forward onto the `OrchestrateInput` it builds. Sent only when
+    // on, so the default payload is unchanged (absent means off).
+    crate::handlers::execute::insert_template_strict(
+        &mut input,
+        state.config.template_options.strict_types,
+    );
 
     crate::handlers::execute::dispatch_orchestrate_command(
         state,
@@ -4209,7 +4216,7 @@ pub(crate) async fn trigger_orchestrator_inner(
                 crate::metrics::record_offserver_tail_attached(tail_events.len());
             }
         }
-        let input = serde_json::json!({
+        let mut input = serde_json::json!({
             "state": cache.state.as_ref().expect("state present after rebuild"),
             "latest_ts": latest_ts,
             "playbook": &playbook,
@@ -4231,6 +4238,14 @@ pub(crate) async fn trigger_orchestrator_inner(
             // forwards it onto its from_events `OrchestrateInput` (Phase 5b).
             "atomic_item_context": state.config.atomic_item_context,
         });
+        // noetl/server#623: the guest has no environment; carry the template
+        // typing mode the server read at startup. Sent only when on, so the
+        // default payload is unchanged; the plug-in defaults it to off when
+        // absent (older hosts too).
+        crate::handlers::execute::insert_template_strict(
+            &mut input,
+            state.config.template_options.strict_types,
+        );
         crate::handlers::execute::dispatch_orchestrate_command(
             state,
             execution_id,
@@ -4258,8 +4273,11 @@ pub(crate) async fn trigger_orchestrator_inner(
     // In-process drive (the `NOETL_ORCHESTRATE_PLUGIN_DRIVE=false` fallback).
     // RFC noetl/ai-meta#115 Phase 5: narrow each command's worker-bound context
     // to the minimal working-item slice when the atomic-item-context flag is on.
-    let orchestrator =
-        WorkflowOrchestrator::with_atomic_item_context(state.config.atomic_item_context);
+    // noetl/server#623: same template options as the plug-in drive gets.
+    let orchestrator = WorkflowOrchestrator::with_options(
+        state.config.atomic_item_context,
+        state.config.template_options,
+    );
     let ws = cache.state.as_mut().unwrap();
     let result = match orchestrator.evaluate_state(
         ws,

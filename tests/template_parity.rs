@@ -1,22 +1,29 @@
-//! Template / guard parity table — noetl/server#623, Phase 0.
+//! Template / guard parity table — noetl/server#623 (Phase 0 table, Phase 1
+//! strict mode).
 //!
-//! Loads `parity/template_parity.json` and asserts every `mode: "today"` row
-//! against the real `noetl-orchestrate-core` renderer:
+//! Loads `parity/template_parity.json` and asserts every row against the real
+//! `noetl-orchestrate-core` renderer:
+//!
+//! - `mode: "today"` rows against the default renderer
+//!   ([`TemplateRenderer::new`]), which is what the server runs unless
+//!   `NOETL_TEMPLATE_STRICT_TYPES` is on;
+//! - `mode: "strict"` rows against the strict renderer
+//!   ([`TemplateRenderer::with_strict_types`]`(true)`), what the server runs
+//!   with `NOETL_TEMPLATE_STRICT_TYPES` on.
+//!
+//! In both modes:
 //!
 //! - `kind: "render"` rows go through [`TemplateRenderer::render_value`] (a
-//!   string template is rendered with `render_to_value`, an object/array is
-//!   rendered leaf by leaf, as tool configs are);
+//!   string template is one leaf, an object/array is rendered leaf by leaf, as
+//!   tool configs, headers, params, body and `set:` are);
 //! - `kind: "guard"` rows go through [`TemplateRenderer::evaluate_condition`]
-//!   (the `when:` path).
+//!   (the `when:` path). Guard evaluation is the same in both modes: a mixed
+//!   guard is reported at parse time (`mixed_template_guard`), not changed at
+//!   runtime.
 //!
-//! The rows document TODAY's behaviour, including the surprising parts
-//! (mixed guards are always truthy, plain numeric-looking strings are typed as
-//! numbers). This test changes no behaviour; it pins it so the planned strict
-//! mode and the CLI mirror can be compared against one shared table.
-//!
-//! `mode: "strict"` rows describe the proposed behaviour and are NOT asserted
-//! yet: they are validated for shape and then skipped explicitly (the skip is
-//! printed). The schema is documented in `parity/README.md`.
+//! The `today` rows document the default behaviour, including the surprising
+//! parts (mixed guards are always truthy, plain numeric-looking strings are
+//! typed as numbers). The schema is documented in `parity/README.md`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -114,35 +121,38 @@ fn parity_fixture_is_valid() {
             );
         }
     }
-    assert!(
-        table.rows.iter().any(|r| r.mode == "today"),
-        "parity table has no `today` rows to assert"
-    );
+    for mode in KNOWN_MODES {
+        assert!(
+            table.rows.iter().any(|r| r.mode == *mode),
+            "parity table has no `{mode}` rows to assert"
+        );
+    }
 }
 
 #[test]
 fn today_rows_match_the_core_renderer() {
-    let table = load();
     let renderer = TemplateRenderer::new();
+    assert!(!renderer.options().strict_types);
+    assert_rows("today", &renderer);
+}
+
+/// noetl/server#623 Phase 1: the strict rows, asserted (they were skipped in
+/// Phase 0) against the renderer the server builds when
+/// `NOETL_TEMPLATE_STRICT_TYPES` is on.
+#[test]
+fn strict_rows_match_the_strict_renderer() {
+    let renderer = TemplateRenderer::with_strict_types(true);
+    assert!(renderer.options().strict_types);
+    assert_rows("strict", &renderer);
+}
+
+/// Assert every row of `mode` against `renderer`; report all failures at once.
+fn assert_rows(mode: &str, renderer: &TemplateRenderer) {
+    let table = load();
     let mut failures = Vec::new();
     let mut asserted = 0usize;
-    let mut skipped = Vec::new();
 
-    for row in &table.rows {
-        match row.mode.as_str() {
-            "today" => {}
-            "strict" => {
-                // Phase 0: strict rows are the proposed behaviour (noetl/server#623
-                // Phase 1); nothing implements them yet, so they are not asserted.
-                skipped.push(row.id.as_str());
-                continue;
-            }
-            other => panic!(
-                "row {}: unknown mode `{other}` (see parity_fixture_is_valid)",
-                row.id
-            ),
-        }
-
+    for row in table.rows.iter().filter(|r| r.mode == mode) {
         let ctx = context(row);
         let actual = match row.kind.as_str() {
             "render" => renderer
@@ -172,14 +182,11 @@ fn today_rows_match_the_core_renderer() {
         }
     }
 
-    eprintln!(
-        "template parity: asserted {asserted} `today` rows; skipped {} `strict` rows (not asserted until Phase 1): {skipped:?}",
-        skipped.len()
-    );
-    assert!(asserted > 0, "no `today` rows were asserted");
+    eprintln!("template parity: asserted {asserted} `{mode}` rows");
+    assert!(asserted > 0, "no `{mode}` rows were asserted");
     assert!(
         failures.is_empty(),
-        "template parity rows diverged from today's behaviour:\n  {}",
+        "template parity `{mode}` rows diverged from the renderer:\n  {}",
         failures.join("\n  ")
     );
 }

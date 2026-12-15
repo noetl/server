@@ -20,7 +20,7 @@ use crate::state::{
     apply_set_mutations, extract_user_data, ExecutionState, StepState, WorkflowState,
     CURSOR_FRAME_LIMITS_KEY,
 };
-use crate::template::TemplateRenderer;
+use crate::template::{TemplateOptions, TemplateRenderer};
 
 /// Merge iterator metadata into the step-enter context so
 /// `state.apply_event` can stamp `iterations_expected` (and a
@@ -398,10 +398,20 @@ impl WorkflowOrchestrator {
     /// command context to the minimal working-item slice (RFC noetl/ai-meta#115
     /// Phase 5 / tenet 6).  `enabled = false` is identical to [`Self::new`].
     pub fn with_atomic_item_context(enabled: bool) -> Self {
+        Self::with_options(enabled, TemplateOptions::default())
+    }
+
+    /// Like [`Self::with_atomic_item_context`], with explicit template options
+    /// (noetl/server#623). They reach the two places that render
+    /// `render_value` leaves: the command builder (tool configs) and step/arc
+    /// `set:`. The condition evaluator is deliberately left on default options:
+    /// it renders only `when:` guards (unchanged by the options) and loop
+    /// `in:` (`render_to_value`, always typed).
+    pub fn with_options(atomic_item_context: bool, template: TemplateOptions) -> Self {
         Self {
             evaluator: ConditionEvaluator::new(),
-            command_builder: CommandBuilder::with_atomic_item_context(enabled),
-            renderer: TemplateRenderer::new(),
+            command_builder: CommandBuilder::with_options(atomic_item_context, template),
+            renderer: TemplateRenderer::with_options(template),
         }
     }
 
@@ -3329,6 +3339,117 @@ workflow:
             .iter()
             .any(|e| e.event_type == "step.skipped");
         assert!(!skipped, "should NOT emit step.skipped when guard passes");
+    }
+
+    /// noetl/server#623 review: strict typing at the orchestrator level
+    /// ([`WorkflowOrchestrator::with_options`]). Step `set:` and arc `set:`
+    /// keep the plain leaf `"02134"` a string, the exact token `"{{ n }}"` is
+    /// still typed, and the default orchestrator types both as before.
+    #[test]
+    fn strict_types_reach_step_and_arc_set() {
+        let yaml = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workload: { n: 7 }
+workflow:
+  - step: start
+    tool: { kind: python, code: "result = {}" }
+    set: { ctx.zip: "02134", ctx.sn: "{{ n }}" }
+    next:
+      arcs:
+        - step: second
+          set: { ctx.azip: "02134", ctx.an: "{{ n }}" }
+  - step: second
+    tool: { kind: python, code: "result = {}" }
+"#;
+        let playbook: crate::playbook::Playbook = serde_yaml::from_str(yaml).unwrap();
+        let events = started_then_start_done(serde_json::json!({ "n": 7 }));
+        let strict = TemplateOptions::default().with_strict_types(true);
+        for (mode, orch, want_zip) in [
+            (
+                "strict",
+                WorkflowOrchestrator::with_options(false, strict),
+                serde_json::json!("02134"),
+            ),
+            ("default", WorkflowOrchestrator::new(), serde_json::json!(2134)),
+        ] {
+            let r = orch
+                .evaluate(&events, &playbook, Some("command.completed"))
+                .unwrap_or_else(|e| panic!("{mode}: {e}"));
+
+            // Step `set:` is persisted as a `ctx.updated` event.
+            let values = r
+                .events_to_emit
+                .iter()
+                .find(|e| e.event_type == "ctx.updated")
+                .and_then(|e| e.context.as_ref())
+                .map(|c| c["values"].clone())
+                .unwrap_or_else(|| panic!("{mode}: no ctx.updated: {:?}", r.events_to_emit));
+            assert_eq!(values["zip"], want_zip, "{mode}: step set: {values}");
+            assert_eq!(values["sn"], serde_json::json!(7), "{mode}: step set: {values}");
+
+            // Arc `set:` lands in the dispatched command's context.
+            let cmd = r
+                .commands
+                .iter()
+                .find(|c| c.step_name == "second")
+                .unwrap_or_else(|| panic!("{mode}: no `second` command: {:?}", r.commands));
+            let ctx = cmd.context.as_ref().expect("command context");
+            assert_eq!(ctx.get("azip"), Some(&want_zip), "{mode}: arc set: {ctx:?}");
+            assert_eq!(
+                ctx.get("an"),
+                Some(&serde_json::json!(7)),
+                "{mode}: arc set: {ctx:?}"
+            );
+        }
+    }
+
+    /// noetl/server#623 review: loop `in:` is unaffected by strict typing at
+    /// the orchestrator level: a literal `in: "[1,2,3]"` still fans out into
+    /// three commands (it goes through `render_to_value`, always typed).
+    #[test]
+    fn strict_types_keep_a_literal_loop_list() {
+        let yaml = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    tool: { kind: python, code: "result = {}" }
+    next:
+      arcs:
+        - step: looped
+  - step: looped
+    loop: { in: "[1,2,3]", iterator: n, spec: { mode: parallel } }
+    tool: { kind: python, code: "result = {}" }
+"#;
+        let playbook: crate::playbook::Playbook = serde_yaml::from_str(yaml).unwrap();
+        let events = started_then_start_done(serde_json::json!({}));
+        for (mode, orch) in [
+            (
+                "strict",
+                WorkflowOrchestrator::with_options(
+                    false,
+                    TemplateOptions::default().with_strict_types(true),
+                ),
+            ),
+            ("default", WorkflowOrchestrator::new()),
+        ] {
+            let r = orch
+                .evaluate(&events, &playbook, Some("command.completed"))
+                .unwrap_or_else(|e| panic!("{mode}: {e}"));
+            let iters: Vec<_> = r
+                .commands
+                .iter()
+                .filter(|c| c.step_name == "looped")
+                .collect();
+            assert_eq!(iters.len(), 3, "{mode}: {:?}", r.commands);
+            for (i, c) in iters.iter().enumerate() {
+                let it = c.iterator.as_ref().expect("iterator metadata");
+                assert_eq!((it.index, it.total), (i, 3), "{mode}");
+            }
+        }
     }
 
     #[test]

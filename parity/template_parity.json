@@ -145,12 +145,71 @@
       "note": "Query params: plain `1` / `true` are typed as number / boolean; rendered strings stay strings."
     },
     {
+      "id": "guard-mixed-and",
+      "kind": "guard",
+      "template": "{{ a }} and x",
+      "vars": { "a": false },
+      "expected": true,
+      "mode": "today",
+      "note": "Mixed guard: renders to the text `False and x`, truthy; the `and` is never evaluated. The parser reports it as mixed_template_guard. noetl/server#623."
+    },
+    {
+      "id": "guard-mixed-prefix-false",
+      "kind": "guard",
+      "template": "prefix {{ false }}",
+      "expected": true,
+      "mode": "today",
+      "note": "Mixed guard: renders to the text `prefix False`, truthy although the token is false. The parser reports it as mixed_template_guard."
+    },
+    {
+      "id": "render-exact-token-numeric-string",
+      "kind": "render",
+      "template": "{{ zip }}",
+      "vars": { "zip": "02134" },
+      "expected": 2134,
+      "mode": "today",
+      "note": "An exact-token leaf over the STRING \"02134\" is typed from the rendered text, so it becomes the number 2134."
+    },
+    {
       "id": "strict-render-plain-zip-stays-string",
       "kind": "render",
       "template": { "zip": "02134" },
       "expected": { "zip": "02134" },
       "mode": "strict",
-      "note": "PROPOSED (noetl/server#623 Phase 1, pending owner decision 2): only exact-token leaves are typed; plain strings stay strings. Not asserted yet."
+      "note": "noetl/server#623 Phase 1 (NOETL_TEMPLATE_STRICT_TYPES): only exact-token leaves are typed; a plain string keeps its text, leading zero included."
+    },
+    {
+      "id": "strict-render-plain-true-stays-string",
+      "kind": "render",
+      "template": "True",
+      "expected": "True",
+      "mode": "strict",
+      "note": "Strict: a plain `True` leaf stays the string \"True\" (default mode types it as the boolean true)."
+    },
+    {
+      "id": "strict-render-empty-string-stays-string",
+      "kind": "render",
+      "template": "",
+      "expected": "",
+      "mode": "strict",
+      "note": "Strict: an empty leaf stays the empty string, not null."
+    },
+    {
+      "id": "strict-render-body-plain-leaves",
+      "kind": "render",
+      "template": { "zip": "02134", "flag": "True", "note": "" },
+      "expected": { "zip": "02134", "flag": "True", "note": "" },
+      "mode": "strict",
+      "note": "Strict: the issue's HTTP body example is sent as written (default mode sends {zip: 2134, flag: true, note: null})."
+    },
+    {
+      "id": "strict-render-mixed-string",
+      "kind": "render",
+      "template": "id-{{ n }}",
+      "vars": { "n": 3 },
+      "expected": "id-3",
+      "mode": "strict",
+      "note": "Strict: a mixed leaf stays a string."
     },
     {
       "id": "strict-render-exact-token-number",
@@ -159,7 +218,89 @@
       "vars": { "n": 3 },
       "expected": 3,
       "mode": "strict",
-      "note": "PROPOSED (noetl/server#623 Phase 1): exact-token leaves keep their type in strict mode too. Not asserted yet."
+      "note": "Strict: an exact-token leaf keeps its type, as in default mode."
+    },
+    {
+      "id": "strict-render-exact-token-numeric-string",
+      "kind": "render",
+      "template": "{{ zip }}",
+      "vars": { "zip": "02134" },
+      "expected": 2134,
+      "mode": "strict",
+      "note": "KNOWN RESIDUAL in strict mode: an exact token is typed from its rendered text, so a STRING \"02134\" value still becomes 2134. Write the literal, or keep it out of a whole-leaf token."
+    },
+    {
+      "id": "strict-render-http-headers",
+      "kind": "render",
+      "template": {
+        "Authorization": "Bearer {{ token }}",
+        "X-Request-Id": "{{ n }}",
+        "X-Zip": "02134",
+        "Accept": "application/json"
+      },
+      "vars": { "token": "abc", "n": 3 },
+      "expected": {
+        "Authorization": "Bearer abc",
+        "X-Request-Id": 3,
+        "X-Zip": "02134",
+        "Accept": "application/json"
+      },
+      "mode": "strict",
+      "note": "Strict: plain header values stay strings; an exact-token value is still typed (the worker stringifies header values)."
+    },
+    {
+      "id": "strict-render-http-params",
+      "kind": "render",
+      "template": {
+        "page": "1",
+        "active": "true",
+        "q": "{{ x }}",
+        "limit": "{{ n }}"
+      },
+      "vars": { "x": "y", "n": 3 },
+      "expected": {
+        "page": "1",
+        "active": "true",
+        "q": "y",
+        "limit": 3
+      },
+      "mode": "strict",
+      "note": "Strict: plain `1` / `true` params stay strings; exact-token params are typed."
+    },
+    {
+      "id": "strict-guard-mixed-eq-false",
+      "kind": "guard",
+      "template": "{{ a }} == 'false'",
+      "vars": { "a": false },
+      "expected": true,
+      "mode": "strict",
+      "note": "Guard evaluation is unchanged by strict typing: the mixed guard is still truthy at runtime. It is reported at parse time (mixed_template_guard); strict consumers refuse it at admission."
+    },
+    {
+      "id": "strict-guard-mixed-and",
+      "kind": "guard",
+      "template": "{{ a }} and x",
+      "vars": { "a": false },
+      "expected": true,
+      "mode": "strict",
+      "note": "Mixed guard, runtime unchanged in strict mode (truthy); parse-time mixed_template_guard."
+    },
+    {
+      "id": "strict-guard-mixed-prefix-false",
+      "kind": "guard",
+      "template": "prefix {{ false }}",
+      "expected": true,
+      "mode": "strict",
+      "note": "Mixed guard, runtime unchanged in strict mode (truthy); parse-time mixed_template_guard."
+    },
+    {
+      "id": "strict-guard-expr-eq-mismatch",
+      "kind": "guard",
+      "template": "{{ x == 'y' }}",
+      "vars": { "x": "z" },
+      "expected": false,
+      "mode": "strict",
+      "note": "The recommended whole-expression guard evaluates the same in strict mode."
     }
   ]
 }
