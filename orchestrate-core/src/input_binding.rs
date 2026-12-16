@@ -138,9 +138,15 @@ pub fn project_context(
     Some(out)
 }
 
+/// Depth bound of the locator search, the same as the worker's depth-8
+/// `reference_locators` walk (worker_command.rs).
+const LOCATOR_SEARCH_DEPTH: usize = 8;
+
 /// noetl/server#595: a retained root whose value carries an externalised result
-/// locator at shallow depth ([`crate::template::has_shallow_locator`], the same
-/// detection the reference deferral uses) can be hydrated by the worker only
+/// locator at any depth up to [`LOCATOR_SEARCH_DEPTH`]
+/// ([`crate::template::has_locator_within`]; the reference deferral fires for a
+/// container anywhere along the path, `search.a.b.missing` with the container
+/// at `search.a.b`) can be hydrated by the worker only
 /// through its `steps.<root>` entry, so keep that entry too, but only when it
 /// actually carries a reference the worker can fetch
 /// ([`steps_entry_carries_reference`]): a `steps` map with only those entries,
@@ -152,7 +158,9 @@ fn retain_reference_locators(out: &mut HashMap<String, Value>, full: &HashMap<St
     };
     let mut roots: Vec<String> = out
         .iter()
-        .filter(|(k, v)| k.as_str() != "steps" && crate::template::has_shallow_locator(v))
+        .filter(|(k, v)| {
+            k.as_str() != "steps" && crate::template::has_locator_within(v, LOCATOR_SEARCH_DEPTH)
+        })
         .map(|(k, _)| k.clone())
         .collect();
     roots.sort();

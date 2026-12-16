@@ -470,14 +470,14 @@ impl TemplateRenderer {
     ///   still render eagerly ([`REFERENCE_ALIAS_ROOTS`]): the worker's
     ///   `accessor_paths` ignores step names preceded by `.`, so deferring them
     ///   would fetch nothing (worker follow-up).
-    /// - A template using a filter the worker's noetl-tools engine lacks
-    ///   ([`WORKER_UNSUPPORTED_FILTERS`]: `keys`, `values`, `get`) is never
-    ///   reference-deferred: the worker would fail with "unknown filter". It
-    ///   renders eagerly against the summary, as before.
-    /// - An ordinary object that happens to carry a `_ref` / `_store` / `_uri`
-    ///   key is treated as a reference container. That is harmless: the worker
-    ///   finds no `steps` locator for it, fetches nothing and renders the same
-    ///   value the server would have.
+    /// - A template is reference-deferred only if every filter it applies has
+    ///   verified server/worker parity ([`REFERENCE_PARITY_FILTERS`]) and it
+    ///   has no `{% filter %}` block ([`uses_filter_without_worker_parity`]).
+    ///   Anything else (`keys`, `split`, `int`, `tojson`, ...) renders eagerly
+    ///   against the summary, as before.
+    /// - Only an object whose `_ref` / `_uri` is a `noetl://` string counts as
+    ///   a reference container ([`is_reference_container`]); an ordinary
+    ///   object with such a key renders eagerly, as before.
     /// - End to end this needs the worker fixes: `path_satisfiable` must use
     ///   `object_has_locator` (a composite summary is not a bare stub) and the
     ///   sole task-sequence label must be kept after hydration
@@ -531,9 +531,9 @@ impl TemplateRenderer {
     /// Non-template strings and fragments that won't parse return `false`
     /// (rendered as today). Unresolved paths under a non-reference root return
     /// `false`, keeping their eager (`default(...)` / empty) rendering. A
-    /// template using a worker-unsupported filter
-    /// ([`uses_worker_unsupported_filter`]) is deferred only for `keychain`,
-    /// exactly like [`Self::template_references_keychain`].
+    /// template applying a filter without verified worker parity
+    /// ([`uses_filter_without_worker_parity`]) is deferred only for
+    /// `keychain`, exactly like [`Self::template_references_keychain`].
     fn template_defers_keychain_or_reference(
         &self,
         s: &str,
@@ -546,7 +546,7 @@ impl TemplateRenderer {
             Ok(t) => t,
             Err(_) => return false,
         };
-        let reference_deferrable = !uses_worker_unsupported_filter(s);
+        let reference_deferrable = !uses_filter_without_worker_parity(s);
         tmpl.undeclared_variables(true).iter().any(|path| {
             path == "keychain"
                 || path.starts_with("keychain.")
@@ -956,14 +956,45 @@ fn is_summary_stub(v: &serde_json::Value) -> bool {
     }
 }
 
-/// Is `v` an externalised result reference: an object carrying a result-tier
-/// locator (`_ref`, `_store` or `_uri`) at its top level (noetl/server#595)?
-/// Its real payload is not in the server context, only a bounded summary.
+/// Scheme of every result-tier locator the worker emits: `_ref` is either the
+/// legacy durable ref (`noetl://execution/<eid>/result/<step>/<id>`) or the
+/// canonical logical URI, and `_uri` is always the canonical logical URI
+/// (`noetl://<tenant>/<project>/results/...`; worker_command.rs
+/// `build_call_done_result`, `cycle_logical_uri`).
+const RESULT_LOCATOR_SCHEME: &str = "noetl://";
+
+/// Is `v` an externalised result reference: an object whose top-level `_ref`
+/// or `_uri` is a STRING starting with `noetl://` (noetl/server#595)? Its real
+/// payload is not in the server context, only a bounded summary.
+///
+/// An ordinary object that merely has such a key (a CMS payload
+/// `{"_type": "reference", "_ref": "abc"}`) is not a container, and neither is
+/// a `_store`-only object: the worker can only fetch through a `_ref` / `_uri`
+/// locator, so those keep eager rendering exactly as before #595.
 pub fn is_reference_container(v: &serde_json::Value) -> bool {
     match v {
-        serde_json::Value::Object(m) => {
-            m.contains_key("_ref") || m.contains_key("_store") || m.contains_key("_uri")
-        }
+        serde_json::Value::Object(m) => ["_ref", "_uri"].iter().any(|k| {
+            m.get(*k)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.starts_with(RESULT_LOCATOR_SCHEME))
+        }),
+        _ => false,
+    }
+}
+
+/// Does `v` contain a reference container ([`is_reference_container`]) at any
+/// depth up to `max_depth` (`v` itself is depth 0), through objects and
+/// arrays? Bounded like the worker's depth-8 locator search. noetl/server#595.
+pub(crate) fn has_locator_within(v: &serde_json::Value, max_depth: usize) -> bool {
+    if is_reference_container(v) {
+        return true;
+    }
+    if max_depth == 0 {
+        return false;
+    }
+    match v {
+        serde_json::Value::Object(m) => m.values().any(|c| has_locator_within(c, max_depth - 1)),
+        serde_json::Value::Array(a) => a.iter().any(|c| has_locator_within(c, max_depth - 1)),
         _ => false,
     }
 }
@@ -983,27 +1014,60 @@ pub(crate) fn has_shallow_locator(v: &serde_json::Value) -> bool {
 /// fetch nothing (worker follow-up). They keep eager rendering.
 pub(crate) const REFERENCE_ALIAS_ROOTS: [&str; 3] = ["ctx", "workload", "steps"];
 
-/// Filters the server engine registers ([`TemplateRenderer::new`]) that the
-/// worker's noetl-tools engine does not (noetl-tools `template/engine.rs`
-/// custom filters plus the minijinja builtins both enable). A template using
-/// one is never reference-deferred: the worker would fail with "unknown
-/// filter". All server tests (`defined`, `none`, `mapping`, ...) are minijinja
-/// builtins and exist on both sides.
-pub(crate) const WORKER_UNSUPPORTED_FILTERS: [&str; 3] = ["keys", "values", "get"];
+/// Filters with VERIFIED server/worker parity (noetl/server#595): a template
+/// may be reference-deferred only if every filter it applies is listed here.
+/// Any other filter keeps eager rendering exactly as before.
+///
+/// Both sides resolve minijinja 2.24.0 (server `Cargo.lock`, noetl-tools 6.4.2
+/// `Cargo.lock`; both `version = "2.5"` with default features, so `builtins`).
+/// - `default`: custom on BOTH sides with identical code (undefined or none ->
+///   the argument, else `""`; template.rs `filter_default`, noetl-tools
+///   `filter_default`).
+/// - `abs`, `round`, `lines`: minijinja builtins that neither engine overrides,
+///   so both run the same code, and whose result cannot depend on how a map is
+///   represented (the worker wraps every object in `StepResultProxy`: no known
+///   length, `.result` fall-through). They accept only numbers / strings; any
+///   other input errors on both sides.
+///
+/// Deliberately excluded:
+/// - `d`: server = minijinja builtin `default` (keeps an explicit none), worker
+///   = custom `filter_default` (replaces none): different results.
+/// - Custom on either side: `int`, `float`, `tojson`, `fromjson`, `length`,
+///   `len`, `upper`, `lower`, `trim`, `replace`, `split`, `join`, `first`,
+///   `last`, `b64encode`, `b64decode`, `string`, `keys`, `values`, `items`,
+///   `get`, `safe` (argument / error / edge-case behaviour differs, or the
+///   filter is absent on the worker).
+/// - Builtins whose result can observe the proxy representation (iterate,
+///   measure, stringify or attribute-walk a map): `count`, `dictsort`,
+///   `reverse`, `attr`, `min`, `max`, `sort`, `list`, `bool`, `batch`,
+///   `slice`, `sum`, `select`, `reject`, `selectattr`, `rejectattr`, `map`,
+///   `groupby`, `unique`, `chain`, `zip`, `pprint`, `format`, `urlencode`,
+///   `escape`/`e`, `title`, `capitalize`, `indent`.
+pub(crate) const REFERENCE_PARITY_FILTERS: [&str; 4] = ["default", "abs", "round", "lines"];
 
-/// Conservative source scan: does `s` apply one of
-/// [`WORKER_UNSUPPORTED_FILTERS`] (`| keys`, `|get(0)`, ...)? minijinja does not
-/// expose a template's filter names, so this looks at every `|` followed by
-/// optional whitespace and an identifier. A `|` inside a string literal may
-/// match too; that only makes the leaf render eagerly, as before.
-fn uses_worker_unsupported_filter(s: &str) -> bool {
-    s.match_indices('|').any(|(i, _)| {
+/// Conservative source scan: does `s` apply a filter outside
+/// [`REFERENCE_PARITY_FILTERS`], or contain a `{% filter %}` block? minijinja
+/// does not expose a template's filter names (its AST is behind the unstable
+/// `unstable_machinery` feature), so this looks at every `|` followed by
+/// optional whitespace and an identifier, in expressions and statements alike
+/// (`{% set x = a | f %}`). A `|` not followed by an allowlisted identifier
+/// (also one inside a string literal) counts as an unverified filter, and any
+/// `{% filter ... %}` block is treated as unverified regardless of its name. A
+/// false positive only makes the leaf render eagerly, as before #595.
+fn uses_filter_without_worker_parity(s: &str) -> bool {
+    let ident = |rest: &str| -> usize {
+        rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len())
+    };
+    let pipe_filter = s.match_indices('|').any(|(i, _)| {
         let rest = s[i + 1..].trim_start();
-        let ident_len = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        WORKER_UNSUPPORTED_FILTERS.contains(&&rest[..ident_len])
-    })
+        !REFERENCE_PARITY_FILTERS.contains(&&rest[..ident(rest)])
+    });
+    let filter_block = s.match_indices("{%").any(|(i, _)| {
+        let rest = s[i + 2..].trim_start_matches(['-', '+', '~']).trim_start();
+        &rest[..ident(rest)] == "filter"
+    });
+    pipe_filter || filter_block
 }
 
 /// Is the dotted `path` UNUSABLE on the server because it reads into an
@@ -2581,11 +2645,28 @@ mod reference_path_deferral {
 
     #[test]
     fn is_reference_container_needs_a_top_level_locator() {
-        assert!(is_reference_container(&json!({"_ref": "r"})));
-        assert!(is_reference_container(&json!({"_store": "db"})));
-        assert!(is_reference_container(&json!({"_uri": "u"})));
+        assert!(is_reference_container(
+            &json!({"_ref": "noetl://execution/1/result/s/9"})
+        ));
+        assert!(is_reference_container(
+            &json!({"_uri": "noetl://default/default/results/1/s/0/0/1"})
+        ));
+        assert!(is_reference_container(
+            &json!({"_ref": "abc", "_uri": "noetl://d/d/results/1/s/0/0/1"})
+        ));
+        // Not a `noetl://` string: an ordinary object, not a container.
+        assert!(!is_reference_container(&json!({"_ref": "r"})));
+        assert!(!is_reference_container(&json!({"_uri": "u"})));
+        assert!(!is_reference_container(&json!({"_ref": 7})));
+        assert!(!is_reference_container(
+            &json!({"_ref": {"a": "noetl://x"}})
+        ));
+        // `_store` alone carries no fetchable locator.
+        assert!(!is_reference_container(&json!({"_store": "db"})));
         assert!(!is_reference_container(&json!({"_len": 3})));
-        assert!(!is_reference_container(&json!({"data": {"_ref": "r"}})));
+        assert!(!is_reference_container(
+            &json!({"data": {"_ref": "noetl://execution/1/result/s/9"}})
+        ));
         assert!(!is_reference_container(&json!("_ref")));
         assert!(!is_reference_container(&json!(null)));
     }
@@ -2756,18 +2837,102 @@ mod reference_path_deferral {
         assert_eq!(old["kc"], v["kc"]);
         // Without the filter the same paths are deferred.
         assert!(defers("{{ search.data }}"));
-        assert!(defers("{{ search.data.rows | first }}"));
+        assert!(defers("{{ search.data.rows | default([]) }}"));
+    }
+
+    /// Filter parity allowlist: a reference-backed template applying any
+    /// filter outside `REFERENCE_PARITY_FILTERS` (here `split`, `int`, `get`,
+    /// `keys`, `tojson`, `first`, `d`, and a `{% filter %}` block) renders
+    /// exactly like `render_value_deferring_keychain`; allowlisted filters
+    /// still defer.
+    #[test]
+    fn filters_without_worker_parity_render_like_keychain_renderer() {
+        let c = ctx();
+        let eager = [
+            "{{ search.offers | default('a b') | split }}",
+            "{{ search.offers | default('a,b') | split(',') }}",
+            "{{ search.offers | default('7') | int }}",
+            "{{ search.data.rows | get(0) }}",
+            "{{ search.data | keys }}",
+            "{{ search.offers | tojson }}",
+            "{{ search.offers | default({}) | tojson }}",
+            "{{ search.data.rows | first }}",
+            "{{ search.offers | d('x') }}",
+            "{% filter get(0) %}{{ search.offers | default('x') }}{% endfilter %}",
+            "{%- filter upper -%}{{ search.offers | default('x') }}{%- endfilter -%}",
+            "{% set o = search.offers | length %}{{ o }}",
+        ];
+        for r in [
+            TemplateRenderer::new(),
+            TemplateRenderer::with_strict_types(true),
+        ] {
+            for t in eager {
+                assert!(
+                    !r.template_defers_keychain_or_reference(t, &c),
+                    "must not defer: {t}"
+                );
+                let v = json!({ "v": t });
+                let new = r.render_value_deferring_keychain_and_references(&v, &c);
+                let old = r.render_value_deferring_keychain(&v, &c);
+                match (new, old) {
+                    (Ok(new), Ok(old)) => {
+                        // `keys` order follows the HashMap-backed context
+                        // conversion; compare it as a set.
+                        if t.contains("keys") {
+                            let set = |x: &serde_json::Value| {
+                                let mut a = x["v"].as_array().unwrap().clone();
+                                a.sort_by_key(|e| e.to_string());
+                                a
+                            };
+                            assert_eq!(set(&new), set(&old), "{t}");
+                        } else {
+                            assert_eq!(new, old, "{t}");
+                        }
+                        assert_ne!(new["v"], json!(t), "rendered eagerly: {t}");
+                    }
+                    (Err(_), Err(_)) => {}
+                    (new, old) => panic!("{t}: new={new:?} old={old:?}"),
+                }
+            }
+        }
+        // Allowlisted filters still defer.
+        assert!(defers("{{ search.offers | default({}) }}"));
+        assert!(defers("{{ search.offers|default({}) }}"));
+        assert!(defers("{{ search.data.n_missing | default(0) | abs }}"));
+        assert!(defers("{{ search.offers | default(1.5) | round(1) }}"));
+        assert!(defers("{{ search.offers | default('') | lines }}"));
     }
 
     #[test]
-    fn unsupported_filter_scan() {
-        assert!(uses_worker_unsupported_filter("{{ a | keys }}"));
-        assert!(uses_worker_unsupported_filter("{{ a|get(0) }}"));
-        assert!(uses_worker_unsupported_filter("{{ a |\n values }}"));
-        assert!(!uses_worker_unsupported_filter("{{ a | keyset }}"));
-        assert!(!uses_worker_unsupported_filter("{{ a | items }}"));
-        assert!(!uses_worker_unsupported_filter("{{ a.keys }}"));
-        assert!(!uses_worker_unsupported_filter("{{ a | default('x') }}"));
+    fn filter_parity_scan() {
+        let f = uses_filter_without_worker_parity;
+        assert!(f("{{ a | keys }}"));
+        assert!(f("{{ a|get(0) }}"));
+        assert!(f("{{ a |\n values }}"));
+        assert!(f("{{ a | keyset }}"));
+        assert!(f("{{ a | items }}"));
+        assert!(f("{{ a | split }}"));
+        assert!(f("{{ a | int }}"));
+        assert!(f("{{ a | tojson }}"));
+        assert!(f("{{ a | d('x') }}"));
+        assert!(f("{{ a | default('x') | length }}"));
+        // Not followed by an identifier: unverified.
+        assert!(f("{{ a | }}"));
+        // A `|` inside a literal is a false positive: eager, as before.
+        assert!(f("{{ a | default('x|y') }}"));
+        // Filter blocks are always unverified, whatever their name.
+        assert!(f("{% filter get(0) %}x{% endfilter %}"));
+        assert!(f("{%- filter default %}x{% endfilter %}"));
+        assert!(f("{%filter upper%}x{%endfilter%}"));
+        assert!(f("{% set x = a | upper %}{{ x }}"));
+        // Allowlisted only.
+        assert!(!f("{{ a.keys }}"));
+        assert!(!f("{{ a | default('x') }}"));
+        assert!(!f("{{ a|default({}) | abs | round(2) }}"));
+        assert!(!f("{{ a | lines }}"));
+        assert!(!f("{% if a %}{{ a | default(1) }}{% endif %}"));
+        assert!(!f("{% for x in a %}{{ x }}{% endfor %}"));
+        assert!(!f("{% set filtered = a %}{{ filtered }}"));
     }
 
     /// The flat binding shape with the locator one level below the root
@@ -2819,11 +2984,60 @@ mod reference_path_deferral {
 
     #[test]
     fn has_shallow_locator_cases() {
-        assert!(has_shallow_locator(&json!({"_ref": "r"})));
-        assert!(has_shallow_locator(&json!({"s": 1, "data": {"_uri": "u"}})));
-        assert!(!has_shallow_locator(&json!({"a": {"b": {"_ref": "r"}}})));
+        let r = "noetl://execution/1/result/s/9";
+        assert!(has_shallow_locator(&json!({ "_ref": r })));
+        assert!(has_shallow_locator(&json!({"s": 1, "data": {"_uri": r}})));
+        assert!(!has_shallow_locator(&json!({"a": {"b": {"_ref": r}}})));
         assert!(!has_shallow_locator(&json!({"a": 1})));
-        assert!(!has_shallow_locator(&json!([{"_ref": "r"}])));
+        assert!(!has_shallow_locator(&json!([{ "_ref": r }])));
+        assert!(!has_shallow_locator(&json!({"data": {"_ref": "r"}})));
+    }
+
+    #[test]
+    fn has_locator_within_is_bounded() {
+        let r = "noetl://execution/1/result/s/9";
+        assert!(has_locator_within(&json!({ "_ref": r }), 0));
+        assert!(has_locator_within(&json!({"a": {"b": {"_ref": r}}}), 8));
+        assert!(has_locator_within(&json!({"a": [{"b": {"_uri": r}}]}), 8));
+        assert!(!has_locator_within(&json!({"a": {"b": {"_ref": r}}}), 1));
+        assert!(has_locator_within(&json!({"a": {"b": {"_ref": r}}}), 2));
+        assert!(!has_locator_within(
+            &json!({"a": {"b": {"_ref": "abc"}}}),
+            8
+        ));
+        // Deeper than 8 levels: not found.
+        let mut deep = json!({ "_ref": r });
+        for _ in 0..9 {
+            deep = json!({ "x": deep });
+        }
+        assert!(!has_locator_within(&deep, 8));
+    }
+
+    /// A CMS-style object with a non-`noetl://` `_ref` is not a reference
+    /// container: its paths render eagerly, exactly as before #595.
+    #[test]
+    fn cms_reference_object_renders_eagerly() {
+        let mut c = HashMap::new();
+        c.insert(
+            "doc".to_string(),
+            json!({"_type": "reference", "_ref": "abc", "items": [1, 2]}),
+        );
+        let v = json!({
+            "m": "{{ doc.missing | default({}) }}",
+            "i": "{{ doc.items }}",
+            "d": "{{ doc }}"
+        });
+        for r in [
+            TemplateRenderer::new(),
+            TemplateRenderer::with_strict_types(true),
+        ] {
+            assert!(!r.template_defers_keychain_or_reference("{{ doc.missing }}", &c));
+            let out = r
+                .render_value_deferring_keychain_and_references(&v, &c)
+                .unwrap();
+            assert_eq!(out, r.render_value_deferring_keychain(&v, &c).unwrap());
+            assert_eq!(out["m"], json!({}));
+        }
     }
 
     /// Non-deferred leaves render exactly like `render_value_deferring_keychain`,
