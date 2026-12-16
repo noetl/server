@@ -2168,6 +2168,54 @@ mod tests {
         assert!(!command.context.unwrap().contains_key("steps"));
     }
 
+    /// The exact context the server builds for a kept reference: the event's
+    /// `context.result.context.data` is `with_ref_accessors(extracted)`
+    /// (events.rs), `extract_user_data` does not flatten it (`_ref` is a
+    /// string), and `build_context` binds `search` as
+    /// `{offers: <summary>, _ref, _store, _uri, data: <same object>}`. Here
+    /// `search.offers` EXISTS (a summarised object holding `_len`), so the
+    /// payload defers through `contains_summary_bulk`, not a missing segment.
+    #[test]
+    fn real_server_summary_shape_defers_through_summary_bulk() {
+        let legacy = "noetl://execution/1/result/search/9";
+        let canonical = "noetl://default/default/results/1/search/0/0/1";
+        let extracted = serde_json::json!({"offers": {"content": {"_len": 300000}}});
+        let mut data = extracted.clone();
+        for (k, v) in [("_ref", legacy), ("_store", "db"), ("_uri", canonical)] {
+            data[k] = serde_json::json!(v);
+        }
+        let mut state = crate::state::WorkflowState::new(1, 1);
+        let mut info = crate::state::StepInfo::new("search");
+        info.result = Some(serde_json::json!({
+            "status": "COMPLETED",
+            "context": {"result": {
+                "status": "success",
+                "reference": {"ref": legacy, "store": "db", "uri": canonical,
+                    "extracted": extracted},
+                "context": {"data": data}
+            }}
+        }));
+        state.steps.insert("search".to_string(), info);
+        let context: HashMap<String, serde_json::Value> = state
+            .build_context()
+            .as_object()
+            .expect("context map")
+            .clone()
+            .into_iter()
+            .collect();
+        let mut expected = data.clone();
+        expected["data"] = data.clone();
+        assert_eq!(context["search"], expected, "the real flat binding");
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({"payload": DEFERRED_PAYLOAD, "s": "{{ search._ref }}"}),
+        );
+        let cfg = built_config(&step, &context);
+        assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
+        assert_eq!(cfg["args"]["s"], serde_json::json!(legacy));
+    }
+
     /// A CMS-style object with a non-`noetl://` `_ref` is not a reference
     /// container: the builder renders paths under it eagerly, as on main.
     #[test]

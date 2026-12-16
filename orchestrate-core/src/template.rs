@@ -1050,6 +1050,17 @@ pub(crate) struct WorkerLocator {
     pub(crate) reference_block: bool,
 }
 
+/// The worker's Shape 1 lookup: the `reference` object at
+/// `/context/result/reference` (or, only when that pointer is absent,
+/// `/reference`) and its string `ref`. O(1): no walk of the result.
+fn reference_block_ref(entry: &serde_json::Value) -> Option<(&serde_json::Value, &str)> {
+    let reference = entry
+        .pointer("/context/result/reference")
+        .or_else(|| entry.pointer("/reference"))?;
+    let legacy = reference.get("ref").and_then(serde_json::Value::as_str)?;
+    Some((reference, legacy))
+}
+
 /// Port of the worker's `reference_locators` (worker_command.rs), the ONLY
 /// source of `resolve_context_references` candidates: Shape 1, a `reference`
 /// object with a string `ref` at `/context/result/reference` (or, only when
@@ -1078,22 +1089,17 @@ pub(crate) fn worker_reference_locators(entry: &serde_json::Value) -> Option<Wor
             _ => None,
         }
     }
-    if let Some(reference) = entry
-        .pointer("/context/result/reference")
-        .or_else(|| entry.pointer("/reference"))
-    {
-        if let Some(legacy) = reference.get("ref").and_then(serde_json::Value::as_str) {
-            let canonical = reference
-                .get("uri")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .or_else(|| find_locator(entry, 0).and_then(|(_, c)| c));
-            return Some(WorkerLocator {
-                legacy: legacy.to_string(),
-                canonical,
-                reference_block: true,
-            });
-        }
+    if let Some((reference, legacy)) = reference_block_ref(entry) {
+        let canonical = reference
+            .get("uri")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| find_locator(entry, 0).and_then(|(_, c)| c));
+        return Some(WorkerLocator {
+            legacy: legacy.to_string(),
+            canonical,
+            reference_block: true,
+        });
     }
     find_locator(entry, 0).map(|(legacy, canonical)| WorkerLocator {
         legacy,
@@ -1104,18 +1110,30 @@ pub(crate) fn worker_reference_locators(entry: &serde_json::Value) -> Option<Wor
 
 /// Does reference container `c` name the same result as `loc`? Its `noetl://`
 /// `_ref` / `_uri` strings must include the worker's legacy ref (the key the
-/// worker always may fetch by: with resolve-by-URN off, or as its fallback),
-/// and none of them may contradict the canonical URI when the worker has one.
+/// worker always may fetch by: with resolve-by-URN off, or as its fallback)
+/// or, when the worker knows one, its canonical URI; and none of them may be
+/// a locator equal to neither (no contradiction).
+///
+/// The canonical-only case is the raw `NOETL_RESULT_MINT_AUTHORITATIVE`
+/// worker shape (`context.data = {_ref: C, _uri: C}` while `reference.ref`
+/// stays legacy and `reference.uri` is `C`), seen wherever the server's
+/// `with_ref_accessors` rewrite has not run. When the worker has NO canonical
+/// URI for the step (`reference` without `uri` and no `_uri` anywhere in the
+/// entry), a container holding only `C` cannot be tied to the legacy fetch
+/// key, so it does not match and the leaf stays eager (as before #595).
 fn locator_matches(c: &serde_json::Value, loc: &WorkerLocator) -> bool {
     let locators: Vec<&str> = ["_ref", "_uri"]
         .iter()
         .filter_map(|k| c.get(*k).and_then(serde_json::Value::as_str))
         .filter(|s| s.starts_with(RESULT_LOCATOR_SCHEME))
         .collect();
-    locators.contains(&loc.legacy.as_str())
+    let canonical = loc.canonical.as_deref();
+    let names_candidate = locators.contains(&loc.legacy.as_str())
+        || canonical.is_some_and(|canon| locators.contains(&canon));
+    names_candidate
         && locators
             .iter()
-            .all(|s| *s == loc.legacy || loc.canonical.as_deref().is_none_or(|c| c == *s))
+            .all(|s| *s == loc.legacy || canonical.is_none_or(|canon| canon == *s))
 }
 
 /// The reference containers in `context[root]` that ARE step `root`'s own
@@ -1149,16 +1167,26 @@ pub(crate) fn own_reference_containers<'a>(
     else {
         return Vec::new();
     };
-    let Some(loc) = steps.get(root).and_then(worker_reference_locators) else {
+    let Some(entry) = steps.get(root) else {
         return Vec::new();
     };
-    // The root's own top-level locator (root or `root.data`), when present,
-    // must match: otherwise the candidate names another result and nothing
-    // under this root counts.
+    // The root's own top-level containers (root or `root.data`): O(1).
     let top: Vec<&serde_json::Value> = std::iter::once(v)
         .chain(v.get("data"))
         .filter(|c| is_reference_container(c))
         .collect();
+    // Fast path (behaviour-neutral): with no top-level container, only a
+    // `reference`-block candidate can yield deeper containers, and a Shape 2
+    // candidate could only qualify through `top`. So an ordinary inline step
+    // result is not walked by `worker_reference_locators` for every leaf.
+    if top.is_empty() && reference_block_ref(entry).is_none() {
+        return Vec::new();
+    }
+    let Some(loc) = worker_reference_locators(entry) else {
+        return Vec::new();
+    };
+    // The root's own top-level locator, when present, must match: otherwise
+    // the candidate names another result and nothing under this root counts.
     if !top.iter().all(|c| locator_matches(c, &loc)) {
         return Vec::new();
     }
@@ -3334,6 +3362,100 @@ mod reference_path_deferral {
         for t in DOC_TEMPLATES {
             assert!(r.template_defers_keychain_or_reference(t, &c), "{t}");
         }
+    }
+
+    /// Canonical-only accessors (the raw `NOETL_RESULT_MINT_AUTHORITATIVE`
+    /// worker shape: flat `_ref` and `_uri` are both the canonical URI while
+    /// `reference.ref` stays legacy) match a candidate that knows that
+    /// canonical URI, from `reference.uri` or, without it, from the entry's
+    /// `_uri`. Without any canonical URI on the candidate, or with a locator
+    /// equal to neither the legacy ref nor the canonical URI, they stay eager.
+    #[test]
+    fn canonical_only_accessors_match_the_candidate_canonical_uri() {
+        const L: &str = "noetl://execution/1/result/search/9";
+        const C: &str = "noetl://default/default/results/1/search/0/0/1";
+        const T: &str = "{{ search.offers | default({}) }}";
+        let ctx = |flat: serde_json::Value, steps_search: serde_json::Value| {
+            let mut c = HashMap::new();
+            c.insert("search".to_string(), flat);
+            c.insert("steps".to_string(), json!({ "search": steps_search }));
+            c
+        };
+        let canonical_flat = json!({"status": "success", "_ref": C, "_uri": C,
+            "data": {"_ref": C, "_uri": C}});
+        let r = TemplateRenderer::new();
+        // `reference.uri` = C.
+        let c = ctx(
+            canonical_flat.clone(),
+            json!({"context": {"result": {"reference": {"ref": L, "uri": C}}}}),
+        );
+        assert!(!own_reference_containers(&c, "search").is_empty());
+        assert!(r.template_defers_keychain_or_reference(T, &c));
+        // `reference` without `uri`: the worker's #343 fallthrough takes C
+        // from the entry's `_uri`.
+        let c = ctx(
+            canonical_flat.clone(),
+            json!({"context": {"result": {
+                "reference": {"ref": L},
+                "context": {"data": {"_ref": C, "_uri": C}}
+            }}}),
+        );
+        assert_eq!(
+            worker_reference_locators(&c["steps"]["search"]).and_then(|l| l.canonical),
+            Some(C.to_string())
+        );
+        assert!(r.template_defers_keychain_or_reference(T, &c));
+        // No canonical URI known to the candidate: C cannot be tied to L.
+        let c = ctx(
+            canonical_flat.clone(),
+            json!({"context": {"result": {"reference": {"ref": L}}}}),
+        );
+        assert!(own_reference_containers(&c, "search").is_empty());
+        assert!(!r.template_defers_keychain_or_reference(T, &c));
+        // A locator equal to neither L nor C contradicts the candidate.
+        for flat in [
+            json!({"_ref": C, "_uri": "noetl://default/default/results/1/other/0/0/8"}),
+            json!({"_ref": "noetl://execution/1/result/other/8", "_uri": C}),
+            json!({"_ref": "noetl://execution/1/result/other/8"}),
+        ] {
+            let c = ctx(
+                flat.clone(),
+                json!({"context": {"result": {"reference": {"ref": L, "uri": C}}}}),
+            );
+            assert!(own_reference_containers(&c, "search").is_empty(), "{flat}");
+            assert!(!r.template_defers_keychain_or_reference(T, &c), "{flat}");
+        }
+    }
+
+    /// Fast path: a root with no top-level container (root / `root.data`) and
+    /// a `steps` entry without a `reference` block returns empty, also when
+    /// the entry deep-holds a Shape 2 `_ref` (it could only qualify through
+    /// the top level).
+    #[test]
+    fn inline_root_without_top_container_or_reference_block_is_empty() {
+        let mut c = HashMap::new();
+        c.insert(
+            "prev".to_string(),
+            json!({"status": "ok", "data": {"rows": [{"id": 1}], "x": {"y": 2}}}),
+        );
+        c.insert(
+            "steps".to_string(),
+            json!({"prev": {"context": {"result": {"context": {"data": {
+                "rows": [{"id": 1}], "x": {"y": 2}
+            }}}}}}),
+        );
+        assert!(own_reference_containers(&c, "prev").is_empty());
+        let mut deep = c.clone();
+        deep.insert(
+            "steps".to_string(),
+            json!({"prev": {"context": {"result": {"context": {"data": {"x": {
+                "_ref": "noetl://execution/1/result/prev/2"
+            }}}}}}}),
+        );
+        assert!(worker_reference_locators(&deep["steps"]["prev"]).is_some());
+        assert!(own_reference_containers(&deep, "prev").is_empty());
+        assert!(!TemplateRenderer::new()
+            .template_defers_keychain_or_reference("{{ prev.missing | default(1) }}", &deep));
     }
 
     /// A child locator EMBEDDED in an inline (complete) step result is not the
