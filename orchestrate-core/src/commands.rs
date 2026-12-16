@@ -407,19 +407,59 @@ impl CommandBuilder {
         // python.rs:825, playbook.rs:137, ...). Every other template renders
         // exactly as before.
         //
+        // Reference deferral applies only to tool-specific fields. The
+        // top-level envelope keys noetl-tools' `ToolConfig` pulls out before
+        // any tool rendering (`kind`, `timeout`, `retry`, `auth`, registry.rs)
+        // are deserialised as-is, so a deferred literal there would fail (e.g.
+        // `timeout: Option<u64>`); they keep keychain-only deferral. Object
+        // keys are never reference-deferred (the tools engine never renders
+        // keys).
+        //
         // Except `wasm`: the worker hands its config to the plug-in without a
         // template pass, so a deferred literal would reach the module. It keeps
         // keychain-only deferral (eager rendering as before).
-        let config = if let Some(cfg) = config_value {
-            Some(if matches!(tool.kind, crate::playbook::ToolKind::Wasm) {
+        //
+        // Known limits (see `render_value_deferring_keychain_and_references`):
+        // only reference ROOTS are recognised, so `{{ ctx.search.offers }}` /
+        // `workload.` / `steps.` aliases still render eagerly (the worker's
+        // `accessor_paths` ignores `.`-prefixed names: follow-up); a deferred
+        // string is typed by the noetl-tools engine on the worker, not by
+        // `render_leaf` / `strict_types`; an ordinary object carrying a
+        // `_ref`/`_store`/`_uri` key counts as a reference container (harmless:
+        // the worker finds no `steps` locator and renders the same value). End
+        // to end this needs the worker fixes (`path_satisfiable` using
+        // `object_has_locator`; keep the sole task label after hydration).
+        const ENVELOPE_KEYS: [&str; 4] = ["kind", "timeout", "retry", "auth"];
+        let config = match config_value {
+            Some(cfg) if matches!(tool.kind, crate::playbook::ToolKind::Wasm) => Some(
                 self.renderer
-                    .render_value_deferring_keychain(&cfg, context)?
-            } else {
+                    .render_value_deferring_keychain(&cfg, context)?,
+            ),
+            Some(serde_json::Value::Object(map)) => {
+                let mut out = serde_json::Map::new();
+                for (k, v) in map {
+                    // Render each entry as a one-key object so its key goes
+                    // through the same (keychain-only) key handling as before.
+                    let entry =
+                        serde_json::Value::Object(std::iter::once((k.clone(), v)).collect());
+                    let rendered = if ENVELOPE_KEYS.contains(&k.as_str()) {
+                        self.renderer
+                            .render_value_deferring_keychain(&entry, context)?
+                    } else {
+                        self.renderer
+                            .render_value_deferring_keychain_and_references(&entry, context)?
+                    };
+                    if let serde_json::Value::Object(m) = rendered {
+                        out.extend(m);
+                    }
+                }
+                Some(serde_json::Value::Object(out))
+            }
+            Some(cfg) => Some(
                 self.renderer
-                    .render_value_deferring_keychain_and_references(&cfg, context)?
-            })
-        } else {
-            None
+                    .render_value_deferring_keychain_and_references(&cfg, context)?,
+            ),
+            None => None,
         };
 
         Ok(ToolCommand {
@@ -1381,19 +1421,126 @@ mod tests {
         assert_eq!(cfg["args"]["obj"], serde_json::json!({}));
     }
 
-    /// (d) `keychain.*` is still deferred, also next to a reference path.
+    /// (d) `keychain.*` is still deferred, also next to a reference path, and
+    /// a keychain value present in the render context never leaks into the
+    /// command.
     #[test]
     fn single_tool_keychain_still_deferred_with_reference_paths() {
         let only_keychain = "Bearer {{ keychain.api.token }}";
         let mixed = "{{ keychain.api.token }}:{{ search.offers }}";
+        let mut context = reference_summary_context();
+        context.insert(
+            "keychain".to_string(),
+            serde_json::json!({"api": {"token": "s3cr3t"}}),
+        );
         let step = step_with_args(
             ToolKind::Http,
             "https://x/",
             serde_json::json!({"auth": only_keychain, "mixed": mixed}),
         );
-        let cfg = built_config(&step, &reference_summary_context());
+        let command = CommandBuilder::new()
+            .build_command(1, 2, 3, 4, &step, &context, None)
+            .unwrap();
+        let cfg = command.tool.config.as_ref().expect("tool config present");
         assert_eq!(cfg["args"]["auth"], serde_json::json!(only_keychain));
         assert_eq!(cfg["args"]["mixed"], serde_json::json!(mixed));
+        let tool_json = serde_json::to_string(&command.tool).unwrap();
+        assert!(!tool_json.contains("s3cr3t"), "secret leaked: {tool_json}");
+    }
+
+    /// Envelope fields noetl-tools deserialises before tool rendering keep
+    /// eager rendering (keychain-only deferral), even under a reference root.
+    #[test]
+    fn single_tool_envelope_fields_stay_eager() {
+        let mut step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
+        );
+        let auth = serde_json::json!({"type": "bearer", "token": "{{ keychain.api.token }}"});
+        if let ToolDefinition::Single(spec) = &mut step.tool {
+            spec.auth = Some(auth.clone());
+            spec.extra.insert(
+                "timeout".to_string(),
+                serde_json::json!("{{ search.missing | default(30) }}"),
+            );
+        }
+        let cfg = built_config(&step, &reference_summary_context());
+        assert_eq!(cfg["timeout"], serde_json::json!(30));
+        assert_eq!(cfg["auth"], auth);
+        // Tool-specific fields are still deferred.
+        assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
+    }
+
+    /// Mixed and exact deferred leaves come back whole through the builder,
+    /// also with strict typing.
+    #[test]
+    fn single_tool_mixed_deferred_string_is_verbatim() {
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({
+                "mixed": "prefix {{ search.offers }}",
+                "exact": "{{ search.offers }}"
+            }),
+        );
+        let context = reference_summary_context();
+        for builder in [
+            CommandBuilder::new(),
+            CommandBuilder::with_options(false, TemplateOptions::default().with_strict_types(true)),
+        ] {
+            let command = builder
+                .build_command(1, 2, 3, 4, &step, &context, None)
+                .unwrap();
+            let args = &command.tool.config.as_ref().unwrap()["args"];
+            assert_eq!(
+                args["mixed"],
+                serde_json::json!("prefix {{ search.offers }}")
+            );
+            assert_eq!(args["exact"], serde_json::json!("{{ search.offers }}"));
+        }
+    }
+
+    /// Pinned current behaviour: the `ctx.` alias is not recognised as a
+    /// reference path and still renders eagerly. The worker's
+    /// `accessor_paths` ignores `.`-prefixed step names, so deferring it would
+    /// fetch nothing (worker follow-up).
+    #[test]
+    fn single_tool_ctx_alias_still_renders_eagerly() {
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({"payload": "{{ ctx.search.offers | default({}) }}"}),
+        );
+        let cfg = built_config(&step, &reference_summary_context());
+        assert_eq!(cfg["args"]["payload"], serde_json::json!({}));
+    }
+
+    /// Atomic item context keeps `steps.<root>` for a reference-backed root so
+    /// the worker can hydrate it, and nothing else from `steps`.
+    #[test]
+    fn atomic_item_context_keeps_steps_locator_for_reference_root() {
+        let mut context = reference_summary_context();
+        if let Some(serde_json::Value::Object(steps)) = context.get_mut("steps") {
+            steps.insert("other".to_string(), serde_json::json!({"context": {}}));
+        }
+        context.insert("unrelated".to_string(), serde_json::json!({"x": 1}));
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
+        );
+        let command = CommandBuilder::with_atomic_item_context(true)
+            .build_command(1, 2, 3, 4, &step, &context, None)
+            .unwrap();
+        let out = command.context.expect("context present");
+        assert!(out.contains_key("search"));
+        assert!(!out.contains_key("unrelated"));
+        assert_eq!(
+            out["steps"]["search"], context["steps"]["search"],
+            "steps.search locator must be retained"
+        );
+        assert!(out["steps"].get("other").is_none());
     }
 
     /// (e) A looped single tool defers the same payload and still gets its

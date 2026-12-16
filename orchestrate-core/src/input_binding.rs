@@ -134,7 +134,36 @@ pub fn project_context(
             out.insert(k.clone(), v.clone());
         }
     }
+    retain_reference_locators(&mut out, full);
     Some(out)
+}
+
+/// noetl/server#595: a retained root whose value is an externalised result
+/// reference ([`crate::template::is_reference_container`]) can be hydrated by
+/// the worker only through its `steps.<root>` locator entry, so keep those
+/// entries too: a `steps` map with only them, merged into any `steps` already
+/// retained (existing entries win). No-op when no retained root is a reference.
+fn retain_reference_locators(out: &mut HashMap<String, Value>, full: &HashMap<String, Value>) {
+    let Some(Value::Object(full_steps)) = full.get("steps") else {
+        return;
+    };
+    let mut roots: Vec<String> = out
+        .iter()
+        .filter(|(k, v)| k.as_str() != "steps" && crate::template::is_reference_container(v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    roots.sort();
+    for root in roots {
+        let Some(entry) = full_steps.get(&root) else {
+            continue;
+        };
+        let steps = out
+            .entry("steps".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(m) = steps {
+            m.entry(root).or_insert_with(|| entry.clone());
+        }
+    }
 }
 
 /// Map one (possibly dotted) undeclared-variable path to the base context key it
