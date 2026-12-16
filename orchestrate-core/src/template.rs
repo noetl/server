@@ -437,6 +437,98 @@ impl TemplateRenderer {
         }
     }
 
+    /// Render a nested structure like [`Self::render_value_deferring_keychain`],
+    /// but ALSO defer (return verbatim) a string leaf or object key whose
+    /// template reads a path that is unusable here because its root binding is
+    /// an externalised result reference (noetl/server#595).
+    ///
+    /// A step result over the worker's inline budget is stored in the result
+    /// tier; the server context only holds its bounded reference summary
+    /// (`_ref` / `_store` / `_uri` plus a summary of `data`). Rendering
+    /// `{{ search.offers | default({}) }}` against that summary silently
+    /// yields `{}`. Deferring the whole string lets the worker hydrate the
+    /// referenced step (`resolve_context_references`) and re-render the tool
+    /// config against the real payload.
+    ///
+    /// Defer condition: [`Self::template_references_keychain`] ||
+    /// [`Self::template_has_unresolved_reference_path`]. Every other leaf and
+    /// key renders exactly as [`Self::render_value_deferring_keychain`]
+    /// renders it (same [`Self::render_leaf`] / strict-typing path), so
+    /// ordinary unresolved templates keep today's eager behaviour.
+    pub fn render_value_deferring_keychain_and_references(
+        &self,
+        value: &serde_json::Value,
+        context: &HashMap<String, serde_json::Value>,
+    ) -> CoreResult<serde_json::Value> {
+        let defer = |s: &str| {
+            self.template_references_keychain(s)
+                || self.template_has_unresolved_reference_path(s, context)
+        };
+        match value {
+            serde_json::Value::String(s) => {
+                if defer(s) {
+                    Ok(serde_json::Value::String(s.clone()))
+                } else {
+                    self.render_leaf(s, context)
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let mut result = serde_json::Map::new();
+                for (k, v) in map {
+                    let rendered_key = if defer(k) {
+                        k.clone()
+                    } else {
+                        self.render(k, context)?
+                    };
+                    result.insert(
+                        rendered_key,
+                        self.render_value_deferring_keychain_and_references(v, context)?,
+                    );
+                }
+                Ok(serde_json::Value::Object(result))
+            }
+            serde_json::Value::Array(arr) => {
+                let result: Result<Vec<_>, _> = arr
+                    .iter()
+                    .map(|v| self.render_value_deferring_keychain_and_references(v, context))
+                    .collect();
+                Ok(serde_json::Value::Array(result?))
+            }
+            _ => Ok(value.clone()),
+        }
+    }
+
+    /// True when `s` is a template that reads at least one path which does not
+    /// resolve to usable data (per `path_resolves`, so a path landing on a
+    /// summary stub counts as unresolved) AND whose root binding in `context`
+    /// is a reference container ([`is_reference_container`]) — noetl/server#595.
+    ///
+    /// Non-template strings and fragments that won't parse return `false`
+    /// (rendered as today). A bare `{{ search }}` on a reference root lands on
+    /// the container itself, which `is_summary_stub` treats as a stub, so it is
+    /// deferred too. Unresolved paths under a non-reference root return
+    /// `false`, keeping their eager (`default(...)` / empty) rendering.
+    fn template_has_unresolved_reference_path(
+        &self,
+        s: &str,
+        context: &HashMap<String, serde_json::Value>,
+    ) -> bool {
+        if !contains_template_syntax(s) {
+            return false;
+        }
+        let tmpl = match self.env.template_from_str(s) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        tmpl.undeclared_variables(true).iter().any(|path| {
+            if path_resolves(context, path) {
+                return false;
+            }
+            let root = path.split('.').next().unwrap_or_default();
+            context.get(root).is_some_and(is_reference_container)
+        })
+    }
+
     /// True when `s` is a template that references the `keychain` root — e.g.
     /// `{{ keychain.openai_token.api_key }}`.  Uses minijinja's
     /// `undeclared_variables(true)` to get the nested dotted paths (same
@@ -834,6 +926,18 @@ fn is_summary_stub(v: &serde_json::Value) -> bool {
                 || m.contains_key("_ref")
                 || m.contains_key("_store")
                 || m.contains_key("_uri")
+        }
+        _ => false,
+    }
+}
+
+/// Is `v` an externalised result reference: an object carrying a result-tier
+/// locator (`_ref`, `_store` or `_uri`) at its top level (noetl/server#595)?
+/// Its real payload is not in the server context, only a bounded summary.
+pub fn is_reference_container(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(m) => {
+            m.contains_key("_ref") || m.contains_key("_store") || m.contains_key("_uri")
         }
         _ => false,
     }
@@ -2322,5 +2426,113 @@ mod strict_types {
             r.render_value(&json!("{{ a }} }}"), &c).unwrap(),
             json!("1 }}")
         );
+    }
+}
+
+/// noetl/server#595: reference-backed template paths in single-tool configs.
+#[cfg(test)]
+mod reference_path_deferral {
+    use super::*;
+    use serde_json::json;
+
+    /// `search` is the bounded reference summary of an externalised result.
+    fn ctx() -> HashMap<String, serde_json::Value> {
+        let mut c = HashMap::new();
+        c.insert(
+            "search".to_string(),
+            json!({
+                "status": "success",
+                "data": {"offers": {"content": {"_len": 300000}}},
+                "_ref": "noetl://execution/1/result/search/9",
+                "_store": "db",
+                "_uri": "noetl://default/default/results/1/search/0/0/1"
+            }),
+        );
+        c.insert("plain".to_string(), json!({"a": 1}));
+        c
+    }
+
+    #[test]
+    fn is_reference_container_needs_a_top_level_locator() {
+        assert!(is_reference_container(&json!({"_ref": "r"})));
+        assert!(is_reference_container(&json!({"_store": "db"})));
+        assert!(is_reference_container(&json!({"_uri": "u"})));
+        assert!(!is_reference_container(&json!({"_len": 3})));
+        assert!(!is_reference_container(&json!({"data": {"_ref": "r"}})));
+        assert!(!is_reference_container(&json!("_ref")));
+        assert!(!is_reference_container(&json!(null)));
+    }
+
+    #[test]
+    fn unresolved_reference_path_true_cases() {
+        let r = TemplateRenderer::new();
+        let c = ctx();
+        // Missing under a reference root.
+        assert!(r.template_has_unresolved_reference_path("{{ search.offers | default({}) }}", &c));
+        // Present, but lands on a summary stub (`{"_len": ...}`).
+        assert!(r.template_has_unresolved_reference_path("{{ search.data.offers.content }}", &c));
+        // Bare root: lands on the reference container itself, which
+        // `is_summary_stub` counts as a stub, so `path_resolves` is false.
+        assert!(r.template_has_unresolved_reference_path("{{ search }}", &c));
+        // One unresolved reference path is enough in a mixed string.
+        assert!(
+            r.template_has_unresolved_reference_path("{{ search.status }}-{{ search.offers }}", &c)
+        );
+    }
+
+    #[test]
+    fn unresolved_reference_path_false_cases() {
+        let r = TemplateRenderer::new();
+        let c = ctx();
+        assert!(!r.template_has_unresolved_reference_path("{{ search._ref }}", &c));
+        assert!(!r.template_has_unresolved_reference_path("{{ search.status }}", &c));
+        // Non-reference roots, present or absent.
+        assert!(!r.template_has_unresolved_reference_path("{{ plain.missing | default({}) }}", &c));
+        assert!(!r.template_has_unresolved_reference_path("{{ nothere.x }}", &c));
+        // Not a template.
+        assert!(!r.template_has_unresolved_reference_path("search.offers", &c));
+        // Unparseable: rendered as today, not deferred.
+        assert!(!r.template_has_unresolved_reference_path("{{ search.offers ", &c));
+    }
+
+    #[test]
+    fn renderer_defers_reference_and_keychain_leaves_and_keys() {
+        let r = TemplateRenderer::new();
+        let c = ctx();
+        let v = json!({
+            "deferred": "{{ search.offers | default({}) }}",
+            "ref": "{{ search._ref }}",
+            "plain": "{{ plain.missing | default({}) }}",
+            "kc": "{{ keychain.a.b }}",
+            "{{ search.offers }}": 1,
+            "list": ["{{ search.offers }}", "{{ plain.a }}"]
+        });
+        let out = r
+            .render_value_deferring_keychain_and_references(&v, &c)
+            .unwrap();
+        assert_eq!(out["deferred"], json!("{{ search.offers | default({}) }}"));
+        assert_eq!(out["ref"], json!("noetl://execution/1/result/search/9"));
+        assert_eq!(out["plain"], json!({}));
+        assert_eq!(out["kc"], json!("{{ keychain.a.b }}"));
+        assert_eq!(out["{{ search.offers }}"], json!(1));
+        assert_eq!(out["list"], json!(["{{ search.offers }}", 1]));
+    }
+
+    /// Non-deferred leaves render exactly like `render_value_deferring_keychain`,
+    /// in default and strict mode.
+    #[test]
+    fn non_deferred_leaves_match_keychain_renderer() {
+        let v = json!({"n": "{{ plain.a }}", "z": "02134", "m": "id-{{ plain.a }}", "s": "{{ search.status }}"});
+        for r in [
+            TemplateRenderer::new(),
+            TemplateRenderer::with_strict_types(true),
+        ] {
+            let c = ctx();
+            assert_eq!(
+                r.render_value_deferring_keychain_and_references(&v, &c)
+                    .unwrap(),
+                r.render_value_deferring_keychain(&v, &c).unwrap()
+            );
+        }
     }
 }

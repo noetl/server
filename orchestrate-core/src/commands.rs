@@ -394,13 +394,30 @@ impl CommandBuilder {
         // Render any templates in the config.  `keychain.*` references are
         // DEFERRED (left verbatim) so the secret is resolved transiently at
         // user-worker dispatch time instead of being rendered into — and
-        // persisted on — this command (noetl/ai-meta#151).  Every other
-        // template renders exactly as before.
+        // persisted on — this command (noetl/ai-meta#151).
+        //
+        // Templates that read a path missing (or landing on a summary stub)
+        // under an externalised result reference (`_ref`/`_store`/`_uri`) are
+        // deferred too (noetl/server#595): the server only holds the bounded
+        // reference summary, so `{{ search.offers | default({}) }}` would
+        // collapse to `{}`. Left verbatim, the worker's
+        // `resolve_context_references` hydrates the referenced steps named in
+        // the template text of `command.input`, and the noetl-tools tools then
+        // render `config.config` against the hydrated ctx (http.rs:467,
+        // python.rs:825, playbook.rs:137, ...). Every other template renders
+        // exactly as before.
+        //
+        // Except `wasm`: the worker hands its config to the plug-in without a
+        // template pass, so a deferred literal would reach the module. It keeps
+        // keychain-only deferral (eager rendering as before).
         let config = if let Some(cfg) = config_value {
-            Some(
+            Some(if matches!(tool.kind, crate::playbook::ToolKind::Wasm) {
                 self.renderer
-                    .render_value_deferring_keychain(&cfg, context)?,
-            )
+                    .render_value_deferring_keychain(&cfg, context)?
+            } else {
+                self.renderer
+                    .render_value_deferring_keychain_and_references(&cfg, context)?
+            })
         } else {
             None
         };
@@ -1255,5 +1272,168 @@ mod tests {
             !persisted.contains_key("ctx"),
             "persisted iter_context must NOT carry the ctx self-copy"
         );
+    }
+
+    // ---- reference-backed template deferral (noetl/server#595) ----
+
+    const DEFERRED_PAYLOAD: &str = "{{ search.offers | default({}) }}";
+
+    /// Context with `search` as the bounded reference summary the server holds
+    /// for an externalised LIST-STEP (task_sequence, single `offers` label)
+    /// result. It stands for a >300KB child result (e.g. 1.3MB) that the
+    /// worker's 100KB inline budget pushed into the result tier: only `status`,
+    /// a summarised `data` and the locators are here, not `offers` itself.
+    fn reference_summary_context() -> HashMap<String, serde_json::Value> {
+        let mut context = HashMap::new();
+        context.insert(
+            "search".to_string(),
+            serde_json::json!({
+                "status": "success",
+                "data": {"offers": {"content": {"_len": 300000}}},
+                "_ref": "noetl://execution/1/result/search/9",
+                "_store": "db",
+                "_uri": "noetl://default/default/results/1/search/0/0/1"
+            }),
+        );
+        context.insert(
+            "steps".to_string(),
+            serde_json::json!({
+                "search": {"context": {"result": {"reference": {
+                    "ref": "noetl://execution/1/result/search/9"
+                }}}}
+            }),
+        );
+        context
+    }
+
+    fn step_with_args(kind: ToolKind, url: &str, args: serde_json::Value) -> Step {
+        let mut step = make_http_step_with_url(url);
+        if let ToolDefinition::Single(spec) = &mut step.tool {
+            spec.kind = kind;
+            spec.args = Some(args);
+        }
+        step
+    }
+
+    fn built_config(
+        step: &Step,
+        context: &HashMap<String, serde_json::Value>,
+    ) -> serde_json::Value {
+        CommandBuilder::new()
+            .build_command(1, 2, 3, 4, step, context, None)
+            .unwrap()
+            .tool
+            .config
+            .expect("tool config present")
+    }
+
+    /// (a) A path missing under a reference summary is deferred verbatim, so
+    /// the worker hydrates `search` and renders the real `offers` (on main
+    /// this rendered `{}`).
+    #[test]
+    fn single_tool_defers_path_missing_under_reference_summary() {
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/offers",
+            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
+        );
+        let cfg = built_config(&step, &reference_summary_context());
+        assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
+        assert_eq!(cfg["url"], serde_json::json!("https://x/offers"));
+    }
+
+    /// (b) Paths that resolve on the reference summary still render eagerly.
+    #[test]
+    fn single_tool_renders_resolvable_reference_paths_eagerly() {
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/{{ search._uri }}",
+            serde_json::json!({"r": "{{ search._ref }}", "s": "{{ search.status }}"}),
+        );
+        let cfg = built_config(&step, &reference_summary_context());
+        assert_eq!(
+            cfg["args"]["r"],
+            serde_json::json!("noetl://execution/1/result/search/9")
+        );
+        assert_eq!(cfg["args"]["s"], serde_json::json!("success"));
+        assert_eq!(
+            cfg["url"],
+            serde_json::json!("https://x/noetl://default/default/results/1/search/0/0/1")
+        );
+    }
+
+    /// (c) Unresolved paths under a non-reference root (or no root at all)
+    /// keep today's eager rendering.
+    #[test]
+    fn single_tool_non_reference_unresolved_renders_as_before() {
+        let mut context = reference_summary_context();
+        context.insert("plain".to_string(), serde_json::json!({"a": 1}));
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({
+                "fb": "{{ nothere.x | default('fallback') }}",
+                "obj": "{{ plain.missing | default({}) }}"
+            }),
+        );
+        let cfg = built_config(&step, &context);
+        assert_eq!(cfg["args"]["fb"], serde_json::json!("fallback"));
+        assert_eq!(cfg["args"]["obj"], serde_json::json!({}));
+    }
+
+    /// (d) `keychain.*` is still deferred, also next to a reference path.
+    #[test]
+    fn single_tool_keychain_still_deferred_with_reference_paths() {
+        let only_keychain = "Bearer {{ keychain.api.token }}";
+        let mixed = "{{ keychain.api.token }}:{{ search.offers }}";
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({"auth": only_keychain, "mixed": mixed}),
+        );
+        let cfg = built_config(&step, &reference_summary_context());
+        assert_eq!(cfg["args"]["auth"], serde_json::json!(only_keychain));
+        assert_eq!(cfg["args"]["mixed"], serde_json::json!(mixed));
+    }
+
+    /// (e) A looped single tool defers the same payload and still gets its
+    /// iteration variables injected into `args`.
+    #[test]
+    fn iteration_command_defers_reference_path_and_injects_args() {
+        let step = step_with_args(
+            ToolKind::Python,
+            "https://x/",
+            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
+        );
+        let iterator = IteratorMetadata {
+            parent_execution_id: 100,
+            iterator_step: "loop_step".to_string(),
+            index: 1,
+            total: 3,
+            item: serde_json::json!("it"),
+            item_var: "item".to_string(),
+        };
+        let command = CommandBuilder::new()
+            .build_iteration_command(1, 2, 3, 4, &step, &reference_summary_context(), iterator)
+            .unwrap();
+        let args = &command.tool.config.as_ref().unwrap()["args"];
+        assert_eq!(args["payload"], serde_json::json!(DEFERRED_PAYLOAD));
+        assert_eq!(args["item"], serde_json::json!("it"));
+        assert_eq!(args["_index"], serde_json::json!(1));
+        assert_eq!(args["_total"], serde_json::json!(3));
+    }
+
+    /// (f) `wasm` reads its config without a worker template pass, so it keeps
+    /// eager (keychain-only deferral) rendering: the payload becomes `{}` as
+    /// before #595.
+    #[test]
+    fn wasm_tool_keeps_eager_rendering_of_reference_paths() {
+        let step = step_with_args(
+            ToolKind::Wasm,
+            "https://x/",
+            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
+        );
+        let cfg = built_config(&step, &reference_summary_context());
+        assert_eq!(cfg["args"]["payload"], serde_json::json!({}));
     }
 }
