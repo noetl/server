@@ -138,37 +138,30 @@ pub fn project_context(
     Some(out)
 }
 
-/// Depth bound of the locator search, the same as the worker's depth-8
-/// `reference_locators` walk (worker_command.rs).
-const LOCATOR_SEARCH_DEPTH: usize = 8;
-
-/// noetl/server#595: a retained root whose value carries an externalised result
-/// locator at any depth up to [`LOCATOR_SEARCH_DEPTH`]
-/// ([`crate::template::has_locator_within`]; the reference deferral fires for a
-/// container anywhere along the path, `search.a.b.missing` with the container
-/// at `search.a.b`) can be hydrated by the worker only
-/// through its `steps.<root>` entry, so keep that entry too, but only when it
-/// actually carries a reference the worker can fetch
-/// ([`steps_entry_carries_reference`]): a `steps` map with only those entries,
-/// merged into any `steps` already retained (existing entries win). No-op when
-/// no retained root qualifies.
+/// noetl/server#595: a retained root whose value holds its OWN externalised
+/// result locator ([`crate::template::own_reference_containers`], the same
+/// gate the renderer's reference deferral uses: `steps.<root>` carries a
+/// reference the worker can fetch, its locator matches, and the container is
+/// the root, `root.data` or within the summary of a wholly externalised
+/// result) can be hydrated by the worker only through its `steps.<root>`
+/// entry, so keep that entry too: a `steps` map with only those entries,
+/// merged into any `steps` already retained (existing entries win). A locator
+/// merely embedded in an inline result (a child ref) does not qualify. No-op
+/// when no retained root qualifies.
 fn retain_reference_locators(out: &mut HashMap<String, Value>, full: &HashMap<String, Value>) {
     let Some(Value::Object(full_steps)) = full.get("steps") else {
         return;
     };
     let mut roots: Vec<String> = out
-        .iter()
-        .filter(|(k, v)| {
-            k.as_str() != "steps" && crate::template::has_locator_within(v, LOCATOR_SEARCH_DEPTH)
+        .keys()
+        .filter(|k| {
+            k.as_str() != "steps" && !crate::template::own_reference_containers(full, k).is_empty()
         })
-        .map(|(k, _)| k.clone())
+        .cloned()
         .collect();
     roots.sort();
     for root in roots {
-        let Some(entry) = full_steps
-            .get(&root)
-            .filter(|e| steps_entry_carries_reference(e))
-        else {
+        let Some(entry) = full_steps.get(&root) else {
             continue;
         };
         let steps = out
@@ -178,30 +171,6 @@ fn retain_reference_locators(out: &mut HashMap<String, Value>, full: &HashMap<St
             m.entry(root).or_insert_with(|| entry.clone());
         }
     }
-}
-
-/// Does a `steps.<name>` entry carry a result reference the worker can fetch?
-/// Mirrors the worker's `reference_locators` (worker_command.rs): a `reference`
-/// object with a string `ref` at `/context/result/reference` or `/reference`,
-/// or a string `_ref` accessor at any depth up to 8.
-fn steps_entry_carries_reference(entry: &Value) -> bool {
-    fn has_ref_accessor(v: &Value, depth: usize) -> bool {
-        if depth > 8 {
-            return false;
-        }
-        match v {
-            Value::Object(o) => {
-                o.get("_ref").is_some_and(Value::is_string)
-                    || o.values().any(|c| has_ref_accessor(c, depth + 1))
-            }
-            Value::Array(a) => a.iter().any(|c| has_ref_accessor(c, depth + 1)),
-            _ => false,
-        }
-    }
-    ["/context/result/reference/ref", "/reference/ref"]
-        .iter()
-        .any(|p| entry.pointer(p).is_some_and(Value::is_string))
-        || has_ref_accessor(entry, 0)
 }
 
 /// Map one (possibly dotted) undeclared-variable path to the base context key it
