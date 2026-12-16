@@ -466,11 +466,14 @@ impl TemplateRenderer {
     ///   default JSON-parsing of the rendered text applies to it. Only strings
     ///   with an unresolved reference path are affected, and their old value
     ///   (rendered against the summary) was wrong anyway.
-    /// - Only paths whose ROOT is a reference container are recognised. The
-    ///   `ctx.` / `workload.` / `steps.` aliases (`{{ ctx.search.offers }}`)
-    ///   still render eagerly: the worker's `accessor_paths` ignores step names
-    ///   preceded by `.`, so deferring them would fetch nothing (worker
-    ///   follow-up).
+    /// - The `ctx.` / `workload.` / `steps.` aliases (`{{ ctx.search.offers }}`)
+    ///   still render eagerly ([`REFERENCE_ALIAS_ROOTS`]): the worker's
+    ///   `accessor_paths` ignores step names preceded by `.`, so deferring them
+    ///   would fetch nothing (worker follow-up).
+    /// - A template using a filter the worker's noetl-tools engine lacks
+    ///   ([`WORKER_UNSUPPORTED_FILTERS`]: `keys`, `values`, `get`) is never
+    ///   reference-deferred: the worker would fail with "unknown filter". It
+    ///   renders eagerly against the summary, as before.
     /// - An ordinary object that happens to carry a `_ref` / `_store` / `_uri`
     ///   key is treated as a reference container. That is harmless: the worker
     ///   finds no `steps` locator for it, fetches nothing and renders the same
@@ -527,7 +530,10 @@ impl TemplateRenderer {
     ///
     /// Non-template strings and fragments that won't parse return `false`
     /// (rendered as today). Unresolved paths under a non-reference root return
-    /// `false`, keeping their eager (`default(...)` / empty) rendering.
+    /// `false`, keeping their eager (`default(...)` / empty) rendering. A
+    /// template using a worker-unsupported filter
+    /// ([`uses_worker_unsupported_filter`]) is deferred only for `keychain`,
+    /// exactly like [`Self::template_references_keychain`].
     fn template_defers_keychain_or_reference(
         &self,
         s: &str,
@@ -540,10 +546,11 @@ impl TemplateRenderer {
             Ok(t) => t,
             Err(_) => return false,
         };
+        let reference_deferrable = !uses_worker_unsupported_filter(s);
         tmpl.undeclared_variables(true).iter().any(|path| {
             path == "keychain"
                 || path.starts_with("keychain.")
-                || reference_path_unresolved(context, path)
+                || (reference_deferrable && reference_path_unresolved(context, path))
         })
     }
 
@@ -961,44 +968,89 @@ pub fn is_reference_container(v: &serde_json::Value) -> bool {
     }
 }
 
-/// Is the dotted `path` UNUSABLE on the server because its root binding is a
-/// reference container ([`is_reference_container`]) — noetl/server#595?
+/// Does `v` carry a result-tier locator at shallow depth: is it a reference
+/// container itself, or is one of its direct children one (the flat binding
+/// shape `{status, data: {_ref, _uri}}`)? noetl/server#595.
+pub(crate) fn has_shallow_locator(v: &serde_json::Value) -> bool {
+    is_reference_container(v)
+        || matches!(v, serde_json::Value::Object(m) if m.values().any(is_reference_container))
+}
+
+/// Context roots that are namespace ALIASES of the whole context (`ctx`,
+/// `workload`, the build-time shims) or the `steps` envelope map. A reference
+/// below them (`{{ ctx.search.offers }}`) is not recognised: the worker's
+/// `accessor_paths` ignores step names preceded by `.`, so deferring would
+/// fetch nothing (worker follow-up). They keep eager rendering.
+pub(crate) const REFERENCE_ALIAS_ROOTS: [&str; 3] = ["ctx", "workload", "steps"];
+
+/// Filters the server engine registers ([`TemplateRenderer::new`]) that the
+/// worker's noetl-tools engine does not (noetl-tools `template/engine.rs`
+/// custom filters plus the minijinja builtins both enable). A template using
+/// one is never reference-deferred: the worker would fail with "unknown
+/// filter". All server tests (`defined`, `none`, `mapping`, ...) are minijinja
+/// builtins and exist on both sides.
+pub(crate) const WORKER_UNSUPPORTED_FILTERS: [&str; 3] = ["keys", "values", "get"];
+
+/// Conservative source scan: does `s` apply one of
+/// [`WORKER_UNSUPPORTED_FILTERS`] (`| keys`, `|get(0)`, ...)? minijinja does not
+/// expose a template's filter names, so this looks at every `|` followed by
+/// optional whitespace and an identifier. A `|` inside a string literal may
+/// match too; that only makes the leaf render eagerly, as before.
+fn uses_worker_unsupported_filter(s: &str) -> bool {
+    s.match_indices('|').any(|(i, _)| {
+        let rest = s[i + 1..].trim_start();
+        let ident_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        WORKER_UNSUPPORTED_FILTERS.contains(&&rest[..ident_len])
+    })
+}
+
+/// Is the dotted `path` UNUSABLE on the server because it reads into an
+/// externalised result reference ([`is_reference_container`]) — noetl/server#595?
 ///
-/// `false` whenever the root is absent or not a reference container (those
-/// keep their eager rendering; [`path_resolves`], which the pipeline renderer
-/// uses, is deliberately left unchanged). Under a reference root the path is
-/// unresolved (defer to the worker) when:
-/// - it is the bare root (`{{ search }}`, also what `{{ search['x'] }}` reports:
-///   minijinja's `GetItem` breaks the attribute chain), or
-/// - a segment is missing, or the walk goes through a non-object (an array:
-///   `search.data.rows[10]` is reported as `search.data.rows`), or
-/// - the landed value is or deep-contains collapsed bulk
-///   ([`contains_summary_bulk`]): an array, a summariser marker or a locator.
+/// Walks the path from its root. `under_ref` is set as soon as any visited
+/// object (the root or an intermediate one) is a reference container. Then:
+/// - a missing segment, or a walk into an array (`search.data.rows[10]` is
+///   reported as `search.data.rows`), is unresolved when `under_ref`, otherwise
+///   resolved (eager, as before);
+/// - a walk past a scalar or null is resolved (`false`): it yields undefined on
+///   either side, as in [`path_resolves`] and the worker's `path_satisfiable`;
+/// - the landed value is unresolved when `under_ref` and it is or deep-contains
+///   collapsed bulk ([`contains_summary_bulk`]: an array, a summariser marker or
+///   a locator), or, regardless of `under_ref`, when it carries a locator at
+///   shallow depth ([`has_shallow_locator`]; covers the bare root
+///   `{{ search }}`, also what `{{ search['x'] }}` reports, since minijinja's
+///   `GetItem` breaks the attribute chain).
 ///
 /// So scalars present on the summary (`search._ref`, `search._uri`,
-/// `search._store`, `search.status`) still render eagerly.
+/// `search._store`, `search.status`) still render eagerly. Absent roots and the
+/// [`REFERENCE_ALIAS_ROOTS`] return `false`. [`path_resolves`], which the
+/// pipeline renderer uses, is deliberately left unchanged.
 fn reference_path_unresolved(context: &HashMap<String, serde_json::Value>, path: &str) -> bool {
     let mut segs = path.split('.');
     let root = match segs.next() {
-        Some(r) if !r.is_empty() => r,
+        Some(r) if !r.is_empty() && !REFERENCE_ALIAS_ROOTS.contains(&r) => r,
         _ => return false,
     };
-    let mut cur = match context.get(root) {
-        Some(v) if is_reference_container(v) => v,
-        _ => return false,
+    let Some(mut cur) = context.get(root) else {
+        return false;
     };
-    let mut walked = false;
+    let mut under_ref = is_reference_container(cur);
     for seg in segs {
-        walked = true;
         match cur {
             serde_json::Value::Object(m) => match m.get(seg) {
-                Some(v) => cur = v,
-                None => return true,
+                Some(v) => {
+                    cur = v;
+                    under_ref |= is_reference_container(cur);
+                }
+                None => return under_ref,
             },
-            _ => return true,
+            serde_json::Value::Array(_) => return under_ref,
+            _ => return false,
         }
     }
-    !walked || contains_summary_bulk(cur)
+    (under_ref && contains_summary_bulk(cur)) || has_shallow_locator(cur)
 }
 
 /// Does `v` contain (at any depth, itself included) data the summariser has
@@ -2563,8 +2615,6 @@ mod reference_path_deferral {
         assert!(defers("{{ search['offers'] }}"));
         // Bare root: the reference container itself.
         assert!(defers("{{ search }}"));
-        // Walking past a scalar: the segment is missing.
-        assert!(defers("{{ search.status.x }}"));
         // One unresolved reference path is enough in a mixed string.
         assert!(defers("{{ search.status }}-{{ search.offers }}"));
         // Keychain is deferred by the same (single-parse) predicate.
@@ -2579,6 +2629,10 @@ mod reference_path_deferral {
         assert!(!defers("{{ search._store }}"));
         assert!(!defers("{{ search.status }}"));
         assert!(!defers("{{ search.data.n }}"));
+        // Walking past a scalar yields undefined on either side (same as
+        // `path_resolves` and the worker's `path_satisfiable`): eager.
+        assert!(!defers("{{ search.status.x | default('fallback') }}"));
+        assert!(!defers("{{ search._ref.x }}"));
         // Non-reference roots, present or absent.
         assert!(!defers("{{ plain.missing | default({}) }}"));
         assert!(!defers("{{ nothere.x }}"));
@@ -2661,6 +2715,115 @@ mod reference_path_deferral {
             assert_eq!(out["mixed"], json!("prefix {{ search.offers }}"));
             assert_eq!(out["exact"], json!("{{ search.offers }}"));
         }
+    }
+
+    /// Templates using a filter the worker engine lacks (`keys`, `values`,
+    /// `get`) are not reference-deferred: they render eagerly against the
+    /// summary, exactly like `render_value_deferring_keychain`. Keychain
+    /// deferral still applies to them.
+    #[test]
+    fn worker_unsupported_filters_render_eagerly() {
+        let r = TemplateRenderer::new();
+        let c = ctx();
+        let v = json!({
+            "keys": "{{ search.data | keys }}",
+            "get": "{{ search.data.rows | get(0) }}",
+            "values": "{{ search.data|values }}",
+            "kc": "{{ keychain.a.b }}-{{ search.data | keys }}"
+        });
+        let out = r
+            .render_value_deferring_keychain_and_references(&v, &c)
+            .unwrap();
+        let old = r.render_value_deferring_keychain(&v, &c).unwrap();
+        // `keys` / `values` order follows the (HashMap-backed) context
+        // conversion, so compare them as sets / lengths.
+        let sorted = |x: &serde_json::Value| {
+            let mut k: Vec<String> = x
+                .as_array()
+                .expect("eagerly rendered to an array")
+                .iter()
+                .map(|s| s.as_str().unwrap().to_string())
+                .collect();
+            k.sort();
+            k
+        };
+        assert_eq!(sorted(&out["keys"]), vec!["n", "offers", "rows"]);
+        assert_eq!(sorted(&out["keys"]), sorted(&old["keys"]));
+        assert_eq!(out["values"].as_array().map(Vec::len), Some(3));
+        assert_eq!(out["get"], json!({"id": 1}));
+        assert_eq!(out["get"], old["get"]);
+        assert_eq!(out["kc"], v["kc"]);
+        assert_eq!(old["kc"], v["kc"]);
+        // Without the filter the same paths are deferred.
+        assert!(defers("{{ search.data }}"));
+        assert!(defers("{{ search.data.rows | first }}"));
+    }
+
+    #[test]
+    fn unsupported_filter_scan() {
+        assert!(uses_worker_unsupported_filter("{{ a | keys }}"));
+        assert!(uses_worker_unsupported_filter("{{ a|get(0) }}"));
+        assert!(uses_worker_unsupported_filter("{{ a |\n values }}"));
+        assert!(!uses_worker_unsupported_filter("{{ a | keyset }}"));
+        assert!(!uses_worker_unsupported_filter("{{ a | items }}"));
+        assert!(!uses_worker_unsupported_filter("{{ a.keys }}"));
+        assert!(!uses_worker_unsupported_filter("{{ a | default('x') }}"));
+    }
+
+    /// The flat binding shape with the locator one level below the root
+    /// (`{status, data: {_ref, _uri}}`, worker_command.rs "data._ref must be
+    /// found").
+    fn nested_ctx() -> HashMap<String, serde_json::Value> {
+        let mut c = HashMap::new();
+        c.insert(
+            "search".to_string(),
+            json!({
+                "status": "success",
+                "data": {
+                    "_ref": "noetl://execution/1/result/search/9",
+                    "_uri": "noetl://default/default/results/1/search/0/0/1"
+                }
+            }),
+        );
+        c
+    }
+
+    #[test]
+    fn locator_below_the_root_is_recognised() {
+        let c = nested_ctx();
+        let r = TemplateRenderer::new();
+        let d = |s: &str| r.template_defers_keychain_or_reference(s, &c);
+        assert!(d("{{ search.data.offers | default({}) }}"));
+        assert!(d("{{ search.data }}"));
+        // The landed value carries a shallow locator.
+        assert!(d("{{ search }}"));
+        assert!(!d("{{ search.status }}"));
+        assert!(!d("{{ search.data._ref }}"));
+        assert!(!d("{{ search.missing | default(1) }}"));
+        // Aliases stay eager.
+        let mut with_ctx = c.clone();
+        with_ctx.insert("ctx".to_string(), json!({"search": c["search"].clone()}));
+        assert!(!r.template_defers_keychain_or_reference(
+            "{{ ctx.search.data.offers | default({}) }}",
+            &with_ctx
+        ));
+        let out = r
+            .render_value_deferring_keychain_and_references(
+                &json!({"o": "{{ search.data.offers | default({}) }}", "s": "{{ search.status }}"}),
+                &c,
+            )
+            .unwrap();
+        assert_eq!(out["o"], json!("{{ search.data.offers | default({}) }}"));
+        assert_eq!(out["s"], json!("success"));
+    }
+
+    #[test]
+    fn has_shallow_locator_cases() {
+        assert!(has_shallow_locator(&json!({"_ref": "r"})));
+        assert!(has_shallow_locator(&json!({"s": 1, "data": {"_uri": "u"}})));
+        assert!(!has_shallow_locator(&json!({"a": {"b": {"_ref": "r"}}})));
+        assert!(!has_shallow_locator(&json!({"a": 1})));
+        assert!(!has_shallow_locator(&json!([{"_ref": "r"}])));
     }
 
     /// Non-deferred leaves render exactly like `render_value_deferring_keychain`,

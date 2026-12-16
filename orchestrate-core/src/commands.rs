@@ -407,42 +407,57 @@ impl CommandBuilder {
         // python.rs:825, playbook.rs:137, ...). Every other template renders
         // exactly as before.
         //
-        // Reference deferral applies only to tool-specific fields. The
-        // top-level envelope keys noetl-tools' `ToolConfig` pulls out before
-        // any tool rendering (`kind`, `timeout`, `retry`, `auth`, registry.rs)
-        // are deserialised as-is, so a deferred literal there would fail (e.g.
-        // `timeout: Option<u64>`); they keep keychain-only deferral. Object
-        // keys are never reference-deferred (the tools engine never renders
-        // keys).
+        // Reference deferral applies only to the kinds in
+        // `kind_defers_reference_paths`: tools whose noetl-tools `execute`
+        // renders the WHOLE `config.config` first (`parse_config` ->
+        // `render_value`) and that the worker does not inspect before that
+        // render. Every other kind (wasm: no template pass at all; mcp /
+        // agent: catalog `server` and `tools` read pre-render; task_sequence,
+        // rhai, container, transfer, nats, ...) keeps keychain-only deferral,
+        // i.e. eager rendering exactly as before.
         //
-        // Except `wasm`: the worker hands its config to the plug-in without a
-        // template pass, so a deferred literal would reach the module. It keeps
-        // keychain-only deferral (eager rendering as before).
+        // Within an allowlisted kind it applies only to tool-specific fields.
+        // `ENVELOPE_KEYS` are read before any tool rendering: `kind`,
+        // `timeout`, `retry`, `auth` are typed `ToolConfig` fields
+        // (registry.rs; a deferred `timeout: Option<u64>` would fail), the
+        // worker takes `on_provider_error` out and reads `sink` (a bool) off
+        // the unrendered config (worker_command.rs). They keep keychain-only
+        // deferral. So does a top-level entry whose KEY is a template: its
+        // rendered name is unknown until rendered (it may become `timeout`).
+        // Object keys are never reference-deferred (the tools engine never
+        // renders keys).
         //
         // Known limits (see `render_value_deferring_keychain_and_references`):
-        // only reference ROOTS are recognised, so `{{ ctx.search.offers }}` /
-        // `workload.` / `steps.` aliases still render eagerly (the worker's
-        // `accessor_paths` ignores `.`-prefixed names: follow-up); a deferred
-        // string is typed by the noetl-tools engine on the worker, not by
-        // `render_leaf` / `strict_types`; an ordinary object carrying a
-        // `_ref`/`_store`/`_uri` key counts as a reference container (harmless:
-        // the worker finds no `steps` locator and renders the same value). End
-        // to end this needs the worker fixes (`path_satisfiable` using
-        // `object_has_locator`; keep the sole task label after hydration).
-        const ENVELOPE_KEYS: [&str; 4] = ["kind", "timeout", "retry", "auth"];
+        // `{{ ctx.search.offers }}` / `workload.` / `steps.` aliases still
+        // render eagerly (the worker's `accessor_paths` ignores `.`-prefixed
+        // names: follow-up); templates using `keys` / `values` / `get` (absent
+        // from the worker engine) render eagerly; a deferred string is typed by
+        // the noetl-tools engine on the worker, not by `render_leaf` /
+        // `strict_types`; an ordinary object carrying a `_ref`/`_store`/`_uri`
+        // key counts as a reference container (harmless: the worker finds no
+        // `steps` locator and renders the same value). End to end this needs
+        // the worker fixes (`path_satisfiable` using `object_has_locator`; keep
+        // the sole task label after hydration).
+        const ENVELOPE_KEYS: [&str; 6] = [
+            "kind",
+            "timeout",
+            "retry",
+            "auth",
+            "sink",
+            "on_provider_error",
+        ];
         let config = match config_value {
-            Some(cfg) if matches!(tool.kind, crate::playbook::ToolKind::Wasm) => Some(
-                self.renderer
-                    .render_value_deferring_keychain(&cfg, context)?,
-            ),
-            Some(serde_json::Value::Object(map)) => {
+            // `ToolCall::config` is a map, so an allowlisted kind always lands
+            // here; the arm below is the non-allowlisted path.
+            Some(serde_json::Value::Object(map)) if kind_defers_reference_paths(&tool.kind) => {
                 let mut out = serde_json::Map::new();
                 for (k, v) in map {
                     // Render each entry as a one-key object so its key goes
                     // through the same (keychain-only) key handling as before.
-                    let entry =
-                        serde_json::Value::Object(std::iter::once((k.clone(), v)).collect());
-                    let rendered = if ENVELOPE_KEYS.contains(&k.as_str()) {
+                    let keychain_only = ENVELOPE_KEYS.contains(&k.as_str())
+                        || crate::template::contains_template_syntax(&k);
+                    let entry = serde_json::Value::Object(std::iter::once((k, v)).collect());
+                    let rendered = if keychain_only {
                         self.renderer
                             .render_value_deferring_keychain(&entry, context)?
                     } else {
@@ -457,7 +472,7 @@ impl CommandBuilder {
             }
             Some(cfg) => Some(
                 self.renderer
-                    .render_value_deferring_keychain_and_references(&cfg, context)?,
+                    .render_value_deferring_keychain(&cfg, context)?,
             ),
             None => None,
         };
@@ -664,6 +679,30 @@ fn render_pipeline_config(
         result.push(serde_json::Value::Object(rendered_item));
     }
     Ok(serde_json::Value::Array(result))
+}
+
+/// Tool kinds whose single-tool config may carry reference-deferred templates
+/// (noetl/server#595). Verified against noetl-tools 6.4.2 and the worker's
+/// dispatch path: each of these tools' `execute` starts with `parse_config`,
+/// which renders the whole `config.config` (`render_value`) before reading any
+/// field (`ducklake` delegates to `duckdb`), and the worker reads nothing from
+/// their config before that render except the `ENVELOPE_KEYS` fields kept
+/// eager in `build_tool_command`. Any other kind keeps keychain-only
+/// deferral (eager rendering as before).
+fn kind_defers_reference_paths(kind: &crate::playbook::ToolKind) -> bool {
+    use crate::playbook::ToolKind;
+    matches!(
+        kind,
+        ToolKind::Http
+            | ToolKind::Python
+            | ToolKind::Playbook
+            | ToolKind::Postgres
+            | ToolKind::Duckdb
+            | ToolKind::Ducklake
+            | ToolKind::Shell
+            | ToolKind::Script
+            | ToolKind::Snowflake
+    )
 }
 
 #[cfg(test)]
@@ -1570,17 +1609,257 @@ mod tests {
         assert_eq!(args["_total"], serde_json::json!(3));
     }
 
-    /// (f) `wasm` reads its config without a worker template pass, so it keeps
-    /// eager (keychain-only deferral) rendering: the payload becomes `{}` as
-    /// before #595.
+    /// (f) Only allowlisted kinds (the tool renders the whole config first and
+    /// the worker does not inspect it before) get reference deferral. `wasm`
+    /// (no template pass), `mcp` / `agent` (fields read pre-render),
+    /// `task_sequence`, `rhai` and the other kinds keep eager (keychain-only
+    /// deferral) rendering: the payload becomes `{}` as before #595.
     #[test]
-    fn wasm_tool_keeps_eager_rendering_of_reference_paths() {
-        let step = step_with_args(
+    fn non_allowlisted_kinds_keep_eager_rendering_of_reference_paths() {
+        let context = reference_summary_context();
+        for kind in [
             ToolKind::Wasm,
+            ToolKind::Mcp,
+            ToolKind::Agent,
+            ToolKind::TaskSequence,
+            ToolKind::Rhai,
+            ToolKind::Container,
+            ToolKind::Transfer,
+            ToolKind::Nats,
+            ToolKind::Noop,
+        ] {
+            let step = step_with_args(
+                kind.clone(),
+                "https://x/",
+                serde_json::json!({"payload": DEFERRED_PAYLOAD}),
+            );
+            let cfg = built_config(&step, &context);
+            assert_eq!(cfg["args"]["payload"], serde_json::json!({}), "{kind}");
+        }
+        for kind in [
+            ToolKind::Http,
+            ToolKind::Python,
+            ToolKind::Playbook,
+            ToolKind::Postgres,
+            ToolKind::Duckdb,
+            ToolKind::Ducklake,
+            ToolKind::Shell,
+            ToolKind::Script,
+            ToolKind::Snowflake,
+        ] {
+            let step = step_with_args(
+                kind.clone(),
+                "https://x/",
+                serde_json::json!({"payload": DEFERRED_PAYLOAD}),
+            );
+            let cfg = built_config(&step, &context);
+            assert_eq!(
+                cfg["args"]["payload"],
+                serde_json::json!(DEFERRED_PAYLOAD),
+                "{kind}"
+            );
+        }
+    }
+
+    /// `sink` and `on_provider_error` are read by the worker off the
+    /// unrendered config, so they render eagerly even under a reference root.
+    #[test]
+    fn worker_pre_render_fields_stay_eager() {
+        let mut step = step_with_args(
+            ToolKind::Http,
             "https://x/",
             serde_json::json!({"payload": DEFERRED_PAYLOAD}),
         );
+        if let ToolDefinition::Single(spec) = &mut step.tool {
+            spec.extra.insert(
+                "sink".to_string(),
+                serde_json::json!("{{ search.missing | default(true) }}"),
+            );
+            spec.extra.insert(
+                "on_provider_error".to_string(),
+                serde_json::json!("{{ search.policy | default('continue') }}"),
+            );
+        }
         let cfg = built_config(&step, &reference_summary_context());
-        assert_eq!(cfg["args"]["payload"], serde_json::json!({}));
+        assert_eq!(cfg["sink"], serde_json::json!(true));
+        assert_eq!(cfg["on_provider_error"], serde_json::json!("continue"));
+        assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
+    }
+
+    /// A templated top-level key renders its whole entry with the
+    /// keychain-only renderer: here the key becomes `timeout`, and its
+    /// reference-backed value must be a number, not a deferred string.
+    #[test]
+    fn templated_top_level_key_renders_eagerly() {
+        let mut context = reference_summary_context();
+        context.insert("field".to_string(), serde_json::json!("timeout"));
+        let mut step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
+        );
+        if let ToolDefinition::Single(spec) = &mut step.tool {
+            spec.extra.insert(
+                "{{ field }}".to_string(),
+                serde_json::json!("{{ search.missing | default(30) }}"),
+            );
+        }
+        for builder in [
+            CommandBuilder::new(),
+            CommandBuilder::with_options(false, TemplateOptions::default().with_strict_types(true)),
+        ] {
+            let cfg = builder
+                .build_command(1, 2, 3, 4, &step, &context, None)
+                .unwrap()
+                .tool
+                .config
+                .unwrap();
+            assert_eq!(cfg["timeout"], serde_json::json!(30));
+            assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
+        }
+    }
+
+    /// Builder-level parity: with no reference roots in the context, a
+    /// templated top-level key and strict typing, the per-key split builds
+    /// exactly what the old whole-config keychain-only render built.
+    #[test]
+    fn build_tool_command_matches_keychain_renderer_without_references() {
+        let mut context = HashMap::new();
+        context.insert(
+            "plain".to_string(),
+            serde_json::json!({"a": 1, "zip": "02134", "name": "x"}),
+        );
+        context.insert("field".to_string(), serde_json::json!("dyn"));
+        let mut step = step_with_args(
+            ToolKind::Http,
+            "https://x/{{ plain.name }}",
+            serde_json::json!({
+                "a": "{{ plain.a }}",
+                "zip": "{{ plain.zip }}",
+                "m": "{{ plain.missing | default({}) }}",
+                "mixed": "id-{{ plain.a }}",
+                "kc": "{{ keychain.api.token }}"
+            }),
+        );
+        if let ToolDefinition::Single(spec) = &mut step.tool {
+            spec.extra.insert(
+                "{{ field }}".to_string(),
+                serde_json::json!("{{ plain.a }}"),
+            );
+            spec.extra
+                .insert("timeout".to_string(), serde_json::json!("{{ plain.a }}"));
+        }
+        let ToolDefinition::Single(spec) = &step.tool else {
+            unreachable!()
+        };
+        for builder in [
+            CommandBuilder::new(),
+            CommandBuilder::with_options(false, TemplateOptions::default().with_strict_types(true)),
+        ] {
+            let built = builder
+                .build_tool_command(spec, &context)
+                .unwrap()
+                .config
+                .unwrap();
+            let old = builder
+                .renderer
+                .render_value_deferring_keychain(
+                    &serde_json::to_value(ToolCall::from_spec(spec).config).unwrap(),
+                    &context,
+                )
+                .unwrap();
+            assert_eq!(built, old);
+            assert!(built.get("dyn").is_some());
+        }
+    }
+
+    /// A locator one level below the root (`{status, data: {_ref, _uri}}`) is
+    /// recognised: the payload is deferred, `status` renders eagerly, and the
+    /// atomic context keeps the `steps.search` reference entry.
+    #[test]
+    fn single_tool_defers_path_under_nested_locator() {
+        let mut context = HashMap::new();
+        context.insert(
+            "search".to_string(),
+            serde_json::json!({
+                "status": "success",
+                "data": {
+                    "_ref": "noetl://execution/1/result/search/9",
+                    "_uri": "noetl://default/default/results/1/search/0/0/1"
+                }
+            }),
+        );
+        context.insert(
+            "steps".to_string(),
+            serde_json::json!({
+                "search": {"context": {"result": {"reference": {
+                    "ref": "noetl://execution/1/result/search/9"
+                }}}}
+            }),
+        );
+        let payload = "{{ search.data.offers | default({}) }}";
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({"payload": payload, "s": "{{ search.status }}"}),
+        );
+        let command = CommandBuilder::with_atomic_item_context(true)
+            .build_command(1, 2, 3, 4, &step, &context, None)
+            .unwrap();
+        let args = &command.tool.config.as_ref().unwrap()["args"];
+        assert_eq!(args["payload"], serde_json::json!(payload));
+        assert_eq!(args["s"], serde_json::json!("success"));
+        let out = command.context.expect("context present");
+        assert_eq!(out["steps"]["search"], context["steps"]["search"]);
+    }
+
+    /// `steps.<root>` is retained only when the root carries a locator AND the
+    /// steps entry carries a reference the worker can fetch.
+    #[test]
+    fn atomic_item_context_skips_steps_without_reference() {
+        let step = step_with_args(
+            ToolKind::Http,
+            "https://x/",
+            serde_json::json!({"payload": "{{ search.status }}"}),
+        );
+        let builder = CommandBuilder::with_atomic_item_context(true);
+
+        // Root without a locator: no `steps`.
+        let mut plain = HashMap::new();
+        plain.insert("search".to_string(), serde_json::json!({"status": "ok"}));
+        plain.insert(
+            "steps".to_string(),
+            serde_json::json!({"search": {"context": {"result": {"reference": {"ref": "r"}}}}}),
+        );
+        let out = builder
+            .build_command(1, 2, 3, 4, &step, &plain, None)
+            .unwrap()
+            .context
+            .unwrap();
+        assert!(out.contains_key("search"));
+        assert!(
+            !out.contains_key("steps"),
+            "steps must not be added: {out:?}"
+        );
+
+        // Root with a `_ref` key but a steps entry with no reference: no `steps`.
+        let mut no_ref = HashMap::new();
+        no_ref.insert(
+            "search".to_string(),
+            serde_json::json!({"status": "ok", "_ref": "just-a-field"}),
+        );
+        no_ref.insert(
+            "steps".to_string(),
+            serde_json::json!({"search": {"context": {"result": {"status": "ok"}}}}),
+        );
+        let out = builder
+            .build_command(1, 2, 3, 4, &step, &no_ref, None)
+            .unwrap()
+            .context
+            .unwrap();
+        assert!(
+            !out.contains_key("steps"),
+            "steps must not be added: {out:?}"
+        );
     }
 }

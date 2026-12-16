@@ -138,23 +138,29 @@ pub fn project_context(
     Some(out)
 }
 
-/// noetl/server#595: a retained root whose value is an externalised result
-/// reference ([`crate::template::is_reference_container`]) can be hydrated by
-/// the worker only through its `steps.<root>` locator entry, so keep those
-/// entries too: a `steps` map with only them, merged into any `steps` already
-/// retained (existing entries win). No-op when no retained root is a reference.
+/// noetl/server#595: a retained root whose value carries an externalised result
+/// locator at shallow depth ([`crate::template::has_shallow_locator`], the same
+/// detection the reference deferral uses) can be hydrated by the worker only
+/// through its `steps.<root>` entry, so keep that entry too, but only when it
+/// actually carries a reference the worker can fetch
+/// ([`steps_entry_carries_reference`]): a `steps` map with only those entries,
+/// merged into any `steps` already retained (existing entries win). No-op when
+/// no retained root qualifies.
 fn retain_reference_locators(out: &mut HashMap<String, Value>, full: &HashMap<String, Value>) {
     let Some(Value::Object(full_steps)) = full.get("steps") else {
         return;
     };
     let mut roots: Vec<String> = out
         .iter()
-        .filter(|(k, v)| k.as_str() != "steps" && crate::template::is_reference_container(v))
+        .filter(|(k, v)| k.as_str() != "steps" && crate::template::has_shallow_locator(v))
         .map(|(k, _)| k.clone())
         .collect();
     roots.sort();
     for root in roots {
-        let Some(entry) = full_steps.get(&root) else {
+        let Some(entry) = full_steps
+            .get(&root)
+            .filter(|e| steps_entry_carries_reference(e))
+        else {
             continue;
         };
         let steps = out
@@ -164,6 +170,30 @@ fn retain_reference_locators(out: &mut HashMap<String, Value>, full: &HashMap<St
             m.entry(root).or_insert_with(|| entry.clone());
         }
     }
+}
+
+/// Does a `steps.<name>` entry carry a result reference the worker can fetch?
+/// Mirrors the worker's `reference_locators` (worker_command.rs): a `reference`
+/// object with a string `ref` at `/context/result/reference` or `/reference`,
+/// or a string `_ref` accessor at any depth up to 8.
+fn steps_entry_carries_reference(entry: &Value) -> bool {
+    fn has_ref_accessor(v: &Value, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match v {
+            Value::Object(o) => {
+                o.get("_ref").is_some_and(Value::is_string)
+                    || o.values().any(|c| has_ref_accessor(c, depth + 1))
+            }
+            Value::Array(a) => a.iter().any(|c| has_ref_accessor(c, depth + 1)),
+            _ => false,
+        }
+    }
+    ["/context/result/reference/ref", "/reference/ref"]
+        .iter()
+        .any(|p| entry.pointer(p).is_some_and(Value::is_string))
+        || has_ref_accessor(entry, 0)
 }
 
 /// Map one (possibly dotted) undeclared-variable path to the base context key it
