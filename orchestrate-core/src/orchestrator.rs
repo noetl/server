@@ -549,11 +549,9 @@ impl WorkflowOrchestrator {
             let Some(set_vars) = &step_def.set_vars else {
                 continue;
             };
-            // ⚠ noetl/server#595 (follow-up): step-level `set:` (like `when:`
-            // and loop `in:`) is rendered here on the server, with no later
-            // worker pass, so it sees only the bounded reference summary of an
-            // externalised result (`_ref`/`_store`/`_uri`), not its payload.
-            // Only single-tool configs defer such paths to the worker.
+            // ⚠ noetl/server#595 (follow-up): step-level `set:` is rendered
+            // here only, so it sees just the reference summary of an
+            // externalised result, not its payload.
             let mut shimmed = with_ctx_shims(&context);
             // noetl/ai-meta#100 (PFT parity): expose the completing step's
             // result as `output` so step-level `set:` expressions like
@@ -1548,10 +1546,8 @@ impl WorkflowOrchestrator {
                     //    `apply_set_mutations`.  Mirrors Python's arc-level
                     //    `set:` semantics in transitions.py:786-791.
                     //
-                    // ⚠ noetl/server#595 (follow-up): arc-level `set:` (like
-                    // `when:` and loop `in:`) is rendered on the server and sees
-                    // only the bounded reference summary of an externalised
-                    // result (`_ref`/`_store`/`_uri`), not its payload.
+                    // ⚠ noetl/server#595 (follow-up): arc-level `set:` sees only
+                    // the reference summary of an externalised result.
                     let mut step_context = context.clone();
                     if let Some(serde_json::Value::Object(params)) = &result.with_params {
                         for (k, v) in params {

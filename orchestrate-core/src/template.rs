@@ -437,77 +437,26 @@ impl TemplateRenderer {
         }
     }
 
-    /// Render a nested structure like [`Self::render_value_deferring_keychain`],
-    /// but ALSO defer (return verbatim) a string leaf whose template reads a
-    /// path that is unusable here because its root binding is an externalised
-    /// result reference (noetl/server#595).
+    /// Like [`Self::render_value_deferring_keychain`], but ALSO defer (return
+    /// verbatim) a string leaf that [`reference_deferrable`] accepts: one exact
+    /// `{{ root.a.b }}` path (optionally `| default({})` / `| default([])`)
+    /// into a step result the server holds only as a reference summary
+    /// (noetl/server#595). Rendering `{{ search.offers | default({}) }}`
+    /// against the summary silently yields `{}`; deferred, the worker hydrates
+    /// `search` and renders the real payload.
     ///
-    /// A step result over the worker's inline budget is stored in the result
-    /// tier; the server context only holds its bounded reference summary
-    /// (a `noetl://` `_ref` / `_uri` locator plus a summary of `data`). Rendering
-    /// `{{ search.offers | default({}) }}` against that summary silently
-    /// yields `{}`. Deferring the whole string lets the worker hydrate the
-    /// referenced step (`resolve_context_references`) and re-render the tool
-    /// config against the real payload.
-    ///
-    /// Defer condition for a leaf: [`Self::template_defers_keychain_or_reference`]
-    /// (keychain root, or an unresolved path under a reference root per
-    /// [`reference_path_unresolved`]). Object KEYS keep exactly the
-    /// [`Self::render_value_deferring_keychain`] behaviour (deferred only for
-    /// `keychain`, otherwise rendered eagerly): the noetl-tools engine clones
-    /// keys unchanged, so a deferred key would never be rendered. Every other
-    /// leaf renders exactly as [`Self::render_value_deferring_keychain`] renders
-    /// it (same [`Self::render_leaf`] / strict-typing path), so ordinary
-    /// unresolved templates keep today's eager behaviour.
-    ///
-    /// Caveats:
-    /// - A deferred string is typed by the noetl-tools template engine on the
-    ///   worker, not by [`Self::render_leaf`]: neither `strict_types` nor the
-    ///   default JSON-parsing of the rendered text applies to it. Only strings
-    ///   with an unresolved reference path are affected, and their old value
-    ///   (rendered against the summary) was wrong anyway.
-    /// - The `ctx.` / `workload.` / `steps.` aliases (`{{ ctx.search.offers }}`)
-    ///   still render eagerly ([`REFERENCE_ALIAS_ROOTS`]): the worker's
-    ///   `accessor_paths` ignores step names preceded by `.`, so deferring them
-    ///   would fetch nothing (worker follow-up).
-    /// - A template is reference-deferred only if every filter it applies has
-    ///   verified server/worker parity ([`REFERENCE_PARITY_FILTERS`]) and it
-    ///   has no `{% filter %}` block ([`uses_filter_without_worker_parity`]).
-    ///   Anything else (`keys`, `split`, `int`, `tojson`, ...) renders eagerly
-    ///   against the summary, as before.
-    /// - Only an object whose `_ref` / `_uri` is a `noetl://` string counts as
-    ///   a reference container ([`is_reference_container`]); an ordinary
-    ///   object with such a key renders eagerly, as before (`_store` alone
-    ///   never qualifies).
-    /// - Only the root's OWN containers count ([`own_reference_containers`]):
-    ///   `context["steps"][root]` must give the worker a hydration candidate
-    ///   whose locator matches, and the container must be the root, `root.data`
-    ///   or (whole result externalised) within the root's summary. A loop
-    ///   `item`, a `set:` copy, a workload value or a child ref embedded in an
-    ///   inline result can't be hydrated (or would hydrate the wrong payload),
-    ///   so they render eagerly, as before.
-    /// - End to end this needs the worker fixes: `path_satisfiable` must use
-    ///   `object_has_locator` (a composite summary is not a bare stub) and the
-    ///   sole task-sequence label must be kept after hydration
-    ///   (`flatten_single_tool_result`). Without them the worker renders the
-    ///   deferred text against the summary, i.e. the same value as before.
+    /// Object keys and every other leaf render exactly as
+    /// [`Self::render_value_deferring_keychain`] renders them.
     pub fn render_value_deferring_keychain_and_references(
         &self,
         value: &serde_json::Value,
         context: &HashMap<String, serde_json::Value>,
     ) -> CoreResult<serde_json::Value> {
         match value {
-            serde_json::Value::String(s) => {
-                if self.template_defers_keychain_or_reference(s, context) {
-                    Ok(serde_json::Value::String(s.clone()))
-                } else {
-                    self.render_leaf(s, context)
-                }
-            }
+            serde_json::Value::String(s) if reference_deferrable(s, context) => Ok(value.clone()),
             serde_json::Value::Object(map) => {
                 let mut result = serde_json::Map::new();
                 for (k, v) in map {
-                    // Keys: exactly the keychain-only renderer's behaviour.
                     let rendered_key = if self.template_references_keychain(k) {
                         k.clone()
                     } else {
@@ -527,39 +476,8 @@ impl TemplateRenderer {
                     .collect();
                 Ok(serde_json::Value::Array(result?))
             }
-            _ => Ok(value.clone()),
+            _ => self.render_value_deferring_keychain(value, context),
         }
-    }
-
-    /// True when `s` is a template that references the `keychain` root OR reads
-    /// at least one path that [`reference_path_unresolved`] reports as unusable
-    /// under a reference-container root (noetl/server#595). Parses `s` once for
-    /// both checks.
-    ///
-    /// Non-template strings and fragments that won't parse return `false`
-    /// (rendered as today). Unresolved paths under a non-reference root return
-    /// `false`, keeping their eager (`default(...)` / empty) rendering. A
-    /// template applying a filter without verified worker parity
-    /// ([`uses_filter_without_worker_parity`]) is deferred only for
-    /// `keychain`, exactly like [`Self::template_references_keychain`].
-    fn template_defers_keychain_or_reference(
-        &self,
-        s: &str,
-        context: &HashMap<String, serde_json::Value>,
-    ) -> bool {
-        if !contains_template_syntax(s) {
-            return false;
-        }
-        let tmpl = match self.env.template_from_str(s) {
-            Ok(t) => t,
-            Err(_) => return false,
-        };
-        let reference_deferrable = !uses_filter_without_worker_parity(s);
-        tmpl.undeclared_variables(true).iter().any(|path| {
-            path == "keychain"
-                || path.starts_with("keychain.")
-                || (reference_deferrable && reference_path_unresolved(context, path))
-        })
     }
 
     /// True when `s` is a template that references the `keychain` root — e.g.
@@ -964,374 +882,129 @@ fn is_summary_stub(v: &serde_json::Value) -> bool {
     }
 }
 
-/// Scheme of every result-tier locator the worker emits: `_ref` is either the
-/// legacy durable ref (`noetl://execution/<eid>/result/<step>/<id>`) or the
-/// canonical logical URI, and `_uri` is always the canonical logical URI
-/// (`noetl://<tenant>/<project>/results/...`; worker_command.rs
-/// `build_call_done_result`, `cycle_logical_uri`).
-const RESULT_LOCATOR_SCHEME: &str = "noetl://";
+/// Roots never reference-deferred (noetl/server#595): the whole-context
+/// aliases and the `steps` map (the worker's `accessor_paths` ignores
+/// `.`-prefixed step names, so deferring would fetch nothing) and `keychain`.
+/// [`crate::input_binding::INJECTED_ROOTS`] are excluded as well.
+const REFERENCE_ALIAS_ROOTS: [&str; 4] = ["ctx", "workload", "steps", "keychain"];
 
-/// Is `v` an externalised result reference: an object whose top-level `_ref`
-/// or `_uri` is a STRING starting with `noetl://` (noetl/server#595)? Its real
-/// payload is not in the server context, only a bounded summary.
+/// Summariser markers of collapsed bulk (the marker subset of
+/// [`is_summary_stub`]; locator keys are not markers here).
+const SUMMARY_MARKERS: [&str; 4] = ["_len", "_count", "_keys", "_truncated"];
+
+/// Should string leaf `s` be deferred to the worker because it reads a path
+/// the server holds only as a reference summary (noetl/server#595)?
 ///
-/// An ordinary object that merely has such a key (a CMS payload
-/// `{"_type": "reference", "_ref": "abc"}`) is not a container, and neither is
-/// a `_store`-only object: the worker can only fetch through a `_ref` / `_uri`
-/// locator, so those keep eager rendering exactly as before #595.
-pub fn is_reference_container(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::Object(m) => ["_ref", "_uri"].iter().any(|k| {
-            m.get(*k)
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| s.starts_with(RESULT_LOCATOR_SCHEME))
-        }),
-        _ => false,
-    }
-}
-
-/// Depth bound of every locator search, the same as the worker's depth-8
-/// `find_locator` walk (worker_command.rs `reference_locators`).
-pub(crate) const LOCATOR_SEARCH_DEPTH: usize = 8;
-
-/// Does `v` contain a node matching `hit` at any depth up to `max_depth` (`v`
-/// itself is depth 0), through objects and arrays? noetl/server#595.
-fn has_within(
-    v: &serde_json::Value,
-    max_depth: usize,
-    hit: &dyn Fn(&serde_json::Value) -> bool,
-) -> bool {
-    if hit(v) {
-        return true;
-    }
-    if max_depth == 0 {
-        return false;
-    }
-    match v {
-        serde_json::Value::Object(m) => m.values().any(|c| has_within(c, max_depth - 1, hit)),
-        serde_json::Value::Array(a) => a.iter().any(|c| has_within(c, max_depth - 1, hit)),
-        _ => false,
-    }
-}
-
-/// Every reference container ([`is_reference_container`]) in `v` up to
-/// `max_depth` (`v` itself is depth 0), through objects and arrays.
-fn collect_reference_containers<'a>(
-    v: &'a serde_json::Value,
-    max_depth: usize,
-    out: &mut Vec<&'a serde_json::Value>,
-) {
-    if is_reference_container(v) {
-        out.push(v);
-    }
-    if max_depth == 0 {
-        return;
-    }
-    match v {
-        serde_json::Value::Object(m) => m
-            .values()
-            .for_each(|c| collect_reference_containers(c, max_depth - 1, out)),
-        serde_json::Value::Array(a) => a
-            .iter()
-            .for_each(|c| collect_reference_containers(c, max_depth - 1, out)),
-        _ => {}
-    }
-}
-
-/// The hydration candidate the worker derives from a `steps.<name>` entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorkerLocator {
-    /// The legacy `reference.ref` / first `_ref` (the worker's fetch key).
-    pub(crate) legacy: String,
-    /// The canonical logical URI, when present.
-    pub(crate) canonical: Option<String>,
-    /// Found through a `reference` block (Shape 1): the step's WHOLE result
-    /// was externalised, so the flat root binding is its summary.
-    pub(crate) reference_block: bool,
-}
-
-/// The worker's Shape 1 lookup: the `reference` object at
-/// `/context/result/reference` (or, only when that pointer is absent,
-/// `/reference`) and its string `ref`. O(1): no walk of the result.
-fn reference_block_ref(entry: &serde_json::Value) -> Option<(&serde_json::Value, &str)> {
-    let reference = entry
-        .pointer("/context/result/reference")
-        .or_else(|| entry.pointer("/reference"))?;
-    let legacy = reference.get("ref").and_then(serde_json::Value::as_str)?;
-    Some((reference, legacy))
-}
-
-/// Port of the worker's `reference_locators` (worker_command.rs), the ONLY
-/// source of `resolve_context_references` candidates: Shape 1, a `reference`
-/// object with a string `ref` at `/context/result/reference` (or, only when
-/// that pointer is absent, `/reference`); otherwise Shape 2, the first string
-/// `_ref` at depth <= 8 with its sibling `_uri`. `None` = the worker cannot
-/// hydrate this step. Replaces input_binding's former
-/// `steps_entry_carries_reference` (which also accepted `/reference` when
-/// `/context/result/reference` existed without a `ref`). noetl/server#595.
-pub(crate) fn worker_reference_locators(entry: &serde_json::Value) -> Option<WorkerLocator> {
-    fn find_locator(v: &serde_json::Value, depth: usize) -> Option<(String, Option<String>)> {
-        if depth > LOCATOR_SEARCH_DEPTH {
-            return None;
-        }
-        match v {
-            serde_json::Value::Object(o) => {
-                if let Some(r) = o.get("_ref").and_then(serde_json::Value::as_str) {
-                    let uri = o
-                        .get("_uri")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string);
-                    return Some((r.to_string(), uri));
-                }
-                o.values().find_map(|c| find_locator(c, depth + 1))
-            }
-            serde_json::Value::Array(a) => a.iter().find_map(|c| find_locator(c, depth + 1)),
-            _ => None,
-        }
-    }
-    if let Some((reference, legacy)) = reference_block_ref(entry) {
-        let canonical = reference
-            .get("uri")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .or_else(|| find_locator(entry, 0).and_then(|(_, c)| c));
-        return Some(WorkerLocator {
-            legacy: legacy.to_string(),
-            canonical,
-            reference_block: true,
-        });
-    }
-    find_locator(entry, 0).map(|(legacy, canonical)| WorkerLocator {
-        legacy,
-        canonical,
-        reference_block: false,
-    })
-}
-
-/// Does reference container `c` name the same result as `loc`? Its `noetl://`
-/// `_ref` / `_uri` strings must include the worker's legacy ref (the key the
-/// worker always may fetch by: with resolve-by-URN off, or as its fallback)
-/// or, when the worker knows one, its canonical URI; and none of them may be
-/// a locator equal to neither (no contradiction).
-///
-/// The canonical-only case is the raw `NOETL_RESULT_MINT_AUTHORITATIVE`
-/// worker shape (`context.data = {_ref: C, _uri: C}` while `reference.ref`
-/// stays legacy and `reference.uri` is `C`), seen wherever the server's
-/// `with_ref_accessors` rewrite has not run. When the worker has NO canonical
-/// URI for the step (`reference` without `uri` and no `_uri` anywhere in the
-/// entry), a container holding only `C` cannot be tied to the legacy fetch
-/// key, so it does not match and the leaf stays eager (as before #595).
-fn locator_matches(c: &serde_json::Value, loc: &WorkerLocator) -> bool {
-    let locators: Vec<&str> = ["_ref", "_uri"]
-        .iter()
-        .filter_map(|k| c.get(*k).and_then(serde_json::Value::as_str))
-        .filter(|s| s.starts_with(RESULT_LOCATOR_SCHEME))
-        .collect();
-    let canonical = loc.canonical.as_deref();
-    let names_candidate = locators.contains(&loc.legacy.as_str())
-        || canonical.is_some_and(|canon| locators.contains(&canon));
-    names_candidate
-        && locators
-            .iter()
-            .all(|s| *s == loc.legacy || canonical.is_none_or(|canon| canon == *s))
-}
-
-/// The reference containers in `context[root]` that ARE step `root`'s own
-/// externalised result as the worker will hydrate it (noetl/server#595).
-/// Empty (so: eager rendering, as before #595) unless ALL of:
-/// - `root` is not a [`REFERENCE_ALIAS_ROOTS`] alias;
-/// - `context["steps"][root]` exists and the worker derives a candidate from
-///   it ([`worker_reference_locators`]): `resolve_context_references` only
-///   hydrates step names, so a loop `item`, a `set:` copy or a workload value
-///   holding a locator can never be hydrated;
-/// - the container is the root itself or `root.data`, or, only when the
-///   candidate comes from a `reference` block (the whole result externalised,
-///   so the root binding IS its summary), any container within
-///   [`LOCATOR_SEARCH_DEPTH`]. A locator embedded in an inline result (a child
-///   ref at `fan.data.report`) is not the step's own result;
-/// - its `noetl://` `_ref` / `_uri` matches the candidate ([`locator_matches`]):
-///   a mismatched candidate would hydrate a different payload. If the root or
-///   `root.data` carries a locator that does NOT match, nothing counts.
-///
-/// Duplicates (the root found again by the deep walk) are harmless: callers
-/// only test membership.
-pub(crate) fn own_reference_containers<'a>(
-    context: &'a HashMap<String, serde_json::Value>,
-    root: &str,
-) -> Vec<&'a serde_json::Value> {
-    if REFERENCE_ALIAS_ROOTS.contains(&root) {
-        return Vec::new();
-    }
-    let (Some(serde_json::Value::Object(steps)), Some(v)) =
-        (context.get("steps"), context.get(root))
-    else {
-        return Vec::new();
-    };
-    let Some(entry) = steps.get(root) else {
-        return Vec::new();
-    };
-    // The root's own top-level containers (root or `root.data`): O(1).
-    let top: Vec<&serde_json::Value> = std::iter::once(v)
-        .chain(v.get("data"))
-        .filter(|c| is_reference_container(c))
-        .collect();
-    // Fast path (behaviour-neutral): with no top-level container, only a
-    // `reference`-block candidate can yield deeper containers, and a Shape 2
-    // candidate could only qualify through `top`. So an ordinary inline step
-    // result is not walked by `worker_reference_locators` for every leaf.
-    if top.is_empty() && reference_block_ref(entry).is_none() {
-        return Vec::new();
-    }
-    let Some(loc) = worker_reference_locators(entry) else {
-        return Vec::new();
-    };
-    // The root's own top-level locator, when present, must match: otherwise
-    // the candidate names another result and nothing under this root counts.
-    if !top.iter().all(|c| locator_matches(c, &loc)) {
-        return Vec::new();
-    }
-    let mut found = top;
-    if loc.reference_block {
-        collect_reference_containers(v, LOCATOR_SEARCH_DEPTH, &mut found);
-    }
-    found.retain(|c| locator_matches(c, &loc));
-    found
-}
-
-/// Context roots that are namespace ALIASES of the whole context (`ctx`,
-/// `workload`, the build-time shims) or the `steps` envelope map. A reference
-/// below them (`{{ ctx.search.offers }}`) is not recognised: the worker's
-/// `accessor_paths` ignores step names preceded by `.`, so deferring would
-/// fetch nothing (worker follow-up). They keep eager rendering.
-pub(crate) const REFERENCE_ALIAS_ROOTS: [&str; 3] = ["ctx", "workload", "steps"];
-
-/// Filters with VERIFIED server/worker parity (noetl/server#595): a template
-/// may be reference-deferred only if every filter it applies is listed here.
-/// Any other filter keeps eager rendering exactly as before.
-///
-/// Both sides resolve minijinja 2.24.0 (server `Cargo.lock`, noetl-tools 6.4.2
-/// `Cargo.lock`; both `version = "2.5"` with default features, so `builtins`).
-/// - `default`: custom on BOTH sides with identical code (undefined or none ->
-///   the argument, else `""`; template.rs `filter_default`, noetl-tools
-///   `filter_default`).
-/// - `abs`, `round`, `lines`: minijinja builtins that neither engine overrides,
-///   so both run the same code, and whose result cannot depend on how a map is
-///   represented (the worker wraps every object in `StepResultProxy`: no known
-///   length, `.result` fall-through). They accept only numbers / strings; any
-///   other input errors on both sides.
-///
-/// Deliberately excluded:
-/// - `d`: server = minijinja builtin `default` (keeps an explicit none), worker
-///   = custom `filter_default` (replaces none): different results.
-/// - Custom on either side: `int`, `float`, `tojson`, `fromjson`, `length`,
-///   `len`, `upper`, `lower`, `trim`, `replace`, `split`, `join`, `first`,
-///   `last`, `b64encode`, `b64decode`, `string`, `keys`, `values`, `items`,
-///   `get`, `safe` (argument / error / edge-case behaviour differs, or the
-///   filter is absent on the worker).
-/// - Builtins whose result can observe the proxy representation (iterate,
-///   measure, stringify or attribute-walk a map): `count`, `dictsort`,
-///   `reverse`, `attr`, `min`, `max`, `sort`, `list`, `bool`, `batch`,
-///   `slice`, `sum`, `select`, `reject`, `selectattr`, `rejectattr`, `map`,
-///   `groupby`, `unique`, `chain`, `zip`, `pprint`, `format`, `urlencode`,
-///   `escape`/`e`, `title`, `capitalize`, `indent`.
-pub(crate) const REFERENCE_PARITY_FILTERS: [&str; 4] = ["default", "abs", "round", "lines"];
-
-/// Conservative source scan: does `s` apply a filter outside
-/// [`REFERENCE_PARITY_FILTERS`], or contain a `{% filter %}` block? minijinja
-/// does not expose a template's filter names (its AST is behind the unstable
-/// `unstable_machinery` feature), so this looks at every `|` followed by
-/// optional whitespace and an identifier, in expressions and statements alike
-/// (`{% set x = a | f %}`). A `|` not followed by an allowlisted identifier
-/// (also one inside a string literal) counts as an unverified filter, and any
-/// `{% filter ... %}` block is treated as unverified regardless of its name. A
-/// false positive only makes the leaf render eagerly, as before #595.
-fn uses_filter_without_worker_parity(s: &str) -> bool {
-    let ident = |rest: &str| -> usize {
-        rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len())
-    };
-    let pipe_filter = s.match_indices('|').any(|(i, _)| {
-        let rest = s[i + 1..].trim_start();
-        !REFERENCE_PARITY_FILTERS.contains(&&rest[..ident(rest)])
-    });
-    let filter_block = s.match_indices("{%").any(|(i, _)| {
-        let rest = s[i + 2..].trim_start_matches(['-', '+', '~']).trim_start();
-        &rest[..ident(rest)] == "filter"
-    });
-    pipe_filter || filter_block
-}
-
-/// Is the dotted `path` UNUSABLE on the server because it reads into an
-/// externalised result reference ([`is_reference_container`]) — noetl/server#595?
-///
-/// Only the root's OWN reference containers count
-/// ([`own_reference_containers`]: `steps.<root>` is hydratable by the worker
-/// and its locator matches); with none, this is `false` and the leaf keeps
-/// eager rendering exactly as before #595. Walks the path from its root.
-/// `under_ref` is set as soon as any visited object (the root or an
-/// intermediate one) is an own container. Then:
-/// - a missing segment, or a walk into an array (`search.data.rows[10]` is
-///   reported as `search.data.rows`), is unresolved when `under_ref`, otherwise
-///   resolved (eager, as before);
-/// - a walk past a scalar or null is resolved (`false`): it yields undefined on
-///   either side, as in [`path_resolves`] and the worker's `path_satisfiable`;
-/// - the bare root (`{{ search }}`, also what `{{ search['x'] }}` reports,
-///   since minijinja's `GetItem` breaks the attribute chain) is unresolved
-///   when it holds an own container within [`LOCATOR_SEARCH_DEPTH`];
-/// - any other landed value is unresolved when `under_ref` and it is or
-///   deep-contains collapsed bulk ([`contains_summary_bulk`]: an array, a
-///   summariser marker or a locator), or when it is or directly holds an own
-///   container (the flat shape `{status, data: {_ref, _uri}}`).
-///
-/// So scalars present on the summary (`search._ref`, `search._uri`,
-/// `search._store`, `search.status`) still render eagerly. Absent roots and the
-/// [`REFERENCE_ALIAS_ROOTS`] return `false`. [`path_resolves`], which the
-/// pipeline renderer uses, is deliberately left unchanged.
-fn reference_path_unresolved(context: &HashMap<String, serde_json::Value>, path: &str) -> bool {
-    let mut segs = path.split('.').peekable();
-    let root = match segs.next() {
-        Some(r) if !r.is_empty() => r,
-        _ => return false,
-    };
-    let own = own_reference_containers(context, root);
-    if own.is_empty() {
-        return false;
-    }
-    let is_own = |v: &serde_json::Value| own.iter().any(|o| std::ptr::eq(*o, v));
-    let Some(mut cur) = context.get(root) else {
+/// Deliberately conservative; anything outside this renders as before:
+/// - `s` is exactly one `{{ root.a[.b...] }}` tag (no other text, comment or
+///   `{% %}` block): a dotted path of plain identifiers, at least one segment
+///   below the root, optionally followed by exactly `| default({})` or
+///   `| default([])` ([`deferrable_path`]);
+/// - `root` is a step whose result the worker can hydrate and whose summary
+///   is that result ([`reference_root`]);
+/// - walking the path from the root hits a missing key, walks into an array,
+///   or lands on an array or on a value that contains a summary marker
+///   ([`SUMMARY_MARKERS`]). Walking past a scalar or null, or landing on a
+///   plain value (`search._ref`, `search.status`), is not deferred.
+pub(crate) fn reference_deferrable(s: &str, context: &HashMap<String, serde_json::Value>) -> bool {
+    let Some(segs) = deferrable_path(s) else {
         return false;
     };
-    if segs.peek().is_none() {
-        return has_within(cur, LOCATOR_SEARCH_DEPTH, &is_own);
-    }
-    let mut under_ref = is_own(cur);
-    for seg in segs {
+    let Some(mut cur) = reference_root(context, segs[0]) else {
+        return false;
+    };
+    for seg in &segs[1..] {
         match cur {
-            serde_json::Value::Object(m) => match m.get(seg) {
-                Some(v) => {
-                    cur = v;
-                    under_ref |= is_own(cur);
-                }
-                None => return under_ref,
+            serde_json::Value::Object(m) => match m.get(*seg) {
+                Some(v) => cur = v,
+                None => return true,
             },
-            serde_json::Value::Array(_) => return under_ref,
+            serde_json::Value::Array(_) => return true,
             _ => return false,
         }
     }
-    (under_ref && contains_summary_bulk(cur))
-        || is_own(cur)
-        || matches!(cur, serde_json::Value::Object(m) if m.values().any(is_own))
+    cur.is_array() || contains_summary_marker(cur)
 }
 
-/// Does `v` contain (at any depth, itself included) data the summariser has
-/// collapsed: an array (kept to its head), a marker object (`_len`,
-/// `_truncated`, `_count`, `_keys`, the same set as [`is_summary_stub`]) or a
-/// result-tier locator (`_ref` / `_store` / `_uri`)? Server-side equivalent of
-/// the worker's `contains_summary_bulk`.
-fn contains_summary_bulk(v: &serde_json::Value) -> bool {
+/// The dotted path segments of a leaf in the supported subset of
+/// [`reference_deferrable`], or `None`.
+fn deferrable_path(s: &str) -> Option<Vec<&str>> {
+    let tag = exact_template_token_expr(s)?;
+    if tag != s {
+        return None;
+    }
+    let inner = expr_tag_inner(tag);
+    let path = match inner.split_once('|') {
+        None => inner,
+        Some((path, filter)) => {
+            let args: String = filter
+                .trim_start()
+                .strip_prefix("default")?
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if args != "({})" && args != "([])" {
+                return None;
+            }
+            path.trim_end()
+        }
+    };
+    let segs: Vec<&str> = path.split('.').collect();
+    let is_ident = |seg: &&str| {
+        let mut chars = seg.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let root = segs[0];
+    (segs.len() >= 2
+        && segs.iter().all(is_ident)
+        && !REFERENCE_ALIAS_ROOTS.contains(&root)
+        && !crate::input_binding::INJECTED_ROOTS.contains(&root))
+    .then_some(segs)
+}
+
+/// `context[root]` when it is step `root`'s own externalised result as the
+/// worker will hydrate it, else `None`. Mirrors the worker's Shape-1 lookup:
+/// `context["steps"][root]` has a `reference` object at
+/// `/context/result/reference` (or, only when that pointer is absent,
+/// `/reference`) with a string `ref`; its explicit `uri`, if any, is the
+/// canonical locator (no fallback search). The `noetl://` `_ref` / `_uri`
+/// strings on `context[root]` and `context[root].data` (nowhere deeper) must
+/// be at least one, and each must equal that `ref` or `uri`.
+fn reference_root<'a>(
+    context: &'a HashMap<String, serde_json::Value>,
+    root: &str,
+) -> Option<&'a serde_json::Value> {
+    let entry = context.get("steps")?.get(root)?;
+    let reference = entry
+        .pointer("/context/result/reference")
+        .or_else(|| entry.pointer("/reference"))?;
+    let legacy = reference.get("ref")?.as_str()?;
+    let canonical = reference.get("uri").and_then(serde_json::Value::as_str);
+    let value = context.get(root)?;
+    let locators: Vec<&str> = std::iter::once(value)
+        .chain(value.get("data"))
+        .flat_map(|c| {
+            ["_ref", "_uri"]
+                .iter()
+                .filter_map(move |k| c.get(*k).and_then(serde_json::Value::as_str))
+        })
+        .filter(|l| l.starts_with("noetl://"))
+        .collect();
+    let known = |l: &&str| *l == legacy || Some(*l) == canonical;
+    (!locators.is_empty() && locators.iter().all(known)).then_some(value)
+}
+
+/// Does `v` (itself or at any depth) hold a [`SUMMARY_MARKERS`] key?
+fn contains_summary_marker(v: &serde_json::Value) -> bool {
     match v {
-        serde_json::Value::Array(_) => true,
-        serde_json::Value::Object(m) => is_summary_stub(v) || m.values().any(contains_summary_bulk),
+        serde_json::Value::Object(m) => {
+            SUMMARY_MARKERS.iter().any(|k| m.contains_key(*k))
+                || m.values().any(contains_summary_marker)
+        }
+        serde_json::Value::Array(a) => a.iter().any(contains_summary_marker),
         _ => false,
     }
 }
@@ -2819,790 +2492,5 @@ mod strict_types {
             r.render_value(&json!("{{ a }} }}"), &c).unwrap(),
             json!("1 }}")
         );
-    }
-}
-
-/// noetl/server#595: reference-backed template paths in single-tool configs.
-#[cfg(test)]
-mod reference_path_deferral {
-    use super::*;
-    use serde_json::json;
-
-    /// `search` is the bounded reference summary of an externalised result.
-    fn ctx() -> HashMap<String, serde_json::Value> {
-        let mut c = HashMap::new();
-        c.insert(
-            "search".to_string(),
-            json!({
-                "status": "success",
-                "data": {
-                    "offers": {"content": {"_len": 300000}},
-                    "rows": [{"id": 1}],
-                    "n": 7
-                },
-                "_ref": "noetl://execution/1/result/search/9",
-                "_store": "db",
-                "_uri": "noetl://default/default/results/1/search/0/0/1"
-            }),
-        );
-        c.insert("plain".to_string(), json!({"a": 1}));
-        c.insert("steps".to_string(), steps_search_reference());
-        c
-    }
-
-    /// The `steps` map with a hydratable `search` entry (Shape 1 `reference`
-    /// block) whose `ref` matches the summary's `_ref`.
-    fn steps_search_reference() -> serde_json::Value {
-        json!({"search": {"context": {"result": {"reference": {
-            "ref": "noetl://execution/1/result/search/9",
-            "uri": "noetl://default/default/results/1/search/0/0/1"
-        }}}}})
-    }
-
-    #[test]
-    fn is_reference_container_needs_a_top_level_locator() {
-        assert!(is_reference_container(
-            &json!({"_ref": "noetl://execution/1/result/s/9"})
-        ));
-        assert!(is_reference_container(
-            &json!({"_uri": "noetl://default/default/results/1/s/0/0/1"})
-        ));
-        assert!(is_reference_container(
-            &json!({"_ref": "abc", "_uri": "noetl://d/d/results/1/s/0/0/1"})
-        ));
-        // Not a `noetl://` string: an ordinary object, not a container.
-        assert!(!is_reference_container(&json!({"_ref": "r"})));
-        assert!(!is_reference_container(&json!({"_uri": "u"})));
-        assert!(!is_reference_container(&json!({"_ref": 7})));
-        assert!(!is_reference_container(
-            &json!({"_ref": {"a": "noetl://x"}})
-        ));
-        // `_store` alone carries no fetchable locator.
-        assert!(!is_reference_container(&json!({"_store": "db"})));
-        assert!(!is_reference_container(&json!({"_len": 3})));
-        assert!(!is_reference_container(
-            &json!({"data": {"_ref": "noetl://execution/1/result/s/9"}})
-        ));
-        assert!(!is_reference_container(&json!("_ref")));
-        assert!(!is_reference_container(&json!(null)));
-    }
-
-    /// The leaf deferral predicate (keychain or unresolved reference path).
-    fn defers(s: &str) -> bool {
-        TemplateRenderer::new().template_defers_keychain_or_reference(s, &ctx())
-    }
-
-    #[test]
-    fn unresolved_reference_path_true_cases() {
-        // Missing under a reference root.
-        assert!(defers("{{ search.offers | default({}) }}"));
-        // Present, but lands on a summary stub (`{"_len": ...}`).
-        assert!(defers("{{ search.data.offers.content }}"));
-        // Present, but deep-contains a summary marker (`{content: {_len}}`).
-        assert!(defers("{{ search.data.offers }}"));
-        assert!(defers("{{ search.data }}"));
-        // Lands on a (head-only) summary array.
-        assert!(defers("{{ search.data.rows }}"));
-        // Index access: `GetItem` breaks the chain, so these are reported as
-        // `search.data.offers` / `search.data.rows`, both bulk.
-        assert!(defers("{{ search.data.offers[0].content }}"));
-        assert!(defers("{{ search.data.rows[10] }}"));
-        // Bracket access on the root is reported as the bare root: deferred
-        // (conservative, pinned).
-        assert!(defers("{{ search['offers'] }}"));
-        // Bare root: the reference container itself.
-        assert!(defers("{{ search }}"));
-        // One unresolved reference path is enough in a mixed string.
-        assert!(defers("{{ search.status }}-{{ search.offers }}"));
-        // Keychain is deferred by the same (single-parse) predicate.
-        assert!(defers("{{ keychain.api.token }}"));
-    }
-
-    #[test]
-    fn unresolved_reference_path_false_cases() {
-        // Scalars present on the summary keep the eager fast path.
-        assert!(!defers("{{ search._ref }}"));
-        assert!(!defers("{{ search._uri }}"));
-        assert!(!defers("{{ search._store }}"));
-        assert!(!defers("{{ search.status }}"));
-        assert!(!defers("{{ search.data.n }}"));
-        // Walking past a scalar yields undefined on either side (same as
-        // `path_resolves` and the worker's `path_satisfiable`): eager.
-        assert!(!defers("{{ search.status.x | default('fallback') }}"));
-        assert!(!defers("{{ search._ref.x }}"));
-        // Non-reference roots, present or absent.
-        assert!(!defers("{{ plain.missing | default({}) }}"));
-        assert!(!defers("{{ nothere.x }}"));
-        // Aliases are not recognised (worker `accessor_paths` follow-up).
-        assert!(!defers("{{ ctx.search.offers | default({}) }}"));
-        // Not a template.
-        assert!(!defers("search.offers"));
-        // Unparseable: rendered as today, not deferred.
-        assert!(!defers("{{ search.offers "));
-    }
-
-    #[test]
-    fn reference_path_unresolved_ignores_non_reference_roots() {
-        let c = ctx();
-        assert!(!reference_path_unresolved(&c, "plain.missing"));
-        assert!(!reference_path_unresolved(&c, "nothere"));
-        assert!(!reference_path_unresolved(&c, ""));
-        // `path_resolves` (pipeline renderer) is unchanged: it still accepts a
-        // parent that only deep-contains a marker.
-        assert!(path_resolves(&c, "search.data.offers"));
-        assert!(reference_path_unresolved(&c, "search.data.offers"));
-    }
-
-    #[test]
-    fn renderer_defers_reference_and_keychain_leaves() {
-        let r = TemplateRenderer::new();
-        let c = ctx();
-        let v = json!({
-            "deferred": "{{ search.offers | default({}) }}",
-            "ref": "{{ search._ref }}",
-            "plain": "{{ plain.missing | default({}) }}",
-            "kc": "{{ keychain.a.b }}",
-            "list": ["{{ search.offers }}", "{{ plain.a }}"]
-        });
-        let out = r
-            .render_value_deferring_keychain_and_references(&v, &c)
-            .unwrap();
-        assert_eq!(out["deferred"], json!("{{ search.offers | default({}) }}"));
-        assert_eq!(out["ref"], json!("noetl://execution/1/result/search/9"));
-        assert_eq!(out["plain"], json!({}));
-        assert_eq!(out["kc"], json!("{{ keychain.a.b }}"));
-        assert_eq!(out["list"], json!(["{{ search.offers }}", 1]));
-    }
-
-    /// Keys keep the keychain-only renderer's behaviour: the noetl-tools engine
-    /// never renders keys, so a reference-backed key renders eagerly here.
-    #[test]
-    fn object_keys_render_like_keychain_renderer() {
-        let r = TemplateRenderer::new();
-        let c = ctx();
-        let v = json!({
-            "k-{{ search.offers }}": 1,
-            "{{ search.status }}": 2,
-            "{{ keychain.a.b }}": 3
-        });
-        let out = r
-            .render_value_deferring_keychain_and_references(&v, &c)
-            .unwrap();
-        assert_eq!(out, r.render_value_deferring_keychain(&v, &c).unwrap());
-        assert!(out.get("k-{{ search.offers }}").is_none());
-        assert_eq!(out["success"], json!(2));
-        assert_eq!(out["{{ keychain.a.b }}"], json!(3));
-    }
-
-    /// A mixed string is deferred whole, never half-rendered, and an exact
-    /// deferred leaf stays a string under strict typing.
-    #[test]
-    fn mixed_and_exact_deferred_leaves_come_back_verbatim() {
-        let v = json!({
-            "mixed": "prefix {{ search.offers }}",
-            "exact": "{{ search.offers }}"
-        });
-        for r in [
-            TemplateRenderer::new(),
-            TemplateRenderer::with_strict_types(true),
-        ] {
-            let out = r
-                .render_value_deferring_keychain_and_references(&v, &ctx())
-                .unwrap();
-            assert_eq!(out["mixed"], json!("prefix {{ search.offers }}"));
-            assert_eq!(out["exact"], json!("{{ search.offers }}"));
-        }
-    }
-
-    /// Templates using a filter the worker engine lacks (`keys`, `values`,
-    /// `get`) are not reference-deferred: they render eagerly against the
-    /// summary, exactly like `render_value_deferring_keychain`. Keychain
-    /// deferral still applies to them.
-    #[test]
-    fn worker_unsupported_filters_render_eagerly() {
-        let r = TemplateRenderer::new();
-        let c = ctx();
-        let v = json!({
-            "keys": "{{ search.data | keys }}",
-            "get": "{{ search.data.rows | get(0) }}",
-            "values": "{{ search.data|values }}",
-            "kc": "{{ keychain.a.b }}-{{ search.data | keys }}"
-        });
-        let out = r
-            .render_value_deferring_keychain_and_references(&v, &c)
-            .unwrap();
-        let old = r.render_value_deferring_keychain(&v, &c).unwrap();
-        // `keys` / `values` order follows the (HashMap-backed) context
-        // conversion, so compare them as sets / lengths.
-        let sorted = |x: &serde_json::Value| {
-            let mut k: Vec<String> = x
-                .as_array()
-                .expect("eagerly rendered to an array")
-                .iter()
-                .map(|s| s.as_str().unwrap().to_string())
-                .collect();
-            k.sort();
-            k
-        };
-        assert_eq!(sorted(&out["keys"]), vec!["n", "offers", "rows"]);
-        assert_eq!(sorted(&out["keys"]), sorted(&old["keys"]));
-        assert_eq!(out["values"].as_array().map(Vec::len), Some(3));
-        assert_eq!(out["get"], json!({"id": 1}));
-        assert_eq!(out["get"], old["get"]);
-        assert_eq!(out["kc"], v["kc"]);
-        assert_eq!(old["kc"], v["kc"]);
-        // Without the filter the same paths are deferred.
-        assert!(defers("{{ search.data }}"));
-        assert!(defers("{{ search.data.rows | default([]) }}"));
-    }
-
-    /// Filter parity allowlist: a reference-backed template applying any
-    /// filter outside `REFERENCE_PARITY_FILTERS` (here `split`, `int`, `get`,
-    /// `keys`, `tojson`, `first`, `d`, and a `{% filter %}` block) renders
-    /// exactly like `render_value_deferring_keychain`; allowlisted filters
-    /// still defer.
-    #[test]
-    fn filters_without_worker_parity_render_like_keychain_renderer() {
-        let c = ctx();
-        let eager = [
-            "{{ search.offers | default('a b') | split }}",
-            "{{ search.offers | default('a,b') | split(',') }}",
-            "{{ search.offers | default('7') | int }}",
-            "{{ search.data.rows | get(0) }}",
-            "{{ search.data | keys }}",
-            "{{ search.offers | tojson }}",
-            "{{ search.offers | default({}) | tojson }}",
-            "{{ search.data.rows | first }}",
-            "{{ search.offers | d('x') }}",
-            "{% filter get(0) %}{{ search.offers | default('x') }}{% endfilter %}",
-            "{%- filter upper -%}{{ search.offers | default('x') }}{%- endfilter -%}",
-            "{% set o = search.offers | length %}{{ o }}",
-        ];
-        for r in [
-            TemplateRenderer::new(),
-            TemplateRenderer::with_strict_types(true),
-        ] {
-            for t in eager {
-                assert!(
-                    !r.template_defers_keychain_or_reference(t, &c),
-                    "must not defer: {t}"
-                );
-                let v = json!({ "v": t });
-                let new = r.render_value_deferring_keychain_and_references(&v, &c);
-                let old = r.render_value_deferring_keychain(&v, &c);
-                match (new, old) {
-                    (Ok(new), Ok(old)) => {
-                        // `keys` order follows the HashMap-backed context
-                        // conversion; compare it as a set.
-                        if t.contains("keys") {
-                            let set = |x: &serde_json::Value| {
-                                let mut a = x["v"].as_array().unwrap().clone();
-                                a.sort_by_key(|e| e.to_string());
-                                a
-                            };
-                            assert_eq!(set(&new), set(&old), "{t}");
-                        } else {
-                            assert_eq!(new, old, "{t}");
-                        }
-                        assert_ne!(new["v"], json!(t), "rendered eagerly: {t}");
-                    }
-                    (Err(_), Err(_)) => {}
-                    (new, old) => panic!("{t}: new={new:?} old={old:?}"),
-                }
-            }
-        }
-        // Allowlisted filters still defer.
-        assert!(defers("{{ search.offers | default({}) }}"));
-        assert!(defers("{{ search.offers|default({}) }}"));
-        assert!(defers("{{ search.data.n_missing | default(0) | abs }}"));
-        assert!(defers("{{ search.offers | default(1.5) | round(1) }}"));
-        assert!(defers("{{ search.offers | default('') | lines }}"));
-    }
-
-    #[test]
-    fn filter_parity_scan() {
-        let f = uses_filter_without_worker_parity;
-        assert!(f("{{ a | keys }}"));
-        assert!(f("{{ a|get(0) }}"));
-        assert!(f("{{ a |\n values }}"));
-        assert!(f("{{ a | keyset }}"));
-        assert!(f("{{ a | items }}"));
-        assert!(f("{{ a | split }}"));
-        assert!(f("{{ a | int }}"));
-        assert!(f("{{ a | tojson }}"));
-        assert!(f("{{ a | d('x') }}"));
-        assert!(f("{{ a | default('x') | length }}"));
-        // Not followed by an identifier: unverified.
-        assert!(f("{{ a | }}"));
-        // A `|` inside a literal is a false positive: eager, as before.
-        assert!(f("{{ a | default('x|y') }}"));
-        // Filter blocks are always unverified, whatever their name.
-        assert!(f("{% filter get(0) %}x{% endfilter %}"));
-        assert!(f("{%- filter default %}x{% endfilter %}"));
-        assert!(f("{%filter upper%}x{%endfilter%}"));
-        assert!(f("{% set x = a | upper %}{{ x }}"));
-        // Allowlisted only.
-        assert!(!f("{{ a.keys }}"));
-        assert!(!f("{{ a | default('x') }}"));
-        assert!(!f("{{ a|default({}) | abs | round(2) }}"));
-        assert!(!f("{{ a | lines }}"));
-        assert!(!f("{% if a %}{{ a | default(1) }}{% endif %}"));
-        assert!(!f("{% for x in a %}{{ x }}{% endfor %}"));
-        assert!(!f("{% set filtered = a %}{{ filtered }}"));
-    }
-
-    /// The flat binding shape with the locator one level below the root
-    /// (`{status, data: {_ref, _uri}}`, worker_command.rs "data._ref must be
-    /// found").
-    fn nested_ctx() -> HashMap<String, serde_json::Value> {
-        let mut c = HashMap::new();
-        c.insert(
-            "search".to_string(),
-            json!({
-                "status": "success",
-                "data": {
-                    "_ref": "noetl://execution/1/result/search/9",
-                    "_uri": "noetl://default/default/results/1/search/0/0/1"
-                }
-            }),
-        );
-        c.insert("steps".to_string(), steps_search_reference());
-        c
-    }
-
-    #[test]
-    fn locator_below_the_root_is_recognised() {
-        let c = nested_ctx();
-        let r = TemplateRenderer::new();
-        let d = |s: &str| r.template_defers_keychain_or_reference(s, &c);
-        assert!(d("{{ search.data.offers | default({}) }}"));
-        assert!(d("{{ search.data }}"));
-        // The landed value carries a shallow locator.
-        assert!(d("{{ search }}"));
-        assert!(!d("{{ search.status }}"));
-        assert!(!d("{{ search.data._ref }}"));
-        assert!(!d("{{ search.missing | default(1) }}"));
-        // Aliases stay eager.
-        let mut with_ctx = c.clone();
-        with_ctx.insert("ctx".to_string(), json!({"search": c["search"].clone()}));
-        assert!(!r.template_defers_keychain_or_reference(
-            "{{ ctx.search.data.offers | default({}) }}",
-            &with_ctx
-        ));
-        let out = r
-            .render_value_deferring_keychain_and_references(
-                &json!({"o": "{{ search.data.offers | default({}) }}", "s": "{{ search.status }}"}),
-                &c,
-            )
-            .unwrap();
-        assert_eq!(out["o"], json!("{{ search.data.offers | default({}) }}"));
-        assert_eq!(out["s"], json!("success"));
-    }
-
-    #[test]
-    fn has_within_is_bounded() {
-        let r = "noetl://execution/1/result/s/9";
-        let f = |v: serde_json::Value, d: usize| has_within(&v, d, &is_reference_container);
-        assert!(f(json!({ "_ref": r }), 0));
-        assert!(f(json!({"a": {"b": {"_ref": r}}}), 8));
-        assert!(f(json!({"a": [{"b": {"_uri": r}}]}), 8));
-        assert!(!f(json!({"a": {"b": {"_ref": r}}}), 1));
-        assert!(f(json!({"a": {"b": {"_ref": r}}}), 2));
-        assert!(!f(json!({"a": {"b": {"_ref": "abc"}}}), 8));
-        // Deeper than 8 levels: not found.
-        let mut deep = json!({ "_ref": r });
-        for _ in 0..9 {
-            deep = json!({ "x": deep });
-        }
-        assert!(!f(deep, LOCATOR_SEARCH_DEPTH));
-    }
-
-    /// `worker_reference_locators` follows the worker's `reference_locators`.
-    #[test]
-    fn worker_reference_locators_mirrors_the_worker() {
-        let loc = |legacy: &str, canonical: Option<&str>, block: bool| WorkerLocator {
-            legacy: legacy.to_string(),
-            canonical: canonical.map(str::to_string),
-            reference_block: block,
-        };
-        // Shape 1 with `uri`.
-        assert_eq!(
-            worker_reference_locators(
-                &json!({"context": {"result": {"reference": {"ref": "L", "uri": "C"}}}})
-            ),
-            Some(loc("L", Some("C"), true))
-        );
-        // Shape 1 without `uri`: the accessor's `_uri` fills in.
-        assert_eq!(
-            worker_reference_locators(&json!({"reference": {"ref": "L"},
-                "context": {"data": {"_ref": "L", "_uri": "C"}}})),
-            Some(loc("L", Some("C"), true))
-        );
-        // Shape 2: the first `_ref` at any depth <= 8, with its `_uri`.
-        assert_eq!(
-            worker_reference_locators(
-                &json!({"context": {"result": {"context": {"data": {"_ref": "L"}}}}})
-            ),
-            Some(loc("L", None, false))
-        );
-        // `/context/result/reference` without `ref` hides `/reference`, as on
-        // the worker; with no `_ref` anywhere there is no candidate.
-        assert_eq!(
-            worker_reference_locators(&json!({"context": {"result": {"reference": {}}},
-                "reference": {"ref": "L"}})),
-            None
-        );
-        assert_eq!(worker_reference_locators(&json!({"status": "ok"})), None);
-    }
-
-    /// Context with `doc` holding a `noetl://` locator and `steps` built by
-    /// `steps` (or no `steps` map at all).
-    fn doc_ctx(steps: Option<serde_json::Value>) -> HashMap<String, serde_json::Value> {
-        let mut c = HashMap::new();
-        c.insert(
-            "doc".to_string(),
-            json!({
-                "_ref": "noetl://execution/1/result/doc/3",
-                "_uri": "noetl://default/default/results/1/doc/0/0/3",
-                "data": {"rows": [{"id": 1}], "deep": {"x": {
-                    "_ref": "noetl://execution/1/result/doc/3"
-                }}}
-            }),
-        );
-        if let Some(s) = steps {
-            c.insert("steps".to_string(), s);
-        }
-        c
-    }
-
-    /// Templates read under `doc`; none may defer without a hydratable,
-    /// matching `steps.doc`.
-    const DOC_TEMPLATES: [&str; 6] = [
-        "{{ doc.missing | default('123') }}",
-        "x-{{ doc.missing | default('1') }}",
-        "{{ doc }}",
-        "{{ doc['data'] }}",
-        "{{ doc.data.rows }}",
-        "{{ doc.data.deep.x.y | default('[1]') }}",
-    ];
-
-    fn assert_doc_renders_like_keychain_renderer(c: &HashMap<String, serde_json::Value>) {
-        let v = json!({
-            "a": DOC_TEMPLATES[0], "b": DOC_TEMPLATES[1], "c": DOC_TEMPLATES[2],
-            "d": DOC_TEMPLATES[3], "e": DOC_TEMPLATES[4], "f": DOC_TEMPLATES[5]
-        });
-        for r in [
-            TemplateRenderer::new(),
-            TemplateRenderer::with_strict_types(true),
-        ] {
-            for t in DOC_TEMPLATES {
-                assert!(!r.template_defers_keychain_or_reference(t, c), "{t}");
-            }
-            let out = r
-                .render_value_deferring_keychain_and_references(&v, c)
-                .unwrap();
-            assert_eq!(out, r.render_value_deferring_keychain(&v, c).unwrap());
-            // Typed by the server renderer, as on main: a number, not "123".
-            assert_eq!(out["a"], json!(123));
-        }
-    }
-
-    /// A root holding a `noetl://` locator but with no `steps.<root>` the
-    /// worker could hydrate (no `steps` map, no entry, an entry without a
-    /// reference) renders exactly like the keychain-only renderer.
-    #[test]
-    fn root_without_hydratable_step_renders_like_keychain_renderer() {
-        assert_doc_renders_like_keychain_renderer(&doc_ctx(None));
-        assert_doc_renders_like_keychain_renderer(&doc_ctx(Some(json!({}))));
-        assert_doc_renders_like_keychain_renderer(&doc_ctx(Some(json!({
-            "doc": {"context": {"result": {"status": "ok"}}}
-        }))));
-        // `steps` that is not a map.
-        assert_doc_renders_like_keychain_renderer(&doc_ctx(Some(json!([1]))));
-    }
-
-    /// A `steps.<root>` whose candidate does not match the root's locator
-    /// would hydrate a different payload: eager, like the keychain renderer.
-    #[test]
-    fn mismatched_steps_candidate_renders_like_keychain_renderer() {
-        // Different legacy ref (Shape 1).
-        assert_doc_renders_like_keychain_renderer(&doc_ctx(Some(json!({
-            "doc": {"context": {"result": {"reference": {
-                "ref": "noetl://execution/1/result/other/8"
-            }}}}
-        }))));
-        // Same legacy ref, contradicting canonical URI.
-        assert_doc_renders_like_keychain_renderer(&doc_ctx(Some(json!({
-            "doc": {"context": {"result": {"reference": {
-                "ref": "noetl://execution/1/result/doc/3",
-                "uri": "noetl://default/default/results/1/other/0/0/8"
-            }}}}
-        }))));
-        // Only the canonical URI matches: the legacy fetch key differs.
-        assert_doc_renders_like_keychain_renderer(&doc_ctx(Some(json!({
-            "doc": {"context": {"result": {"reference": {
-                "ref": "noetl://execution/1/result/other/8",
-                "uri": "noetl://default/default/results/1/doc/0/0/3"
-            }}}}
-        }))));
-        // Shape 2 candidate pointing at another result.
-        assert_doc_renders_like_keychain_renderer(&doc_ctx(Some(json!({
-            "doc": {"context": {"result": {"context": {"data": {
-                "_ref": "noetl://execution/1/result/other/8"
-            }}}}}
-        }))));
-        // Matching candidate: the same templates now defer (control).
-        let c = doc_ctx(Some(json!({
-            "doc": {"context": {"result": {"reference": {
-                "ref": "noetl://execution/1/result/doc/3",
-                "uri": "noetl://default/default/results/1/doc/0/0/3"
-            }}}}
-        })));
-        let r = TemplateRenderer::new();
-        for t in DOC_TEMPLATES {
-            assert!(r.template_defers_keychain_or_reference(t, &c), "{t}");
-        }
-    }
-
-    /// Canonical-only accessors (the raw `NOETL_RESULT_MINT_AUTHORITATIVE`
-    /// worker shape: flat `_ref` and `_uri` are both the canonical URI while
-    /// `reference.ref` stays legacy) match a candidate that knows that
-    /// canonical URI, from `reference.uri` or, without it, from the entry's
-    /// `_uri`. Without any canonical URI on the candidate, or with a locator
-    /// equal to neither the legacy ref nor the canonical URI, they stay eager.
-    #[test]
-    fn canonical_only_accessors_match_the_candidate_canonical_uri() {
-        const L: &str = "noetl://execution/1/result/search/9";
-        const C: &str = "noetl://default/default/results/1/search/0/0/1";
-        const T: &str = "{{ search.offers | default({}) }}";
-        let ctx = |flat: serde_json::Value, steps_search: serde_json::Value| {
-            let mut c = HashMap::new();
-            c.insert("search".to_string(), flat);
-            c.insert("steps".to_string(), json!({ "search": steps_search }));
-            c
-        };
-        let canonical_flat = json!({"status": "success", "_ref": C, "_uri": C,
-            "data": {"_ref": C, "_uri": C}});
-        let r = TemplateRenderer::new();
-        // `reference.uri` = C.
-        let c = ctx(
-            canonical_flat.clone(),
-            json!({"context": {"result": {"reference": {"ref": L, "uri": C}}}}),
-        );
-        assert!(!own_reference_containers(&c, "search").is_empty());
-        assert!(r.template_defers_keychain_or_reference(T, &c));
-        // `reference` without `uri`: the worker's #343 fallthrough takes C
-        // from the entry's `_uri`.
-        let c = ctx(
-            canonical_flat.clone(),
-            json!({"context": {"result": {
-                "reference": {"ref": L},
-                "context": {"data": {"_ref": C, "_uri": C}}
-            }}}),
-        );
-        assert_eq!(
-            worker_reference_locators(&c["steps"]["search"]).and_then(|l| l.canonical),
-            Some(C.to_string())
-        );
-        assert!(r.template_defers_keychain_or_reference(T, &c));
-        // No canonical URI known to the candidate: C cannot be tied to L.
-        let c = ctx(
-            canonical_flat.clone(),
-            json!({"context": {"result": {"reference": {"ref": L}}}}),
-        );
-        assert!(own_reference_containers(&c, "search").is_empty());
-        assert!(!r.template_defers_keychain_or_reference(T, &c));
-        // A locator equal to neither L nor C contradicts the candidate.
-        for flat in [
-            json!({"_ref": C, "_uri": "noetl://default/default/results/1/other/0/0/8"}),
-            json!({"_ref": "noetl://execution/1/result/other/8", "_uri": C}),
-            json!({"_ref": "noetl://execution/1/result/other/8"}),
-        ] {
-            let c = ctx(
-                flat.clone(),
-                json!({"context": {"result": {"reference": {"ref": L, "uri": C}}}}),
-            );
-            assert!(own_reference_containers(&c, "search").is_empty(), "{flat}");
-            assert!(!r.template_defers_keychain_or_reference(T, &c), "{flat}");
-        }
-    }
-
-    /// Fast path: a root with no top-level container (root / `root.data`) and
-    /// a `steps` entry without a `reference` block returns empty, also when
-    /// the entry deep-holds a Shape 2 `_ref` (it could only qualify through
-    /// the top level).
-    #[test]
-    fn inline_root_without_top_container_or_reference_block_is_empty() {
-        let mut c = HashMap::new();
-        c.insert(
-            "prev".to_string(),
-            json!({"status": "ok", "data": {"rows": [{"id": 1}], "x": {"y": 2}}}),
-        );
-        c.insert(
-            "steps".to_string(),
-            json!({"prev": {"context": {"result": {"context": {"data": {
-                "rows": [{"id": 1}], "x": {"y": 2}
-            }}}}}}),
-        );
-        assert!(own_reference_containers(&c, "prev").is_empty());
-        let mut deep = c.clone();
-        deep.insert(
-            "steps".to_string(),
-            json!({"prev": {"context": {"result": {"context": {"data": {"x": {
-                "_ref": "noetl://execution/1/result/prev/2"
-            }}}}}}}),
-        );
-        assert!(worker_reference_locators(&deep["steps"]["prev"]).is_some());
-        assert!(own_reference_containers(&deep, "prev").is_empty());
-        assert!(!TemplateRenderer::new()
-            .template_defers_keychain_or_reference("{{ prev.missing | default(1) }}", &deep));
-    }
-
-    /// A child locator EMBEDDED in an inline (complete) step result is not the
-    /// step's own result: with no `reference` block on `steps.fan` (its Shape 2
-    /// candidate IS that child ref), everything renders eagerly, exactly like
-    /// the keychain-only renderer, in default and strict mode.
-    #[test]
-    fn embedded_child_locator_renders_like_keychain_renderer() {
-        let child = json!({
-            "_ref": "noetl://execution/7/result/child/1",
-            "_uri": "noetl://default/default/results/7/child/0/0/1"
-        });
-        let mut c = HashMap::new();
-        c.insert(
-            "fan".to_string(),
-            json!({"data": {"count": 3, "report": child.clone()}}),
-        );
-        c.insert(
-            "steps".to_string(),
-            json!({"fan": {"context": {"result": {"context": {"data": {
-                "count": 3, "report": child
-            }}}}}}),
-        );
-        assert!(worker_reference_locators(&c["steps"]["fan"]).is_some());
-        assert!(own_reference_containers(&c, "fan").is_empty());
-        let v = json!({
-            "b": "{{ fan.data }}",
-            "m": "{{ fan.data.count }}/{{ fan.data.report.title | default('') }}",
-            "f": "{{ fan }}",
-            "r": "{{ fan.data.report }}"
-        });
-        for r in [
-            TemplateRenderer::new(),
-            TemplateRenderer::with_strict_types(true),
-        ] {
-            for t in v.as_object().unwrap().values() {
-                assert!(
-                    !r.template_defers_keychain_or_reference(t.as_str().unwrap(), &c),
-                    "{t}"
-                );
-            }
-            let out = r
-                .render_value_deferring_keychain_and_references(&v, &c)
-                .unwrap();
-            assert_eq!(out, r.render_value_deferring_keychain(&v, &c).unwrap());
-            assert_eq!(out["m"], json!("3/"));
-            assert_eq!(out["b"]["count"], json!(3));
-        }
-    }
-
-    /// The bare root and bracket chains (reported as the bare root) defer for
-    /// an own locator two levels down; without a hydratable `steps.search`
-    /// they stay eager.
-    #[test]
-    fn bare_root_and_brackets_find_deep_own_locator() {
-        let mut c = HashMap::new();
-        c.insert(
-            "search".to_string(),
-            json!({
-                "status": "success",
-                "data": {"offers": {
-                    "_ref": "noetl://execution/1/result/search/9",
-                    "_uri": "noetl://default/default/results/1/search/0/0/1"
-                }}
-            }),
-        );
-        let templates = [
-            "{{ search }}",
-            "{{ search['data'] }}",
-            "{{ search['data']['offers'] }}",
-            "{{ search['data']['offers']['x'] | default({}) }}",
-        ];
-        for r in [
-            TemplateRenderer::new(),
-            TemplateRenderer::with_strict_types(true),
-        ] {
-            // No `steps`: eager, like the keychain renderer.
-            for t in templates {
-                assert!(!r.template_defers_keychain_or_reference(t, &c), "{t}");
-                let v = json!({ "v": t });
-                assert_eq!(
-                    r.render_value_deferring_keychain_and_references(&v, &c)
-                        .unwrap(),
-                    r.render_value_deferring_keychain(&v, &c).unwrap()
-                );
-            }
-            let mut with_steps = c.clone();
-            with_steps.insert("steps".to_string(), steps_search_reference());
-            for t in templates {
-                assert!(
-                    r.template_defers_keychain_or_reference(t, &with_steps),
-                    "{t}"
-                );
-                let v = json!({ "v": t });
-                assert_eq!(
-                    r.render_value_deferring_keychain_and_references(&v, &with_steps)
-                        .unwrap(),
-                    v
-                );
-            }
-            // `status` still renders eagerly.
-            assert!(!r.template_defers_keychain_or_reference("{{ search.status }}", &with_steps));
-        }
-    }
-
-    /// A CMS-style object with a non-`noetl://` `_ref` is not a reference
-    /// container: its paths render eagerly, exactly as before #595.
-    #[test]
-    fn cms_reference_object_renders_eagerly() {
-        let mut c = HashMap::new();
-        c.insert(
-            "doc".to_string(),
-            json!({"_type": "reference", "_ref": "abc", "items": [1, 2]}),
-        );
-        let v = json!({
-            "m": "{{ doc.missing | default({}) }}",
-            "i": "{{ doc.items }}",
-            "d": "{{ doc }}"
-        });
-        for r in [
-            TemplateRenderer::new(),
-            TemplateRenderer::with_strict_types(true),
-        ] {
-            assert!(!r.template_defers_keychain_or_reference("{{ doc.missing }}", &c));
-            let out = r
-                .render_value_deferring_keychain_and_references(&v, &c)
-                .unwrap();
-            assert_eq!(out, r.render_value_deferring_keychain(&v, &c).unwrap());
-            assert_eq!(out["m"], json!({}));
-        }
-    }
-
-    /// Non-deferred leaves render exactly like `render_value_deferring_keychain`,
-    /// in default and strict mode.
-    #[test]
-    fn non_deferred_leaves_match_keychain_renderer() {
-        let v = json!({"n": "{{ plain.a }}", "z": "02134", "m": "id-{{ plain.a }}", "s": "{{ search.status }}"});
-        for r in [
-            TemplateRenderer::new(),
-            TemplateRenderer::with_strict_types(true),
-        ] {
-            let c = ctx();
-            assert_eq!(
-                r.render_value_deferring_keychain_and_references(&v, &c)
-                    .unwrap(),
-                r.render_value_deferring_keychain(&v, &c).unwrap()
-            );
-        }
     }
 }

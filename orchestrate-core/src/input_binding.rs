@@ -46,8 +46,9 @@ use crate::playbook::Step;
 /// Roots injected into the render context at execution time (per loop iteration,
 /// per pipeline tool item, or as a tool-result namespace) rather than carried in
 /// the base dispatch context. Referencing one of these does **not** require
-/// keeping a base-context key.
-const INJECTED_ROOTS: &[&str] = &[
+/// keeping a base-context key. Also never reference-deferred
+/// (`template::reference_deferrable`, noetl/server#595).
+pub(crate) const INJECTED_ROOTS: &[&str] = &[
     "iter",
     "item",
     "loop",
@@ -134,43 +135,7 @@ pub fn project_context(
             out.insert(k.clone(), v.clone());
         }
     }
-    retain_reference_locators(&mut out, full);
     Some(out)
-}
-
-/// noetl/server#595: a retained root whose value holds its OWN externalised
-/// result locator ([`crate::template::own_reference_containers`], the same
-/// gate the renderer's reference deferral uses: `steps.<root>` carries a
-/// reference the worker can fetch, its locator matches, and the container is
-/// the root, `root.data` or within the summary of a wholly externalised
-/// result) can be hydrated by the worker only through its `steps.<root>`
-/// entry, so keep that entry too: a `steps` map with only those entries,
-/// merged into any `steps` already retained (existing entries win). A locator
-/// merely embedded in an inline result (a child ref) does not qualify. No-op
-/// when no retained root qualifies.
-fn retain_reference_locators(out: &mut HashMap<String, Value>, full: &HashMap<String, Value>) {
-    let Some(Value::Object(full_steps)) = full.get("steps") else {
-        return;
-    };
-    let mut roots: Vec<String> = out
-        .keys()
-        .filter(|k| {
-            k.as_str() != "steps" && !crate::template::own_reference_containers(full, k).is_empty()
-        })
-        .cloned()
-        .collect();
-    roots.sort();
-    for root in roots {
-        let Some(entry) = full_steps.get(&root) else {
-            continue;
-        };
-        let steps = out
-            .entry("steps".to_string())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if let Value::Object(m) = steps {
-            m.entry(root).or_insert_with(|| entry.clone());
-        }
-    }
 }
 
 /// Map one (possibly dotted) undeclared-variable path to the base context key it

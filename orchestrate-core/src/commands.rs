@@ -152,7 +152,12 @@ impl CommandBuilder {
         // {{ ctx.foo }} and {{ workload.foo }} templates resolve correctly.
         // NOTE: server-side rendering always runs against the FULL context — the
         // narrowing below only trims the *persisted* context the worker receives.
-        let tool_command = self.build_tool_from_definition(&step.tool, &render_ctx, false)?;
+        // noetl/server#595: reference deferral only for a plain step without
+        // atomic-item context (whose projected context could drop the
+        // `steps.<root>` entry the worker hydrates through).
+        let defer_references = !self.atomic_item_context;
+        let tool_command =
+            self.build_tool_from_definition(&step.tool, &render_ctx, defer_references)?;
 
         // Atomic-working-item context (RFC noetl/ai-meta#115 Phase 5 / tenet 6):
         // when enabled, hand the worker only the minimal slice of base-context
@@ -226,7 +231,8 @@ impl CommandBuilder {
             .or_insert_with(|| ctx_value);
 
         // Build tool command from definition with iterator context (plus shims)
-        let mut tool_command = self.build_tool_from_definition(&step.tool, &render_ctx, true)?;
+        // Iterations never reference-defer (noetl/server#595): rendered as before.
+        let mut tool_command = self.build_tool_from_definition(&step.tool, &render_ctx, false)?;
 
         // Phase D R3b-2: also inject the iteration variables into
         // the tool's `args` map.  The worker's Python tool exposes
@@ -347,16 +353,17 @@ impl CommandBuilder {
     }
 
     /// Build a tool command from a tool definition (single or pipeline).
-    /// `for_iteration`: built by [`Self::build_iteration_command`], which
-    /// injects the iteration variables into `args` afterwards.
+    /// `defer_references`: see [`Self::build_tool_command`].
     fn build_tool_from_definition(
         &self,
         tool: &ToolDefinition,
         context: &HashMap<String, serde_json::Value>,
-        for_iteration: bool,
+        defer_references: bool,
     ) -> CoreResult<ToolCommand> {
         match tool {
-            ToolDefinition::Single(spec) => self.build_tool_command(spec, context, for_iteration),
+            ToolDefinition::Single(spec) => {
+                self.build_tool_command(spec, context, defer_references)
+            }
             ToolDefinition::Pipeline(tasks) => {
                 // For pipelines, create a task_sequence tool command.
                 // Render server-resolvable templates (credential
@@ -381,13 +388,14 @@ impl CommandBuilder {
         }
     }
 
-    /// Build a tool command from a single tool spec. `for_iteration`: see
-    /// [`Self::build_tool_from_definition`].
+    /// Build a tool command from a single tool spec. `defer_references`
+    /// enables the noetl/server#595 reference deferral (plain, non-atomic,
+    /// non-iteration commands only).
     fn build_tool_command(
         &self,
         tool: &ToolSpec,
         context: &HashMap<String, serde_json::Value>,
-        for_iteration: bool,
+        defer_references: bool,
     ) -> CoreResult<ToolCommand> {
         // Get kind as string
         let kind = tool.kind.to_string();
@@ -401,50 +409,20 @@ impl CommandBuilder {
         // user-worker dispatch time instead of being rendered into — and
         // persisted on — this command (noetl/ai-meta#151).
         //
-        // Templates that read a path missing (or landing on a summary stub)
-        // under an externalised result reference (a `noetl://` `_ref`/`_uri`
-        // locator that is the step's own result and that the worker can
-        // hydrate through a matching `steps.<root>` entry) are deferred too
-        // (noetl/server#595): the server only holds the bounded
-        // reference summary, so `{{ search.offers | default({}) }}` would
-        // collapse to `{}`. Left verbatim, the worker's
-        // `resolve_context_references` hydrates the referenced steps named in
-        // the template text of `command.input`, and the noetl-tools tools then
-        // render `config.config` against the hydrated ctx (http.rs:467,
-        // python.rs:825, playbook.rs:137, ...). Every other template renders
-        // exactly as before.
+        // noetl/server#595: for the kinds in `kind_defers_reference_paths`,
+        // a leaf that is exactly `{{ step.path }}` (optionally
+        // `| default({})` / `| default([])`) reading a payload the server only
+        // holds as a reference summary is deferred too
+        // (`template::reference_deferrable`), so the worker hydrates the step
+        // and renders the real value instead of `{}`. `ENVELOPE_KEYS` (read
+        // before any tool render; `timeout` is typed), a templated top-level
+        // key and every object key keep keychain-only rendering.
         //
-        // Reference deferral applies only to the kinds in
-        // `kind_defers_reference_paths`: tools whose noetl-tools `execute`
-        // renders the WHOLE `config.config` first (`parse_config` ->
-        // `render_value`) and that the worker does not inspect before that
-        // render. Every other kind (wasm: no template pass at all; mcp /
-        // agent: catalog `server` and `tools` read pre-render; task_sequence,
-        // rhai, container, transfer, nats, ...) keeps keychain-only deferral,
-        // i.e. eager rendering exactly as before.
-        //
-        // Within an allowlisted kind it applies only to tool-specific fields.
-        // `ENVELOPE_KEYS` are read before any tool rendering: `kind`,
-        // `timeout`, `retry`, `auth` are typed `ToolConfig` fields
-        // (registry.rs; a deferred `timeout: Option<u64>` would fail), the
-        // worker takes `on_provider_error` out and reads `sink` (a bool) off
-        // the unrendered config (worker_command.rs). They keep keychain-only
-        // deferral. So does a top-level entry whose KEY is a template: its
-        // rendered name is unknown until rendered (it may become `timeout`).
-        // Object keys are never reference-deferred (the tools engine never
-        // renders keys).
-        //
-        // Known limits (see `render_value_deferring_keychain_and_references`):
-        // `{{ ctx.search.offers }}` / `workload.` / `steps.` aliases still
-        // render eagerly (the worker's `accessor_paths` ignores `.`-prefixed
-        // names: follow-up); templates applying any filter without verified
-        // worker parity (`REFERENCE_PARITY_FILTERS`), or a `{% filter %}`
-        // block, render eagerly; a deferred string is typed by the noetl-tools
-        // engine on the worker, not by `render_leaf` / `strict_types`; only an
-        // object whose `_ref`/`_uri` is a `noetl://` string counts as a
-        // reference container. In an iteration command a whole-string `args`
-        // renders eagerly so loop variables can still be injected into it.
-        // End to end this needs the worker fixes (`path_satisfiable` using
+        // Known limits (render as before): atomic-item-context and iteration
+        // commands, other kinds (incl. `playbook`), `ctx.`/`workload.`/
+        // `steps.` aliases, other filters, mixed strings, brackets, `{% %}`,
+        // a bare root, and server-side `set:` / `when:` / loop `in:`. End to
+        // end this needs the worker fixes (`path_satisfiable` using
         // `object_has_locator`; keep the sole task label after hydration).
         const ENVELOPE_KEYS: [&str; 6] = [
             "kind",
@@ -455,26 +433,14 @@ impl CommandBuilder {
             "on_provider_error",
         ];
         let config = match config_value {
-            // `ToolCall::config` is a map, so an allowlisted kind always lands
-            // here; the arm below is the non-allowlisted path.
-            Some(serde_json::Value::Object(map)) if kind_defers_reference_paths(&tool.kind) => {
+            Some(serde_json::Value::Object(map))
+                if defer_references && kind_defers_reference_paths(&tool.kind) =>
+            {
                 let mut out = serde_json::Map::new();
                 for (k, v) in map {
-                    // Render each entry as a one-key object so its key goes
-                    // through the same (keychain-only) key handling as before.
-                    // In an ITERATION command a whole-string `args` (or its
-                    // serde alias `input`, should it reach the config) stays
-                    // eager too: `build_iteration_command` injects `item` /
-                    // `_index` / `_total` only into an `args` OBJECT, so a
-                    // deferred `args: "{{ search }}"` would lose them (R3b-2).
-                    // A plain step has no injection, so its whole-string
-                    // `args` stays deferrable, as do leaves inside an `args`
-                    // object.
-                    let whole_string_args =
-                        for_iteration && matches!(k.as_str(), "args" | "input") && v.is_string();
                     let keychain_only = ENVELOPE_KEYS.contains(&k.as_str())
-                        || whole_string_args
                         || crate::template::contains_template_syntax(&k);
+                    // A one-key object, so the key is rendered exactly as before.
                     let entry = serde_json::Value::Object(std::iter::once((k, v)).collect());
                     let rendered = if keychain_only {
                         self.renderer
@@ -701,23 +667,17 @@ fn render_pipeline_config(
 }
 
 /// Tool kinds whose single-tool config may carry reference-deferred templates
-/// (noetl/server#595). Verified against noetl-tools 6.4.2 and the worker's
-/// dispatch path: each of these tools' `execute` starts with `parse_config`,
-/// which renders the whole `config.config` (`render_value`) before reading any
-/// field (`ducklake` delegates to `duckdb`), and the worker reads nothing from
-/// their config before that render except the `ENVELOPE_KEYS` fields kept
-/// eager in `build_tool_command`. Any other kind keeps keychain-only
-/// deferral (eager rendering as before).
-///
-/// Conservative scope: rhai, container, transfer, nats, artifact, noop and
-/// subscription can be added in a follow-up once each is verified the same way.
+/// (noetl/server#595): their noetl-tools `execute` renders the whole
+/// `config.config` (`parse_config` -> `render_value`) before reading any
+/// field, and the worker reads nothing else from it first except the
+/// `ENVELOPE_KEYS`. `playbook` is excluded: a deferred, hydrated payload would
+/// flow into a child workload unverified. Every other kind renders as before.
 fn kind_defers_reference_paths(kind: &crate::playbook::ToolKind) -> bool {
     use crate::playbook::ToolKind;
     matches!(
         kind,
         ToolKind::Http
             | ToolKind::Python
-            | ToolKind::Playbook
             | ToolKind::Postgres
             | ToolKind::Duckdb
             | ToolKind::Ducklake
@@ -1375,866 +1335,480 @@ mod tests {
         );
     }
 
-    // ---- reference-backed template deferral (noetl/server#595) ----
+    /// noetl/server#595: reference-backed template deferral.
+    mod reference_deferral {
+        use super::*;
+        use serde_json::{json, Value};
 
-    const DEFERRED_PAYLOAD: &str = "{{ search.offers | default({}) }}";
+        const L: &str = "noetl://execution/1/result/search/9";
+        const C: &str = "noetl://default/default/results/1/search/0/0/1";
+        const PAYLOAD: &str = "{{ search.offers | default({}) }}";
 
-    /// Context with `search` as the bounded reference summary the server holds
-    /// for an externalised LIST-STEP (task_sequence, single `offers` label)
-    /// result. It stands for a >300KB child result (e.g. 1.3MB) that the
-    /// worker's 100KB inline budget pushed into the result tier: only `status`,
-    /// a summarised `data` and the locators are here, not `offers` itself.
-    fn reference_summary_context() -> HashMap<String, serde_json::Value> {
-        let mut context = HashMap::new();
-        context.insert(
-            "search".to_string(),
-            serde_json::json!({
-                "status": "success",
-                "data": {"offers": {"content": {"_len": 300000}}},
-                "_ref": "noetl://execution/1/result/search/9",
-                "_store": "db",
-                "_uri": "noetl://default/default/results/1/search/0/0/1"
-            }),
-        );
-        context.insert(
-            "steps".to_string(),
-            serde_json::json!({
-                "search": {"context": {"result": {"reference": {
-                    "ref": "noetl://execution/1/result/search/9"
-                }}}}
-            }),
-        );
-        context
-    }
+        type Ctx = HashMap<String, Value>;
 
-    fn step_with_args(kind: ToolKind, url: &str, args: serde_json::Value) -> Step {
-        let mut step = make_http_step_with_url(url);
-        if let ToolDefinition::Single(spec) = &mut step.tool {
-            spec.kind = kind;
-            spec.args = Some(args);
-        }
-        step
-    }
-
-    fn built_config(
-        step: &Step,
-        context: &HashMap<String, serde_json::Value>,
-    ) -> serde_json::Value {
-        CommandBuilder::new()
-            .build_command(1, 2, 3, 4, step, context, None)
-            .unwrap()
-            .tool
-            .config
-            .expect("tool config present")
-    }
-
-    /// (a) A path missing under a reference summary is deferred verbatim, so
-    /// the worker hydrates `search` and renders the real `offers` (on main
-    /// this rendered `{}`).
-    #[test]
-    fn single_tool_defers_path_missing_under_reference_summary() {
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/offers",
-            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-        );
-        let cfg = built_config(&step, &reference_summary_context());
-        assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
-        assert_eq!(cfg["url"], serde_json::json!("https://x/offers"));
-    }
-
-    /// (b) Paths that resolve on the reference summary still render eagerly.
-    #[test]
-    fn single_tool_renders_resolvable_reference_paths_eagerly() {
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/{{ search._uri }}",
-            serde_json::json!({"r": "{{ search._ref }}", "s": "{{ search.status }}"}),
-        );
-        let cfg = built_config(&step, &reference_summary_context());
-        assert_eq!(
-            cfg["args"]["r"],
-            serde_json::json!("noetl://execution/1/result/search/9")
-        );
-        assert_eq!(cfg["args"]["s"], serde_json::json!("success"));
-        assert_eq!(
-            cfg["url"],
-            serde_json::json!("https://x/noetl://default/default/results/1/search/0/0/1")
-        );
-    }
-
-    /// (c) Unresolved paths under a non-reference root (or no root at all)
-    /// keep today's eager rendering.
-    #[test]
-    fn single_tool_non_reference_unresolved_renders_as_before() {
-        let mut context = reference_summary_context();
-        context.insert("plain".to_string(), serde_json::json!({"a": 1}));
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({
-                "fb": "{{ nothere.x | default('fallback') }}",
-                "obj": "{{ plain.missing | default({}) }}"
-            }),
-        );
-        let cfg = built_config(&step, &context);
-        assert_eq!(cfg["args"]["fb"], serde_json::json!("fallback"));
-        assert_eq!(cfg["args"]["obj"], serde_json::json!({}));
-    }
-
-    /// (d) `keychain.*` is still deferred, also next to a reference path, and
-    /// a keychain value present in the render context never leaks into the
-    /// command.
-    #[test]
-    fn single_tool_keychain_still_deferred_with_reference_paths() {
-        let only_keychain = "Bearer {{ keychain.api.token }}";
-        let mixed = "{{ keychain.api.token }}:{{ search.offers }}";
-        let mut context = reference_summary_context();
-        context.insert(
-            "keychain".to_string(),
-            serde_json::json!({"api": {"token": "s3cr3t"}}),
-        );
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"auth": only_keychain, "mixed": mixed}),
-        );
-        let command = CommandBuilder::new()
-            .build_command(1, 2, 3, 4, &step, &context, None)
-            .unwrap();
-        let cfg = command.tool.config.as_ref().expect("tool config present");
-        assert_eq!(cfg["args"]["auth"], serde_json::json!(only_keychain));
-        assert_eq!(cfg["args"]["mixed"], serde_json::json!(mixed));
-        let tool_json = serde_json::to_string(&command.tool).unwrap();
-        assert!(!tool_json.contains("s3cr3t"), "secret leaked: {tool_json}");
-    }
-
-    /// Envelope fields noetl-tools deserialises before tool rendering keep
-    /// eager rendering (keychain-only deferral), even under a reference root.
-    #[test]
-    fn single_tool_envelope_fields_stay_eager() {
-        let mut step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-        );
-        let auth = serde_json::json!({"type": "bearer", "token": "{{ keychain.api.token }}"});
-        if let ToolDefinition::Single(spec) = &mut step.tool {
-            spec.auth = Some(auth.clone());
-            spec.extra.insert(
-                "timeout".to_string(),
-                serde_json::json!("{{ search.missing | default(30) }}"),
+        /// `search` as the bounded reference summary the server holds for an
+        /// externalised result: `offers` itself is not on the root.
+        fn summary_ctx() -> Ctx {
+            let mut c = Ctx::new();
+            c.insert(
+                "search".into(),
+                json!({
+                    "status": "success",
+                    "data": {"offers": {"content": {"_len": 300000}}, "rows": [1, 2]},
+                    "_ref": L, "_store": "db", "_uri": C
+                }),
             );
-        }
-        let cfg = built_config(&step, &reference_summary_context());
-        assert_eq!(cfg["timeout"], serde_json::json!(30));
-        assert_eq!(cfg["auth"], auth);
-        // Tool-specific fields are still deferred.
-        assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
-    }
-
-    /// Mixed and exact deferred leaves come back whole through the builder,
-    /// also with strict typing.
-    #[test]
-    fn single_tool_mixed_deferred_string_is_verbatim() {
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({
-                "mixed": "prefix {{ search.offers }}",
-                "exact": "{{ search.offers }}"
-            }),
-        );
-        let context = reference_summary_context();
-        for builder in [
-            CommandBuilder::new(),
-            CommandBuilder::with_options(false, TemplateOptions::default().with_strict_types(true)),
-        ] {
-            let command = builder
-                .build_command(1, 2, 3, 4, &step, &context, None)
-                .unwrap();
-            let args = &command.tool.config.as_ref().unwrap()["args"];
-            assert_eq!(
-                args["mixed"],
-                serde_json::json!("prefix {{ search.offers }}")
+            c.insert(
+                "steps".into(),
+                json!({"search": {"context": {"result": {"reference": {"ref": L, "uri": C}}}}}),
             );
-            assert_eq!(args["exact"], serde_json::json!("{{ search.offers }}"));
+            c
         }
-    }
 
-    /// Pinned current behaviour: the `ctx.` alias is not recognised as a
-    /// reference path and still renders eagerly. The worker's
-    /// `accessor_paths` ignores `.`-prefixed step names, so deferring it would
-    /// fetch nothing (worker follow-up).
-    #[test]
-    fn single_tool_ctx_alias_still_renders_eagerly() {
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": "{{ ctx.search.offers | default({}) }}"}),
-        );
-        let cfg = built_config(&step, &reference_summary_context());
-        assert_eq!(cfg["args"]["payload"], serde_json::json!({}));
-    }
-
-    /// Atomic item context keeps `steps.<root>` for a reference-backed root so
-    /// the worker can hydrate it, and nothing else from `steps`. The renderer
-    /// gates deferral on the FULL context (with `steps`); projection happens
-    /// afterwards, so the payload is still deferred.
-    #[test]
-    fn atomic_item_context_keeps_steps_locator_for_reference_root() {
-        let mut context = reference_summary_context();
-        if let Some(serde_json::Value::Object(steps)) = context.get_mut("steps") {
-            steps.insert("other".to_string(), serde_json::json!({"context": {}}));
+        fn step(kind: ToolKind, args: Value) -> Step {
+            let mut step = make_http_step_with_url("https://x/{{ search.status }}");
+            if let ToolDefinition::Single(spec) = &mut step.tool {
+                spec.kind = kind;
+                spec.args = Some(args);
+            }
+            step
         }
-        context.insert("unrelated".to_string(), serde_json::json!({"x": 1}));
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-        );
-        let command = CommandBuilder::with_atomic_item_context(true)
-            .build_command(1, 2, 3, 4, &step, &context, None)
-            .unwrap();
-        assert_eq!(
-            command.tool.config.as_ref().unwrap()["args"]["payload"],
-            serde_json::json!(DEFERRED_PAYLOAD),
-            "atomic mode must still defer the reference path"
-        );
-        let out = command.context.expect("context present");
-        assert!(out.contains_key("search"));
-        assert!(!out.contains_key("unrelated"));
-        assert_eq!(
-            out["steps"]["search"], context["steps"]["search"],
-            "steps.search locator must be retained"
-        );
-        assert!(out["steps"].get("other").is_none());
-    }
 
-    /// (e) A looped single tool defers the same payload and still gets its
-    /// iteration variables injected into `args`.
-    #[test]
-    fn iteration_command_defers_reference_path_and_injects_args() {
-        let step = step_with_args(
-            ToolKind::Python,
-            "https://x/",
-            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-        );
-        let iterator = IteratorMetadata {
-            parent_execution_id: 100,
-            iterator_step: "loop_step".to_string(),
-            index: 1,
-            total: 3,
-            item: serde_json::json!("it"),
-            item_var: "item".to_string(),
-        };
-        let command = CommandBuilder::new()
-            .build_iteration_command(1, 2, 3, 4, &step, &reference_summary_context(), iterator)
-            .unwrap();
-        let args = &command.tool.config.as_ref().unwrap()["args"];
-        assert_eq!(args["payload"], serde_json::json!(DEFERRED_PAYLOAD));
-        assert_eq!(args["item"], serde_json::json!("it"));
-        assert_eq!(args["_index"], serde_json::json!(1));
-        assert_eq!(args["_total"], serde_json::json!(3));
-    }
+        fn spec(step: &Step) -> &ToolSpec {
+            match &step.tool {
+                ToolDefinition::Single(spec) => spec,
+                _ => unreachable!(),
+            }
+        }
 
-    /// (f) Only allowlisted kinds (the tool renders the whole config first and
-    /// the worker does not inspect it before) get reference deferral. `wasm`
-    /// (no template pass), `mcp` / `agent` (fields read pre-render),
-    /// `task_sequence`, `rhai` and the other kinds keep eager (keychain-only
-    /// deferral) rendering: the payload becomes `{}` as before #595.
-    #[test]
-    fn non_allowlisted_kinds_keep_eager_rendering_of_reference_paths() {
-        let context = reference_summary_context();
-        for kind in [
-            ToolKind::Wasm,
-            ToolKind::Mcp,
-            ToolKind::Agent,
-            ToolKind::TaskSequence,
-            ToolKind::Rhai,
-            ToolKind::Container,
-            ToolKind::Transfer,
-            ToolKind::Nats,
-            ToolKind::Noop,
-        ] {
-            let step = step_with_args(
-                kind.clone(),
-                "https://x/",
-                serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-            );
-            let cfg = built_config(&step, &context);
-            assert_eq!(cfg["args"]["payload"], serde_json::json!({}), "{kind}");
+        fn built_with(b: &CommandBuilder, step: &Step, c: &Ctx) -> String {
+            let r = b.build_command(1, 2, 3, 4, step, c, None);
+            format!("{:?}", r.map(|cmd| cmd.tool.config))
         }
-        for kind in [
-            ToolKind::Http,
-            ToolKind::Python,
-            ToolKind::Playbook,
-            ToolKind::Postgres,
-            ToolKind::Duckdb,
-            ToolKind::Ducklake,
-            ToolKind::Shell,
-            ToolKind::Script,
-            ToolKind::Snowflake,
-        ] {
-            let step = step_with_args(
-                kind.clone(),
-                "https://x/",
-                serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-            );
-            let cfg = built_config(&step, &context);
-            assert_eq!(
-                cfg["args"]["payload"],
-                serde_json::json!(DEFERRED_PAYLOAD),
-                "{kind}"
-            );
-        }
-    }
 
-    /// `sink` and `on_provider_error` are read by the worker off the
-    /// unrendered config, so they render eagerly even under a reference root.
-    #[test]
-    fn worker_pre_render_fields_stay_eager() {
-        let mut step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-        );
-        if let ToolDefinition::Single(spec) = &mut step.tool {
-            spec.extra.insert(
-                "sink".to_string(),
-                serde_json::json!("{{ search.missing | default(true) }}"),
-            );
-            spec.extra.insert(
-                "on_provider_error".to_string(),
-                serde_json::json!("{{ search.policy | default('continue') }}"),
-            );
-        }
-        let cfg = built_config(&step, &reference_summary_context());
-        assert_eq!(cfg["sink"], serde_json::json!(true));
-        assert_eq!(cfg["on_provider_error"], serde_json::json!("continue"));
-        assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
-    }
-
-    /// A templated top-level key renders its whole entry with the
-    /// keychain-only renderer: here the key becomes `timeout`, and its
-    /// reference-backed value must be a number, not a deferred string.
-    #[test]
-    fn templated_top_level_key_renders_eagerly() {
-        let mut context = reference_summary_context();
-        context.insert("field".to_string(), serde_json::json!("timeout"));
-        let mut step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-        );
-        if let ToolDefinition::Single(spec) = &mut step.tool {
-            spec.extra.insert(
-                "{{ field }}".to_string(),
-                serde_json::json!("{{ search.missing | default(30) }}"),
-            );
-        }
-        for builder in [
-            CommandBuilder::new(),
-            CommandBuilder::with_options(false, TemplateOptions::default().with_strict_types(true)),
-        ] {
-            let cfg = builder
-                .build_command(1, 2, 3, 4, &step, &context, None)
+        fn built(step: &Step, c: &Ctx) -> Value {
+            CommandBuilder::new()
+                .build_command(1, 2, 3, 4, step, c, None)
                 .unwrap()
                 .tool
                 .config
-                .unwrap();
-            assert_eq!(cfg["timeout"], serde_json::json!(30));
-            assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
-        }
-    }
-
-    /// Builder-level parity: with no reference roots in the context, a
-    /// templated top-level key and strict typing, the per-key split builds
-    /// exactly what the old whole-config keychain-only render built.
-    #[test]
-    fn build_tool_command_matches_keychain_renderer_without_references() {
-        let mut context = HashMap::new();
-        context.insert(
-            "plain".to_string(),
-            serde_json::json!({"a": 1, "zip": "02134", "name": "x"}),
-        );
-        context.insert("field".to_string(), serde_json::json!("dyn"));
-        let mut step = step_with_args(
-            ToolKind::Http,
-            "https://x/{{ plain.name }}",
-            serde_json::json!({
-                "a": "{{ plain.a }}",
-                "zip": "{{ plain.zip }}",
-                "m": "{{ plain.missing | default({}) }}",
-                "mixed": "id-{{ plain.a }}",
-                "kc": "{{ keychain.api.token }}"
-            }),
-        );
-        if let ToolDefinition::Single(spec) = &mut step.tool {
-            spec.extra.insert(
-                "{{ field }}".to_string(),
-                serde_json::json!("{{ plain.a }}"),
-            );
-            spec.extra
-                .insert("timeout".to_string(), serde_json::json!("{{ plain.a }}"));
-        }
-        let ToolDefinition::Single(spec) = &step.tool else {
-            unreachable!()
-        };
-        for builder in [
-            CommandBuilder::new(),
-            CommandBuilder::with_options(false, TemplateOptions::default().with_strict_types(true)),
-        ] {
-            let built = builder
-                .build_tool_command(spec, &context, false)
                 .unwrap()
-                .config
-                .unwrap();
-            let old = builder
-                .renderer
-                .render_value_deferring_keychain(
-                    &serde_json::to_value(ToolCall::from_spec(spec).config).unwrap(),
-                    &context,
-                )
-                .unwrap();
-            assert_eq!(built, old);
-            assert!(built.get("dyn").is_some());
         }
-    }
 
-    /// A locator one level below the root (`{status, data: {_ref, _uri}}`) is
-    /// recognised: the payload is deferred, `status` renders eagerly, and the
-    /// atomic context keeps the `steps.search` reference entry.
-    #[test]
-    fn single_tool_defers_path_under_nested_locator() {
-        let mut context = HashMap::new();
-        context.insert(
-            "search".to_string(),
-            serde_json::json!({
-                "status": "success",
-                "data": {
-                    "_ref": "noetl://execution/1/result/search/9",
-                    "_uri": "noetl://default/default/results/1/search/0/0/1"
-                }
-            }),
-        );
-        context.insert(
-            "steps".to_string(),
-            serde_json::json!({
-                "search": {"context": {"result": {"reference": {
-                    "ref": "noetl://execution/1/result/search/9"
-                }}}}
-            }),
-        );
-        let payload = "{{ search.data.offers | default({}) }}";
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": payload, "s": "{{ search.status }}"}),
-        );
-        let command = CommandBuilder::with_atomic_item_context(true)
-            .build_command(1, 2, 3, 4, &step, &context, None)
-            .unwrap();
-        let args = &command.tool.config.as_ref().unwrap()["args"];
-        assert_eq!(args["payload"], serde_json::json!(payload));
-        assert_eq!(args["s"], serde_json::json!("success"));
-        let out = command.context.expect("context present");
-        assert_eq!(out["steps"]["search"], context["steps"]["search"]);
-    }
+        /// The config exactly as origin/main renders it: keychain-only
+        /// deferral over the shimmed render context.
+        fn main_value(opts: TemplateOptions, step: &Step, c: &Ctx) -> CoreResult<Value> {
+            let mut rc = c.clone();
+            let shim = serde_json::to_value(c).unwrap();
+            rc.entry("ctx".into()).or_insert_with(|| shim.clone());
+            rc.entry("workload".into()).or_insert_with(|| shim);
+            let cfg = serde_json::to_value(&ToolCall::from_spec(spec(step)).config).unwrap();
+            TemplateRenderer::with_options(opts).render_value_deferring_keychain(&cfg, &rc)
+        }
 
-    /// `steps.<root>` is retained only when the root carries a locator AND the
-    /// steps entry carries a reference the worker can fetch.
-    #[test]
-    fn atomic_item_context_skips_steps_without_reference() {
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": "{{ search.status }}"}),
-        );
-        let builder = CommandBuilder::with_atomic_item_context(true);
+        fn main_config(opts: TemplateOptions, step: &Step, c: &Ctx) -> String {
+            format!("{:?}", main_value(opts, step, c).map(Some))
+        }
 
-        // Root without a locator: no `steps`.
-        let mut plain = HashMap::new();
-        plain.insert("search".to_string(), serde_json::json!({"status": "ok"}));
-        plain.insert(
-            "steps".to_string(),
-            serde_json::json!({"search": {"context": {"result": {"reference": {"ref": "r"}}}}}),
-        );
-        let out = builder
-            .build_command(1, 2, 3, 4, &step, &plain, None)
-            .unwrap()
-            .context
-            .unwrap();
-        assert!(out.contains_key("search"));
-        assert!(
-            !out.contains_key("steps"),
-            "steps must not be added: {out:?}"
-        );
-
-        // Root with a `noetl://` locator but a steps entry with no reference:
-        // no `steps`.
-        let mut no_ref = HashMap::new();
-        no_ref.insert(
-            "search".to_string(),
-            serde_json::json!({"status": "ok", "_ref": "noetl://execution/1/result/search/9"}),
-        );
-        no_ref.insert(
-            "steps".to_string(),
-            serde_json::json!({"search": {"context": {"result": {"status": "ok"}}}}),
-        );
-        let out = builder
-            .build_command(1, 2, 3, 4, &step, &no_ref, None)
-            .unwrap()
-            .context
-            .unwrap();
-        assert!(
-            !out.contains_key("steps"),
-            "steps must not be added: {out:?}"
-        );
-
-        // Root with a non-`noetl://` `_ref` (an ordinary field, not a
-        // locator), even next to a steps entry carrying a reference: no `steps`.
-        let mut not_locator = HashMap::new();
-        not_locator.insert(
-            "search".to_string(),
-            serde_json::json!({"status": "ok", "_ref": "just-a-field"}),
-        );
-        not_locator.insert(
-            "steps".to_string(),
-            serde_json::json!({"search": {"context": {"result": {"reference": {"ref": "r"}}}}}),
-        );
-        let out = builder
-            .build_command(1, 2, 3, 4, &step, &not_locator, None)
-            .unwrap()
-            .context
-            .unwrap();
-        assert!(
-            !out.contains_key("steps"),
-            "steps must not be added: {out:?}"
-        );
-    }
-
-    /// Atomic item context keeps `steps.<root>` for a locator two levels below
-    /// the root, where the renderer defers a path under it.
-    #[test]
-    fn atomic_item_context_keeps_steps_for_deep_locator() {
-        let mut context = HashMap::new();
-        context.insert(
-            "search".to_string(),
-            serde_json::json!({
-                "status": "success",
-                "data": {"offers": {
-                    "_ref": "noetl://execution/1/result/search/9",
-                    "_uri": "noetl://default/default/results/1/search/0/0/1"
-                }}
-            }),
-        );
-        context.insert(
-            "steps".to_string(),
-            serde_json::json!({
-                "search": {"context": {"result": {"reference": {
-                    "ref": "noetl://execution/1/result/search/9"
-                }}}},
-                "other": {"context": {}}
-            }),
-        );
-        let payload = "{{ search.data.offers.payload | default({}) }}";
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": payload}),
-        );
-        let command = CommandBuilder::with_atomic_item_context(true)
-            .build_command(1, 2, 3, 4, &step, &context, None)
-            .unwrap();
-        let args = &command.tool.config.as_ref().unwrap()["args"];
-        assert_eq!(args["payload"], serde_json::json!(payload));
-        let out = command.context.expect("context present");
-        assert_eq!(out["steps"]["search"], context["steps"]["search"]);
-        assert!(out["steps"].get("other").is_none());
-    }
-
-    /// A looped step whose WHOLE `args` is a string template renders it
-    /// eagerly (keychain-only), as on main, so the iteration variables are
-    /// still injected into the resulting object.
-    #[test]
-    fn iteration_command_string_args_stay_eager_and_get_iter_vars() {
-        let iterator = || IteratorMetadata {
-            parent_execution_id: 100,
-            iterator_step: "loop_step".to_string(),
-            index: 1,
-            total: 3,
-            item: serde_json::json!("it"),
-            item_var: "item".to_string(),
-        };
-        for kind in [ToolKind::Python, ToolKind::Http] {
-            for args in [DEFERRED_PAYLOAD, "{{ search }}"] {
-                let step = step_with_args(kind.clone(), "https://x/", serde_json::json!(args));
-                let command = CommandBuilder::new()
-                    .build_iteration_command(
-                        1,
-                        2,
-                        3,
-                        4,
-                        &step,
-                        &reference_summary_context(),
-                        iterator(),
-                    )
-                    .unwrap();
-                let out = &command.tool.config.as_ref().unwrap()["args"];
-                let obj = out.as_object().expect("args rendered to an object");
-                assert_eq!(obj["item"], serde_json::json!("it"), "{kind} {args}");
-                assert_eq!(obj["_index"], serde_json::json!(1));
-                assert_eq!(obj["_total"], serde_json::json!(3));
+        /// `c` plus steps named `output` and `item` shaped like `search`.
+        fn with_injected_names(mut c: Ctx) -> Ctx {
+            let search = c["search"].clone();
+            let entry = c["steps"]["search"].clone();
+            for name in ["output", "item"] {
+                c.insert(name.into(), search.clone());
+                c.get_mut("steps").unwrap()[name] = entry.clone();
             }
+            c
         }
-    }
 
-    /// The whole-string `args` eager rule is scoped to iteration commands: a
-    /// plain step (no iteration variables to inject) defers it, in default
-    /// and strict mode, also under atomic item context.
-    #[test]
-    fn plain_step_whole_string_args_defers() {
-        let context = reference_summary_context();
-        for args in [DEFERRED_PAYLOAD, "{{ search }}"] {
-            let step = step_with_args(ToolKind::Python, "https://x/", serde_json::json!(args));
-            for builder in [
-                CommandBuilder::new(),
-                CommandBuilder::with_atomic_item_context(true),
-                CommandBuilder::with_options(
-                    false,
-                    TemplateOptions::default().with_strict_types(true),
-                ),
+        fn assert_parity(step: &Step, c: &Ctx) {
+            for opts in [
+                TemplateOptions::default(),
+                TemplateOptions::default().with_strict_types(true),
             ] {
-                let cfg = builder
-                    .build_command(1, 2, 3, 4, &step, &context, None)
-                    .unwrap()
-                    .tool
-                    .config
-                    .unwrap();
-                assert_eq!(cfg["args"], serde_json::json!(args), "{args}");
+                let b = CommandBuilder::with_options(false, opts);
+                assert_eq!(built_with(&b, step, c), main_config(opts, step, c));
             }
         }
-        // Without a hydratable `steps.search`, the plain step renders it
-        // exactly like the keychain-only renderer (main): `{}`.
-        let mut no_steps = context.clone();
-        no_steps.remove("steps");
-        let step = step_with_args(
-            ToolKind::Python,
-            "https://x/",
-            serde_json::json!(DEFERRED_PAYLOAD),
-        );
-        let old = CommandBuilder::new()
-            .renderer
-            .render_value_deferring_keychain(&serde_json::json!(DEFERRED_PAYLOAD), &no_steps)
-            .unwrap();
-        assert_eq!(built_config(&step, &no_steps)["args"], old);
-        assert_eq!(old, serde_json::json!({}));
-    }
 
-    /// A loop item that is a child-result reference has no `steps.item`, so
-    /// the worker can never hydrate it: the iteration command renders exactly
-    /// like `render_value_deferring_keychain` over the same render context
-    /// (default and strict), e.g. `default('5')` stays the number 5.
-    #[test]
-    fn iteration_item_reference_without_steps_entry_renders_eagerly() {
-        let item = serde_json::json!({
-            "_ref": "noetl://execution/7/result/child/1",
-            "_uri": "noetl://default/default/results/7/child/0/0/1",
-            "data": {"rows": [{"id": 1}]}
-        });
-        let args = serde_json::json!({
-            "n": "{{ item.n | default('5') }}",
-            "whole": "{{ item }}",
-            "rows": "{{ item.data.rows }}",
-            "mixed": "{{ item.n | default('5') }}-{{ _index }}"
-        });
-        let step = step_with_args(ToolKind::Python, "https://x/", args.clone());
-        // The steps map exists (with a hydratable `search`) but has no `item`.
-        let context = reference_summary_context();
-        for builder in [
-            CommandBuilder::new(),
-            CommandBuilder::with_options(false, TemplateOptions::default().with_strict_types(true)),
-        ] {
-            let command = builder
-                .build_iteration_command(
-                    1,
-                    2,
-                    3,
-                    4,
-                    &step,
-                    &context,
-                    IteratorMetadata {
-                        parent_execution_id: 100,
-                        iterator_step: "loop_step".to_string(),
-                        index: 1,
-                        total: 3,
-                        item: item.clone(),
-                        item_var: "item".to_string(),
-                    },
-                )
-                .unwrap();
-            let built = &command.tool.config.as_ref().unwrap()["args"];
-            let mut render_ctx = command.context.clone().unwrap();
-            let ctx_value = serde_json::to_value(&render_ctx).unwrap();
-            render_ctx.insert("ctx".to_string(), ctx_value.clone());
-            render_ctx.insert("workload".to_string(), ctx_value);
-            let old = builder
-                .renderer
-                .render_value_deferring_keychain(&args, &render_ctx)
-                .unwrap();
-            for k in ["n", "whole", "rows", "mixed"] {
-                assert_eq!(built[k], old[k], "{k}");
+        fn args_parity(c: &Ctx, templates: &[&str]) {
+            for t in templates {
+                assert_parity(&step(ToolKind::Http, json!({ "t": t })), c);
             }
-            assert_eq!(built["n"], serde_json::json!(5));
-            assert_eq!(built["mixed"], serde_json::json!("5-1"));
         }
-    }
 
-    /// noetl/server#595 P2-1: a child locator EMBEDDED in an inline, complete
-    /// step result (`steps.fan` has no `reference` block; its only `_ref` is
-    /// the child's) is not `fan`'s own result. Through the builder everything
-    /// renders exactly like `render_value_deferring_keychain`, and atomic mode
-    /// does not retain `steps.fan`.
-    #[test]
-    fn embedded_child_locator_renders_eagerly_through_builder() {
-        let child = serde_json::json!({
-            "_ref": "noetl://execution/7/result/child/1",
-            "_uri": "noetl://default/default/results/7/child/0/0/1"
-        });
-        let mut context = HashMap::new();
-        context.insert(
-            "fan".to_string(),
-            serde_json::json!({"data": {"count": 3, "report": child.clone()}}),
-        );
-        context.insert(
-            "steps".to_string(),
-            serde_json::json!({"fan": {"context": {"result": {"context": {"data": {
-                "count": 3, "report": child
-            }}}}}}),
-        );
-        let args = serde_json::json!({
-            "b": "{{ fan.data }}",
-            "m": "{{ fan.data.count }}/{{ fan.data.report.title | default('') }}"
-        });
-        let step = step_with_args(ToolKind::Http, "https://x/", args.clone());
-        for builder in [
-            CommandBuilder::with_atomic_item_context(true),
-            CommandBuilder::with_options(true, TemplateOptions::default().with_strict_types(true)),
-        ] {
-            let command = builder
-                .build_command(1, 2, 3, 4, &step, &context, None)
-                .unwrap();
-            let built = &command.tool.config.as_ref().unwrap()["args"];
-            let old = builder
-                .renderer
-                .render_value_deferring_keychain(&args, &context)
-                .unwrap();
-            assert_eq!(built, &old);
-            assert_eq!(built["m"], serde_json::json!("3/"));
-            assert_eq!(built["b"]["count"], serde_json::json!(3));
-            let out = command.context.expect("context present");
-            assert!(out.contains_key("fan"));
-            assert!(
-                !out.contains_key("steps"),
-                "steps.fan must not be retained: {out:?}"
+        /// The exact context `WorkflowState::build_context` builds for a kept
+        /// reference: `search.offers` EXISTS as a summary holding `_len`.
+        #[test]
+        fn real_server_summary_shape_defers_through_summary_bulk() {
+            let extracted = json!({"offers": {"content": {"_len": 300000}}});
+            let mut data = extracted.clone();
+            for (k, v) in [("_ref", L), ("_store", "db"), ("_uri", C)] {
+                data[k] = json!(v);
+            }
+            let mut state = crate::state::WorkflowState::new(1, 1);
+            let mut info = crate::state::StepInfo::new("search");
+            info.result = Some(json!({
+                "status": "COMPLETED",
+                "context": {"result": {
+                    "status": "success",
+                    "reference": {"ref": L, "store": "db", "uri": C, "extracted": extracted},
+                    "context": {"data": data}
+                }}
+            }));
+            state.steps.insert("search".to_string(), info);
+            let c: Ctx = state
+                .build_context()
+                .as_object()
+                .expect("context map")
+                .clone()
+                .into_iter()
+                .collect();
+            let mut expected = data.clone();
+            expected["data"] = data.clone();
+            assert_eq!(c["search"], expected, "the real flat binding");
+            let s = step(
+                ToolKind::Http,
+                json!({"p": PAYLOAD, "r": "{{ search._ref }}"}),
+            );
+            let cfg = built(&s, &c);
+            assert_eq!(cfg["args"]["p"], json!(PAYLOAD));
+            assert_eq!(cfg["args"]["r"], json!(L));
+        }
+
+        /// (a) Missing path, landed nested `_len`, walk into an array: deferred.
+        #[test]
+        fn defers_missing_and_summarised_paths() {
+            let deferred = [
+                PAYLOAD,
+                "{{ search.offers }}",
+                "{{search.offers|default( [ ] )}}",
+                "{{- search.offers -}}",
+                "{{ search.data.offers | default({}) }}",
+                "{{ search.data.offers.content }}",
+                "{{ search.data.rows }}",
+                "{{ search.data.rows.first }}",
+            ];
+            let args: serde_json::Map<String, Value> = deferred
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i.to_string(), json!(t)))
+                .collect();
+            let cfg = built(&step(ToolKind::Http, Value::Object(args)), &summary_ctx());
+            for (i, t) in deferred.iter().enumerate() {
+                assert_eq!(cfg["args"][i.to_string()], json!(t), "{t}");
+            }
+            assert_eq!(cfg["url"], json!("https://x/success"));
+        }
+
+        /// Scalars on the summary and walks past a scalar render as on main.
+        #[test]
+        fn scalar_paths_stay_eager() {
+            let cfg = built(
+                &step(
+                    ToolKind::Http,
+                    json!({"r": "{{ search._ref }}", "s": "{{ search.status }}"}),
+                ),
+                &summary_ctx(),
+            );
+            assert_eq!(cfg["args"]["r"], json!(L));
+            assert_eq!(cfg["args"]["s"], json!("success"));
+            args_parity(
+                &summary_ctx(),
+                &[
+                    "{{ search._uri }}",
+                    "{{ search._store }}",
+                    "{{ search.status.x | default({}) }}",
+                    "{{ search._ref.x }}",
+                ],
             );
         }
-    }
 
-    /// A mismatched `steps.<root>` candidate: the payload renders eagerly and
-    /// atomic mode does not retain the entry.
-    #[test]
-    fn mismatched_steps_candidate_renders_eagerly_through_builder() {
-        let mut context = reference_summary_context();
-        context.insert(
-            "steps".to_string(),
-            serde_json::json!({"search": {"context": {"result": {"reference": {
-                "ref": "noetl://execution/1/result/other/8"
-            }}}}}),
-        );
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": DEFERRED_PAYLOAD}),
-        );
-        let command = CommandBuilder::with_atomic_item_context(true)
-            .build_command(1, 2, 3, 4, &step, &context, None)
-            .unwrap();
-        assert_eq!(
-            command.tool.config.as_ref().unwrap()["args"]["payload"],
-            serde_json::json!({})
-        );
-        assert!(!command.context.unwrap().contains_key("steps"));
-    }
-
-    /// The exact context the server builds for a kept reference: the event's
-    /// `context.result.context.data` is `with_ref_accessors(extracted)`
-    /// (events.rs), `extract_user_data` does not flatten it (`_ref` is a
-    /// string), and `build_context` binds `search` as
-    /// `{offers: <summary>, _ref, _store, _uri, data: <same object>}`. Here
-    /// `search.offers` EXISTS (a summarised object holding `_len`), so the
-    /// payload defers through `contains_summary_bulk`, not a missing segment.
-    #[test]
-    fn real_server_summary_shape_defers_through_summary_bulk() {
-        let legacy = "noetl://execution/1/result/search/9";
-        let canonical = "noetl://default/default/results/1/search/0/0/1";
-        let extracted = serde_json::json!({"offers": {"content": {"_len": 300000}}});
-        let mut data = extracted.clone();
-        for (k, v) in [("_ref", legacy), ("_store", "db"), ("_uri", canonical)] {
-            data[k] = serde_json::json!(v);
+        /// No qualifying reference root: the whole config renders exactly as
+        /// main, in default and strict mode.
+        #[test]
+        fn non_reference_contexts_match_main() {
+            let mut c = Ctx::new();
+            c.insert("plain".into(), json!({"a": 1, "rows": [1, 2], "n": null}));
+            c.insert("stub".into(), json!({"x": {"_len": 3}}));
+            c.insert(
+                "steps".into(),
+                json!({"plain": {"status": "ok"}, "stub": {}}),
+            );
+            args_parity(
+                &c,
+                &[
+                    "{{ plain.missing | default({}) }}",
+                    "{{ plain.rows }}",
+                    "{{ plain.a }}",
+                    "{{ plain.n.x }}",
+                    "{{ nothere.x | default([]) }}",
+                    "{{ stub.x }}",
+                    "{{ stub.y | default({}) }}",
+                    "02134",
+                    "id-{{ plain.a }}",
+                ],
+            );
         }
-        let mut state = crate::state::WorkflowState::new(1, 1);
-        let mut info = crate::state::StepInfo::new("search");
-        info.result = Some(serde_json::json!({
-            "status": "COMPLETED",
-            "context": {"result": {
-                "status": "success",
-                "reference": {"ref": legacy, "store": "db", "uri": canonical,
-                    "extracted": extracted},
-                "context": {"data": data}
-            }}
-        }));
-        state.steps.insert("search".to_string(), info);
-        let context: HashMap<String, serde_json::Value> = state
-            .build_context()
-            .as_object()
-            .expect("context map")
-            .clone()
-            .into_iter()
-            .collect();
-        let mut expected = data.clone();
-        expected["data"] = data.clone();
-        assert_eq!(context["search"], expected, "the real flat binding");
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": DEFERRED_PAYLOAD, "s": "{{ search._ref }}"}),
-        );
-        let cfg = built_config(&step, &context);
-        assert_eq!(cfg["args"]["payload"], serde_json::json!(DEFERRED_PAYLOAD));
-        assert_eq!(cfg["args"]["s"], serde_json::json!(legacy));
-    }
 
-    /// A CMS-style object with a non-`noetl://` `_ref` is not a reference
-    /// container: the builder renders paths under it eagerly, as on main.
-    #[test]
-    fn single_tool_cms_reference_object_renders_eagerly() {
-        let mut context = HashMap::new();
-        context.insert(
-            "doc".to_string(),
-            serde_json::json!({"_type": "reference", "_ref": "abc"}),
-        );
-        let step = step_with_args(
-            ToolKind::Http,
-            "https://x/",
-            serde_json::json!({"payload": "{{ doc.body | default({}) }}", "d": "{{ doc }}"}),
-        );
-        let cfg = built_config(&step, &context);
-        assert_eq!(cfg["args"]["payload"], serde_json::json!({}));
-        assert_eq!(
-            cfg["args"]["d"],
-            serde_json::json!({"_type": "reference", "_ref": "abc"})
-        );
+        /// `keychain.*` stays deferred, also next to a reference path, and a
+        /// keychain value in the render context never reaches the command.
+        #[test]
+        fn keychain_still_deferred_without_leak() {
+            let mut c = summary_ctx();
+            c.insert("keychain".into(), json!({"api": {"token": "s3cr3t"}}));
+            let only = "Bearer {{ keychain.api.token }}";
+            let mixed = "{{ keychain.api.token }}:{{ search.offers }}";
+            let s = step(
+                ToolKind::Http,
+                json!({"a": only, "m": mixed, "k": "{{ keychain.api.token }}", "p": PAYLOAD}),
+            );
+            let cmd = CommandBuilder::new()
+                .build_command(1, 2, 3, 4, &s, &c, None)
+                .unwrap();
+            let args = &cmd.tool.config.as_ref().unwrap()["args"];
+            assert_eq!(args["a"], json!(only));
+            assert_eq!(args["m"], json!(mixed));
+            assert_eq!(args["k"], json!("{{ keychain.api.token }}"));
+            assert_eq!(args["p"], json!(PAYLOAD));
+            let text = serde_json::to_string(&cmd.tool).unwrap();
+            assert!(!text.contains("s3cr3t"), "secret leaked: {text}");
+        }
+
+        /// Envelope fields, templated top-level keys and object keys keep
+        /// keychain-only rendering; tool-specific values still defer.
+        #[test]
+        fn envelope_fields_and_keys_stay_eager() {
+            let mut s = step(
+                ToolKind::Http,
+                json!({"p": PAYLOAD, "{{ search.status }}": PAYLOAD}),
+            );
+            if let ToolDefinition::Single(spec) = &mut s.tool {
+                spec.auth = Some(json!({"token": "{{ search.offers }}"}));
+                spec.extra.insert(
+                    "timeout".into(),
+                    json!("{{ search.missing | default(30) }}"),
+                );
+                for k in ["retry", "sink", "on_provider_error"] {
+                    spec.extra.insert(k.into(), json!("{{ search.offers }}"));
+                }
+                spec.extra
+                    .insert("{{ search.status }}".into(), json!(PAYLOAD));
+            }
+            let cfg = built(&s, &summary_ctx());
+            let main = main_value(TemplateOptions::default(), &s, &summary_ctx()).unwrap();
+            assert_eq!(cfg["timeout"], json!(30));
+            for k in ["auth", "retry", "sink", "on_provider_error", "success"] {
+                assert!(cfg.get(k).is_some(), "{k} present");
+                assert_ne!(cfg[k], json!("{{ search.offers }}"), "{k} not deferred");
+                assert_eq!(cfg[k], main[k], "{k} rendered as main");
+            }
+            assert_eq!(cfg["success"], json!({}), "templated top-level key");
+            assert_eq!(
+                cfg["args"]["success"],
+                json!(PAYLOAD),
+                "object key rendered"
+            );
+            assert_eq!(cfg["args"]["p"], json!(PAYLOAD));
+        }
+
+        fn with_search(search: Value, reference: Value) -> Ctx {
+            let mut c = Ctx::new();
+            c.insert("search".into(), search);
+            c.insert(
+                "steps".into(),
+                json!({"search": {"context": {"result": {"reference": reference}}}}),
+            );
+            c
+        }
+
+        fn defers(c: &Ctx) -> bool {
+            built(&step(ToolKind::Http, json!({"p": PAYLOAD})), c)["args"]["p"] == json!(PAYLOAD)
+        }
+
+        /// Explicit legacy `ref` and explicit canonical `uri` both qualify,
+        /// on the root or on `root.data`; `/reference` mirrors the worker.
+        #[test]
+        fn explicit_ref_and_uri_matches_defer() {
+            let x = json!({"_len": 1});
+            assert!(defers(&with_search(
+                json!({"_ref": L, "x": x}),
+                json!({"ref": L})
+            )));
+            assert!(defers(&with_search(
+                json!({"_ref": C, "_uri": C, "x": x}),
+                json!({"ref": L, "uri": C})
+            )));
+            assert!(defers(&with_search(
+                json!({"data": {"_ref": L, "_uri": C}, "status": "ok"}),
+                json!({"ref": L, "uri": C})
+            )));
+            let mut c = with_search(json!({"_ref": L}), json!(null));
+            c.insert("steps".into(), json!({"search": {"reference": {"ref": L}}}));
+            assert!(defers(&c));
+        }
+
+        /// Every other locator shape renders exactly as main.
+        #[test]
+        fn unqualified_roots_match_main() {
+            let ok = json!({"ref": L, "uri": C});
+            let mut no_steps = summary_ctx();
+            no_steps.remove("steps");
+            let mut shape2 = summary_ctx();
+            shape2.insert("steps".into(), json!({"search": {"_ref": L, "_uri": C}}));
+            let mut no_ref = summary_ctx();
+            no_ref.insert(
+                "steps".into(),
+                json!({"search": {"context": {"result": {"reference": {"uri": C}}},
+                                  "reference": {"ref": L}}}),
+            );
+            let mut cms = Ctx::new();
+            cms.insert(
+                "search".into(),
+                json!({"_type": "reference", "_ref": "abc"}),
+            );
+            cms.insert(
+                "steps".into(),
+                json!({"search": {"reference": {"ref": "abc", "uri": "abc"}}}),
+            );
+            for c in [
+                no_steps,
+                shape2,
+                no_ref,
+                cms,
+                // Mismatched locator on the root.
+                with_search(
+                    json!({"_ref": "noetl://execution/1/result/other/1"}),
+                    ok.clone(),
+                ),
+                // One of two locators unknown.
+                with_search(json!({"_ref": L, "_uri": "noetl://x"}), json!({"ref": L})),
+                // `ref` without `uri`, canonical-only root.
+                with_search(json!({"_ref": C, "_uri": C}), json!({"ref": L})),
+                // `ref` without `uri`, nested child `{_ref: C, _uri: C}`.
+                with_search(
+                    json!({"status": "ok", "data": {"report": {"_ref": C, "_uri": C}}}),
+                    json!({"ref": L}),
+                ),
+                // Embedded child locator of an inline result.
+                with_search(
+                    json!({"status": "ok", "data": {"child": {"_ref": L, "_uri": C}}}),
+                    ok.clone(),
+                ),
+                // Non-string `ref`.
+                with_search(json!({"_ref": L}), json!({"ref": 1})),
+            ] {
+                assert!(!defers(&c), "{c:?}");
+                args_parity(&c, &[PAYLOAD, "{{ search.data.report }}"]);
+            }
+        }
+
+        /// Forms outside the supported subset render exactly as main.
+        #[test]
+        fn unsupported_forms_match_main() {
+            args_parity(
+                &summary_ctx(),
+                &[
+                    "{{ search.offers | tojson }}",
+                    "{{ search.offers | default({}) | tojson }}",
+                    "{{ search.offers | d({}) }}",
+                    "{{ search.offers | default('123') }}",
+                    "{{ search.offers | default('a|b') }}",
+                    "{{ search.offers | default }}",
+                    "echo '{{ search.offers }}' | jq .",
+                    "prefix {{ search.offers }}",
+                    "{{ search.offers }}{{ search.offers }}",
+                    " {{ search.offers }}",
+                    "{{ search.offers }}{# note #}",
+                    "{{ search['offers'] }}",
+                    "{{ search.data.rows[0] }}",
+                    "{{ search }}",
+                    "{{ search | default({}) }}",
+                    "{{ ctx.search.offers | default({}) }}",
+                    "{{ workload.search.offers }}",
+                    "{{ steps.search.offers }}",
+                    "{% if true %}{{ search.offers }}{% endif %}",
+                    "{{ search.offers or {} }}",
+                ],
+            );
+        }
+
+        /// Injected roots never defer, even when a step has that name.
+        #[test]
+        fn injected_root_names_stay_eager() {
+            let c = with_injected_names(summary_ctx());
+            args_parity(
+                &c,
+                &["{{ output.offers | default({}) }}", "{{ item.offers }}"],
+            );
+        }
+
+        /// Atomic-item-context commands render exactly as main.
+        #[test]
+        fn atomic_item_context_matches_main() {
+            let c = with_injected_names(summary_ctx());
+            let s = step(
+                ToolKind::Http,
+                json!({"p": PAYLOAD, "o": "{{ output.offers | default({}) }}",
+                       "i": "{{ item.offers }}"}),
+            );
+            let b = CommandBuilder::with_atomic_item_context(true);
+            assert_eq!(
+                built_with(&b, &s, &c),
+                main_config(TemplateOptions::default(), &s, &c)
+            );
+        }
+
+        /// Iteration commands render exactly as main (then get loop vars).
+        #[test]
+        fn iteration_commands_match_main() {
+            let s = step(
+                ToolKind::Python,
+                json!({"p": PAYLOAD, "q": "{{ search.offers }}"}),
+            );
+            let iterator = IteratorMetadata {
+                parent_execution_id: 100,
+                iterator_step: "loop_step".into(),
+                index: 0,
+                total: 1,
+                item: json!("v"),
+                item_var: "item".into(),
+            };
+            let cmd = CommandBuilder::new()
+                .build_iteration_command(1, 2, 3, 4, &s, &summary_ctx(), iterator)
+                .unwrap();
+            let args = &cmd.tool.config.as_ref().unwrap()["args"];
+            assert_eq!(args["p"], json!({}));
+            assert_ne!(args["q"], json!("{{ search.offers }}"));
+            assert_eq!(args["item"], json!("v"));
+        }
+
+        /// Only the verified kinds defer; `playbook` and the rest match main.
+        #[test]
+        fn non_allowlisted_kinds_match_main() {
+            for kind in [
+                ToolKind::Playbook,
+                ToolKind::Rhai,
+                ToolKind::Wasm,
+                ToolKind::Container,
+                ToolKind::Transfer,
+                ToolKind::Nats,
+            ] {
+                assert_parity(&step(kind, json!({"p": PAYLOAD})), &summary_ctx());
+            }
+            for kind in [
+                ToolKind::Http,
+                ToolKind::Python,
+                ToolKind::Postgres,
+                ToolKind::Duckdb,
+                ToolKind::Ducklake,
+                ToolKind::Shell,
+                ToolKind::Script,
+                ToolKind::Snowflake,
+            ] {
+                let cfg = built(&step(kind, json!({"p": PAYLOAD})), &summary_ctx());
+                assert_eq!(cfg["args"]["p"], json!(PAYLOAD));
+            }
+        }
     }
 }
