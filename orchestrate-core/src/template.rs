@@ -453,7 +453,9 @@ impl TemplateRenderer {
         context: &HashMap<String, serde_json::Value>,
     ) -> CoreResult<serde_json::Value> {
         match value {
-            serde_json::Value::String(s) if reference_deferrable(s, context) => Ok(value.clone()),
+            serde_json::Value::String(s) if reference_deferrable(&self.env, s, context) => {
+                Ok(value.clone())
+            }
             serde_json::Value::Object(map) => {
                 let mut result = serde_json::Map::new();
                 for (k, v) in map {
@@ -899,15 +901,22 @@ const SUMMARY_MARKERS: [&str; 4] = ["_len", "_count", "_keys", "_truncated"];
 /// - `s` is exactly one `{{ root.a[.b...] }}` tag (no other text, comment or
 ///   `{% %}` block): a dotted path of plain identifiers, at least one segment
 ///   below the root, optionally followed by exactly `| default({})` or
-///   `| default([])` ([`deferrable_path`]);
+///   `| default([])` ([`deferrable_path`]); no whitespace-control marker
+///   (`{{-`, `{{+`, `-}}`, `+}}`), no literal or keyword root
+///   ([`RESERVED_ROOTS`]), and `env` parses it with exactly that path as its
+///   only undeclared variable;
 /// - `root` is a step whose result the worker can hydrate and whose summary
 ///   is that result ([`reference_root`]);
 /// - walking the path from the root hits a missing key, walks into an array,
 ///   or lands on an array or on a value that contains a summary marker
 ///   ([`SUMMARY_MARKERS`]). Walking past a scalar or null, or landing on a
 ///   plain value (`search._ref`, `search.status`), is not deferred.
-pub(crate) fn reference_deferrable(s: &str, context: &HashMap<String, serde_json::Value>) -> bool {
-    let Some(segs) = deferrable_path(s) else {
+pub(crate) fn reference_deferrable(
+    env: &Environment<'_>,
+    s: &str,
+    context: &HashMap<String, serde_json::Value>,
+) -> bool {
+    let Some(segs) = deferrable_path(env, s) else {
         return false;
     };
     let Some(mut cur) = reference_root(context, segs[0]) else {
@@ -928,9 +937,16 @@ pub(crate) fn reference_deferrable(s: &str, context: &HashMap<String, serde_json
 
 /// The dotted path segments of a leaf in the supported subset of
 /// [`reference_deferrable`], or `None`.
-fn deferrable_path(s: &str) -> Option<Vec<&str>> {
+fn deferrable_path<'s>(env: &Environment<'_>, s: &'s str) -> Option<Vec<&'s str>> {
     let tag = exact_template_token_expr(s)?;
     if tag != s {
+        return None;
+    }
+    // No whitespace-control marker on either side (`{{- a }}`, `{{ a +}}`):
+    // keep the supported subset to plain tags.
+    let body = tag.strip_prefix("{{")?.strip_suffix("}}")?;
+    let is_marker = |c: char| c == '-' || c == '+';
+    if body.starts_with(is_marker) || body.ends_with(is_marker) {
         return None;
     }
     let inner = expr_tag_inner(tag);
@@ -958,12 +974,53 @@ fn deferrable_path(s: &str) -> Option<Vec<&str>> {
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     let root = segs[0];
-    (segs.len() >= 2
+    let shape_ok = segs.len() >= 2
         && segs.iter().all(is_ident)
+        && !RESERVED_ROOTS.contains(&root)
         && !REFERENCE_ALIAS_ROOTS.contains(&root)
-        && !crate::input_binding::INJECTED_ROOTS.contains(&root))
-    .then_some(segs)
+        && !crate::input_binding::INJECTED_ROOTS.contains(&root);
+    if !shape_ok {
+        return None;
+    }
+    // Ask the real parser: the tag must parse and read exactly this path.
+    let tmpl = env.template_from_str(s).ok()?;
+    let vars = tmpl.undeclared_variables(true);
+    (vars.len() == 1 && vars.contains(path)).then_some(segs)
 }
+
+/// Roots that minijinja parses as a literal, keyword or special name rather
+/// than a context variable (`{{ true.x }}`, `{{ none.x }}`, `{{ loop.x }}`):
+/// never reference-deferred, even when a step has that name. Generous on
+/// purpose; a false reject only means main's rendering.
+const RESERVED_ROOTS: [&str; 27] = [
+    "true",
+    "false",
+    "none",
+    "True",
+    "False",
+    "None",
+    "and",
+    "or",
+    "not",
+    "if",
+    "else",
+    "elif",
+    "in",
+    "is",
+    "for",
+    "endfor",
+    "set",
+    "with",
+    "recursive",
+    "loop",
+    "self",
+    "super",
+    "caller",
+    "varargs",
+    "kwargs",
+    "namespace",
+    "endif",
+];
 
 /// `context[root]` when it is step `root`'s own externalised result as the
 /// worker will hydrate it, else `None`. Mirrors the worker's Shape-1 lookup:

@@ -1477,13 +1477,17 @@ mod tests {
         }
 
         /// (a) Missing path, landed nested `_len`, walk into an array: deferred.
+        ///
+        /// The missing-path cases (`search.offers` is not on the summary) only
+        /// take effect end to end once the worker's `path_satisfiable` uses
+        /// `object_has_locator`; until then the worker may render them against
+        /// the unhydrated summary.
         #[test]
         fn defers_missing_and_summarised_paths() {
             let deferred = [
                 PAYLOAD,
                 "{{ search.offers }}",
                 "{{search.offers|default( [ ] )}}",
-                "{{- search.offers -}}",
                 "{{ search.data.offers | default({}) }}",
                 "{{ search.data.offers.content }}",
                 "{{ search.data.rows }}",
@@ -1729,6 +1733,34 @@ mod tests {
                     "{{ steps.search.offers }}",
                     "{% if true %}{{ search.offers }}{% endif %}",
                     "{{ search.offers or {} }}",
+                    "{{- search.offers -}}",
+                    "{{ search.offers -}}",
+                    "{{- search.offers }}",
+                    "{{+ search.offers +}}",
+                    "{{ search.offers +}}",
+                ],
+            );
+        }
+
+        /// Steps named like minijinja literals/keywords (`true`, `none`, `if`)
+        /// never defer, even when reference-backed: render exactly as main.
+        #[test]
+        fn literal_and_keyword_roots_match_main() {
+            let mut c = summary_ctx();
+            let search = c["search"].clone();
+            let entry = c["steps"]["search"].clone();
+            for name in ["true", "none", "if"] {
+                c.insert(name.into(), search.clone());
+                c.get_mut("steps").unwrap()[name] = entry.clone();
+            }
+            args_parity(
+                &c,
+                &[
+                    "{{ true.offers | default({}) }}",
+                    "{{ true.offers }}",
+                    "{{ none.offers | default({}) }}",
+                    "{{ none.data.offers }}",
+                    "{{ if.offers }}",
                 ],
             );
         }
@@ -1777,10 +1809,26 @@ mod tests {
             let cmd = CommandBuilder::new()
                 .build_iteration_command(1, 2, 3, 4, &s, &summary_ctx(), iterator)
                 .unwrap();
-            let args = &cmd.tool.config.as_ref().unwrap()["args"];
+            let mut args = cmd.tool.config.as_ref().unwrap()["args"].clone();
             assert_eq!(args["p"], json!({}));
-            assert_ne!(args["q"], json!("{{ search.offers }}"));
             assert_eq!(args["item"], json!("v"));
+            assert_eq!(args["_index"], json!(0));
+            assert_eq!(args["_total"], json!(1));
+            let injected = args.as_object_mut().unwrap();
+            for k in ["item", "_index", "_total"] {
+                injected.remove(k);
+            }
+            // Main over the same iteration context build_iteration_command uses.
+            let mut ic = summary_ctx();
+            ic.insert("item".into(), json!("v"));
+            ic.insert("_index".into(), json!(0));
+            ic.insert("_total".into(), json!(1));
+            ic.insert(
+                "iter".into(),
+                json!({"item": "v", "_index": 0, "_total": 1}),
+            );
+            let main = main_value(TemplateOptions::default(), &s, &ic).unwrap();
+            assert_eq!(args, main["args"]);
         }
 
         /// Only the verified kinds defer; `playbook` and the rest match main.
