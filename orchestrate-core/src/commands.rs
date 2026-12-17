@@ -1411,10 +1411,15 @@ mod tests {
         }
 
         /// `c` plus steps named `output` and `item` shaped like `search`.
-        fn with_injected_names(mut c: Ctx) -> Ctx {
+        fn with_injected_names(c: Ctx) -> Ctx {
+            with_search_copies(c, &["output", "item"])
+        }
+
+        /// `c` plus reference-backed steps `names` shaped like `search`.
+        fn with_search_copies(mut c: Ctx, names: &[&str]) -> Ctx {
             let search = c["search"].clone();
             let entry = c["steps"]["search"].clone();
-            for name in ["output", "item"] {
+            for &name in names {
                 c.insert(name.into(), search.clone());
                 c.get_mut("steps").unwrap()[name] = entry.clone();
             }
@@ -1773,6 +1778,61 @@ mod tests {
                 &c,
                 &["{{ output.offers | default({}) }}", "{{ item.offers }}"],
             );
+        }
+
+        /// Names the worker's `to_template_context` overlays with execution
+        /// metadata never defer, even for a reference-backed step of that
+        /// name: render exactly as main, while `search` still defers.
+        #[test]
+        fn worker_overlay_root_names_match_main() {
+            let names = [
+                "step",
+                "execution_id",
+                "server_url",
+                "worker_id",
+                "command_id",
+            ];
+            let c = with_search_copies(summary_ctx(), &names);
+            assert!(defers(&c));
+            let templates: Vec<String> = names
+                .iter()
+                .flat_map(|n| {
+                    [
+                        format!("{{{{ {n}.offers | default({{}}) }}}}"),
+                        format!("{{{{ {n}.data.rows }}}}"),
+                    ]
+                })
+                .collect();
+            let templates: Vec<&str> = templates.iter().map(String::as_str).collect();
+            assert!(templates.contains(&"{{ step.offers | default({}) }}"));
+            args_parity(&c, &templates);
+        }
+
+        /// A leaf inside an args array (also nested in an object) and a
+        /// non-envelope top-level key (`query`) holding exactly an array path
+        /// defer, in default and strict mode; the envelope still renders.
+        #[test]
+        fn nested_array_leaf_and_top_level_key_defer() {
+            let rows = "{{ search.data.rows }}";
+            let xs = json!([PAYLOAD, {"y": [PAYLOAD]}]);
+            let mut s = step(ToolKind::Postgres, json!({ "xs": xs }));
+            if let ToolDefinition::Single(spec) = &mut s.tool {
+                spec.extra.insert("query".into(), json!(rows));
+            }
+            for opts in [
+                TemplateOptions::default(),
+                TemplateOptions::default().with_strict_types(true),
+            ] {
+                let cfg = CommandBuilder::with_options(false, opts)
+                    .build_command(1, 2, 3, 4, &s, &summary_ctx(), None)
+                    .unwrap()
+                    .tool
+                    .config
+                    .unwrap();
+                assert_eq!(cfg["args"]["xs"], xs, "{opts:?}");
+                assert_eq!(cfg["query"], json!(rows), "{opts:?}");
+                assert_eq!(cfg["url"], json!("https://x/success"), "{opts:?}");
+            }
         }
 
         /// Atomic-item-context commands render exactly as main.

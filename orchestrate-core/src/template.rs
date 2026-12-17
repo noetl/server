@@ -890,6 +890,19 @@ fn is_summary_stub(v: &serde_json::Value) -> bool {
 /// [`crate::input_binding::INJECTED_ROOTS`] are excluded as well.
 const REFERENCE_ALIAS_ROOTS: [&str; 4] = ["ctx", "workload", "steps", "keychain"];
 
+/// Every name the worker's `ExecutionContext::to_template_context`
+/// (noetl-tools `context.rs`) overlays on top of the step variables: on the
+/// worker these resolve to execution metadata, not to a step result, so they
+/// are never reference-deferred, even when a step has that name
+/// (noetl/server#595).
+const WORKER_OVERLAY_ROOTS: [&str; 5] = [
+    "execution_id",
+    "step",
+    "server_url",
+    "worker_id",
+    "command_id",
+];
+
 /// Summariser markers of collapsed bulk (the marker subset of
 /// [`is_summary_stub`]; locator keys are not markers here).
 const SUMMARY_MARKERS: [&str; 4] = ["_len", "_count", "_keys", "_truncated"];
@@ -903,8 +916,10 @@ const SUMMARY_MARKERS: [&str; 4] = ["_len", "_count", "_keys", "_truncated"];
 ///   below the root, optionally followed by exactly `| default({})` or
 ///   `| default([])` ([`deferrable_path`]); no whitespace-control marker
 ///   (`{{-`, `{{+`, `-}}`, `+}}`), no literal or keyword root
-///   ([`RESERVED_ROOTS`]), and `env` parses it with exactly that path as its
-///   only undeclared variable;
+///   ([`RESERVED_ROOTS`]), no alias, injected or worker-metadata root
+///   ([`REFERENCE_ALIAS_ROOTS`], [`WORKER_OVERLAY_ROOTS`]), and `env` parses
+///   it with exactly that path as its only undeclared variable
+///   ([`parses_as_path`]);
 /// - `root` is a step whose result the worker can hydrate and whose summary
 ///   is that result ([`reference_root`]);
 /// - walking the path from the root hits a missing key, walks into an array,
@@ -916,12 +931,19 @@ pub(crate) fn reference_deferrable(
     s: &str,
     context: &HashMap<String, serde_json::Value>,
 ) -> bool {
-    let Some(segs) = deferrable_path(env, s) else {
+    if !contains_template_syntax(s) {
+        return false;
+    }
+    let Some((segs, path)) = deferrable_path(s) else {
         return false;
     };
+    // Cheap map lookup before the minijinja re-parse; both must hold.
     let Some(mut cur) = reference_root(context, segs[0]) else {
         return false;
     };
+    if !parses_as_path(env, s, path) {
+        return false;
+    }
     for seg in &segs[1..] {
         match cur {
             serde_json::Value::Object(m) => match m.get(*seg) {
@@ -935,9 +957,10 @@ pub(crate) fn reference_deferrable(
     cur.is_array() || contains_summary_marker(cur)
 }
 
-/// The dotted path segments of a leaf in the supported subset of
-/// [`reference_deferrable`], or `None`.
-fn deferrable_path<'s>(env: &Environment<'_>, s: &'s str) -> Option<Vec<&'s str>> {
+/// The dotted path segments (and the path itself) of a leaf in the syntactic
+/// subset of [`reference_deferrable`], or `None`; [`parses_as_path`] must
+/// hold as well.
+fn deferrable_path(s: &str) -> Option<(Vec<&str>, &str)> {
     let tag = exact_template_token_expr(s)?;
     if tag != s {
         return None;
@@ -978,14 +1001,17 @@ fn deferrable_path<'s>(env: &Environment<'_>, s: &'s str) -> Option<Vec<&'s str>
         && segs.iter().all(is_ident)
         && !RESERVED_ROOTS.contains(&root)
         && !REFERENCE_ALIAS_ROOTS.contains(&root)
+        && !WORKER_OVERLAY_ROOTS.contains(&root)
         && !crate::input_binding::INJECTED_ROOTS.contains(&root);
-    if !shape_ok {
-        return None;
-    }
-    // Ask the real parser: the tag must parse and read exactly this path.
-    let tmpl = env.template_from_str(s).ok()?;
-    let vars = tmpl.undeclared_variables(true);
-    (vars.len() == 1 && vars.contains(path)).then_some(segs)
+    shape_ok.then_some((segs, path))
+}
+
+/// Ask the real parser: `s` must parse and read exactly `path`.
+fn parses_as_path(env: &Environment<'_>, s: &str, path: &str) -> bool {
+    env.template_from_str(s).is_ok_and(|tmpl| {
+        let vars = tmpl.undeclared_variables(true);
+        vars.len() == 1 && vars.contains(path)
+    })
 }
 
 /// Roots that minijinja parses as a literal, keyword or special name rather
