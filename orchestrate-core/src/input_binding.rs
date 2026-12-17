@@ -46,8 +46,9 @@ use crate::playbook::Step;
 /// Roots injected into the render context at execution time (per loop iteration,
 /// per pipeline tool item, or as a tool-result namespace) rather than carried in
 /// the base dispatch context. Referencing one of these does **not** require
-/// keeping a base-context key.
-const INJECTED_ROOTS: &[&str] = &[
+/// keeping a base-context key. Also never reference-deferred
+/// (`template::reference_deferrable`, noetl/server#595).
+pub(crate) const INJECTED_ROOTS: &[&str] = &[
     "iter",
     "item",
     "loop",

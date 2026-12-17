@@ -437,6 +437,51 @@ impl TemplateRenderer {
         }
     }
 
+    /// Like [`Self::render_value_deferring_keychain`], but ALSO defer (return
+    /// verbatim) a string leaf that [`reference_deferrable`] accepts: one exact
+    /// `{{ root.a.b }}` path (optionally `| default({})` / `| default([])`)
+    /// into a step result the server holds only as a reference summary
+    /// (noetl/server#595). Rendering `{{ search.offers | default({}) }}`
+    /// against the summary silently yields `{}`; deferred, the worker hydrates
+    /// `search` and renders the real payload.
+    ///
+    /// Object keys and every other leaf render exactly as
+    /// [`Self::render_value_deferring_keychain`] renders them.
+    pub fn render_value_deferring_keychain_and_references(
+        &self,
+        value: &serde_json::Value,
+        context: &HashMap<String, serde_json::Value>,
+    ) -> CoreResult<serde_json::Value> {
+        match value {
+            serde_json::Value::String(s) if reference_deferrable(&self.env, s, context) => {
+                Ok(value.clone())
+            }
+            serde_json::Value::Object(map) => {
+                let mut result = serde_json::Map::new();
+                for (k, v) in map {
+                    let rendered_key = if self.template_references_keychain(k) {
+                        k.clone()
+                    } else {
+                        self.render(k, context)?
+                    };
+                    result.insert(
+                        rendered_key,
+                        self.render_value_deferring_keychain_and_references(v, context)?,
+                    );
+                }
+                Ok(serde_json::Value::Object(result))
+            }
+            serde_json::Value::Array(arr) => {
+                let result: Result<Vec<_>, _> = arr
+                    .iter()
+                    .map(|v| self.render_value_deferring_keychain_and_references(v, context))
+                    .collect();
+                Ok(serde_json::Value::Array(result?))
+            }
+            _ => self.render_value_deferring_keychain(value, context),
+        }
+    }
+
     /// True when `s` is a template that references the `keychain` root — e.g.
     /// `{{ keychain.openai_token.api_key }}`.  Uses minijinja's
     /// `undeclared_variables(true)` to get the nested dotted paths (same
@@ -835,6 +880,214 @@ fn is_summary_stub(v: &serde_json::Value) -> bool {
                 || m.contains_key("_store")
                 || m.contains_key("_uri")
         }
+        _ => false,
+    }
+}
+
+/// Roots never reference-deferred (noetl/server#595): the whole-context
+/// aliases and the `steps` map (the worker's `accessor_paths` ignores
+/// `.`-prefixed step names, so deferring would fetch nothing) and `keychain`.
+/// [`crate::input_binding::INJECTED_ROOTS`] are excluded as well.
+const REFERENCE_ALIAS_ROOTS: [&str; 4] = ["ctx", "workload", "steps", "keychain"];
+
+/// Every name the worker's `ExecutionContext::to_template_context`
+/// (noetl-tools `context.rs`) overlays on top of the step variables: on the
+/// worker these resolve to execution metadata, not to a step result, so they
+/// are never reference-deferred, even when a step has that name
+/// (noetl/server#595).
+const WORKER_OVERLAY_ROOTS: [&str; 5] = [
+    "execution_id",
+    "step",
+    "server_url",
+    "worker_id",
+    "command_id",
+];
+
+/// Summariser markers of collapsed bulk (the marker subset of
+/// [`is_summary_stub`]; locator keys are not markers here).
+const SUMMARY_MARKERS: [&str; 4] = ["_len", "_count", "_keys", "_truncated"];
+
+/// Should string leaf `s` be deferred to the worker because it reads a path
+/// the server holds only as a reference summary (noetl/server#595)?
+///
+/// Deliberately conservative; anything outside this renders as before:
+/// - `s` is exactly one `{{ root.a[.b...] }}` tag (no other text, comment or
+///   `{% %}` block): a dotted path of plain identifiers, at least one segment
+///   below the root, optionally followed by exactly `| default({})` or
+///   `| default([])` ([`deferrable_path`]); no whitespace-control marker
+///   (`{{-`, `{{+`, `-}}`, `+}}`), no literal or keyword root
+///   ([`RESERVED_ROOTS`]), no alias, injected or worker-metadata root
+///   ([`REFERENCE_ALIAS_ROOTS`], [`WORKER_OVERLAY_ROOTS`]), and `env` parses
+///   it with exactly that path as its only undeclared variable
+///   ([`parses_as_path`]);
+/// - `root` is a step whose result the worker can hydrate and whose summary
+///   is that result ([`reference_root`]);
+/// - walking the path from the root hits a missing key, walks into an array,
+///   or lands on an array or on a value that contains a summary marker
+///   ([`SUMMARY_MARKERS`]). Walking past a scalar or null, or landing on a
+///   plain value (`search._ref`, `search.status`), is not deferred.
+pub(crate) fn reference_deferrable(
+    env: &Environment<'_>,
+    s: &str,
+    context: &HashMap<String, serde_json::Value>,
+) -> bool {
+    if !contains_template_syntax(s) {
+        return false;
+    }
+    let Some((segs, path)) = deferrable_path(s) else {
+        return false;
+    };
+    // Cheap map lookup before the minijinja re-parse; both must hold.
+    let Some(mut cur) = reference_root(context, segs[0]) else {
+        return false;
+    };
+    if !parses_as_path(env, s, path) {
+        return false;
+    }
+    for seg in &segs[1..] {
+        match cur {
+            serde_json::Value::Object(m) => match m.get(*seg) {
+                Some(v) => cur = v,
+                None => return true,
+            },
+            serde_json::Value::Array(_) => return true,
+            _ => return false,
+        }
+    }
+    cur.is_array() || contains_summary_marker(cur)
+}
+
+/// The dotted path segments (and the path itself) of a leaf in the syntactic
+/// subset of [`reference_deferrable`], or `None`; [`parses_as_path`] must
+/// hold as well.
+fn deferrable_path(s: &str) -> Option<(Vec<&str>, &str)> {
+    let tag = exact_template_token_expr(s)?;
+    if tag != s {
+        return None;
+    }
+    // No whitespace-control marker on either side (`{{- a }}`, `{{ a +}}`):
+    // keep the supported subset to plain tags.
+    let body = tag.strip_prefix("{{")?.strip_suffix("}}")?;
+    let is_marker = |c: char| c == '-' || c == '+';
+    if body.starts_with(is_marker) || body.ends_with(is_marker) {
+        return None;
+    }
+    let inner = expr_tag_inner(tag);
+    let path = match inner.split_once('|') {
+        None => inner,
+        Some((path, filter)) => {
+            let args: String = filter
+                .trim_start()
+                .strip_prefix("default")?
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if args != "({})" && args != "([])" {
+                return None;
+            }
+            path.trim_end()
+        }
+    };
+    let segs: Vec<&str> = path.split('.').collect();
+    let is_ident = |seg: &&str| {
+        let mut chars = seg.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let root = segs[0];
+    let shape_ok = segs.len() >= 2
+        && segs.iter().all(is_ident)
+        && !RESERVED_ROOTS.contains(&root)
+        && !REFERENCE_ALIAS_ROOTS.contains(&root)
+        && !WORKER_OVERLAY_ROOTS.contains(&root)
+        && !crate::input_binding::INJECTED_ROOTS.contains(&root);
+    shape_ok.then_some((segs, path))
+}
+
+/// Ask the real parser: `s` must parse and read exactly `path`.
+fn parses_as_path(env: &Environment<'_>, s: &str, path: &str) -> bool {
+    env.template_from_str(s).is_ok_and(|tmpl| {
+        let vars = tmpl.undeclared_variables(true);
+        vars.len() == 1 && vars.contains(path)
+    })
+}
+
+/// Roots that minijinja parses as a literal, keyword or special name rather
+/// than a context variable (`{{ true.x }}`, `{{ none.x }}`, `{{ loop.x }}`):
+/// never reference-deferred, even when a step has that name. Generous on
+/// purpose; a false reject only means main's rendering.
+const RESERVED_ROOTS: [&str; 27] = [
+    "true",
+    "false",
+    "none",
+    "True",
+    "False",
+    "None",
+    "and",
+    "or",
+    "not",
+    "if",
+    "else",
+    "elif",
+    "in",
+    "is",
+    "for",
+    "endfor",
+    "set",
+    "with",
+    "recursive",
+    "loop",
+    "self",
+    "super",
+    "caller",
+    "varargs",
+    "kwargs",
+    "namespace",
+    "endif",
+];
+
+/// `context[root]` when it is step `root`'s own externalised result as the
+/// worker will hydrate it, else `None`. Mirrors the worker's Shape-1 lookup:
+/// `context["steps"][root]` has a `reference` object at
+/// `/context/result/reference` (or, only when that pointer is absent,
+/// `/reference`) with a string `ref`; its explicit `uri`, if any, is the
+/// canonical locator (no fallback search). The `noetl://` `_ref` / `_uri`
+/// strings on `context[root]` and `context[root].data` (nowhere deeper) must
+/// be at least one, and each must equal that `ref` or `uri`.
+fn reference_root<'a>(
+    context: &'a HashMap<String, serde_json::Value>,
+    root: &str,
+) -> Option<&'a serde_json::Value> {
+    let entry = context.get("steps")?.get(root)?;
+    let reference = entry
+        .pointer("/context/result/reference")
+        .or_else(|| entry.pointer("/reference"))?;
+    let legacy = reference.get("ref")?.as_str()?;
+    let canonical = reference.get("uri").and_then(serde_json::Value::as_str);
+    let value = context.get(root)?;
+    let locators: Vec<&str> = std::iter::once(value)
+        .chain(value.get("data"))
+        .flat_map(|c| {
+            ["_ref", "_uri"]
+                .iter()
+                .filter_map(move |k| c.get(*k).and_then(serde_json::Value::as_str))
+        })
+        .filter(|l| l.starts_with("noetl://"))
+        .collect();
+    let known = |l: &&str| *l == legacy || Some(*l) == canonical;
+    (!locators.is_empty() && locators.iter().all(known)).then_some(value)
+}
+
+/// Does `v` (itself or at any depth) hold a [`SUMMARY_MARKERS`] key?
+fn contains_summary_marker(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(m) => {
+            SUMMARY_MARKERS.iter().any(|k| m.contains_key(*k))
+                || m.values().any(contains_summary_marker)
+        }
+        serde_json::Value::Array(a) => a.iter().any(contains_summary_marker),
         _ => false,
     }
 }
