@@ -1621,10 +1621,28 @@ const PUSH_VERIFY_TYPES: &[&str] = &["hmac_sha256", "stripe_signature", "bearer"
 /// - `hmac_sha256` — `header` (the signature header) + `secret` (Wallet alias).
 /// - `stripe_signature` — `secret` (Wallet alias for the `whsec_…` endpoint
 ///   secret); `header` optional (default `stripe-signature`); optional
-///   positive-integer `tolerance_secs` replay window (default 300).
+///   positive-integer `tolerance_secs` replay window (default 300); optional
+///   `dedup_event_id` (native YAML boolean, default `false`) asks the gateway
+///   to drop redeliveries of an already-dispatched Stripe event id; optional
+///   `dedup_window_secs` (native positive integer, only together with
+///   `dedup_event_id: true`) sets how long an event id is remembered.  The
+///   server imposes no upper bound: the gateway defaults the window to
+///   259200 s (3 days) and clamps the effective window to 7 days.  The
+///   server only validates and passes these through (noetl/gateway#73).
 /// - `bearer`      — `secret` (Wallet alias for the expected token).
 /// - `pubsub_oidc` — `audience` + `service_account` (Google-signed JWT check;
 ///   the JWKS is public, so no Wallet secret).
+///
+/// `dedup_event_id` / `dedup_window_secs` are only valid for
+/// `stripe_signature`; any other scheme declaring either is rejected.
+///
+/// Like every other check here (verify secret, `tolerance_secs`, ...), the
+/// dedup validation runs for `mode: push` only: a `mode: pull` row is not
+/// validated, yet the ingress endpoint's listener lookup does not check
+/// `mode`.  That gap predates the dedup passthrough and is tracked as a
+/// follow-up.  For dedup specifically, the endpoint's lenient `parse_dedup`
+/// (`src/handlers/ingress.rs`) drops and warns on invalid stored values, so
+/// they never reach the gateway.
 fn validate_push_ingress(spec: &serde_yaml::Value) -> AppResult<()> {
     let ingress = spec.get("ingress").ok_or_else(|| {
         AppError::Validation(
@@ -1691,6 +1709,33 @@ fn validate_push_ingress(spec: &serde_yaml::Value) -> AppResult<()> {
                     ));
                 }
             }
+            let dedup_enabled = match verify.get("dedup_event_id").map(|v| v.as_bool()) {
+                None => false,
+                Some(Some(b)) => b,
+                Some(None) => {
+                    return Err(AppError::Validation(
+                        "subscription 'ingress.verify.dedup_event_id' must be a boolean \
+                         (true or false)"
+                            .into(),
+                    ));
+                }
+            };
+            if let Some(w) = verify.get("dedup_window_secs") {
+                if !w.as_u64().is_some_and(|n| n > 0) {
+                    return Err(AppError::Validation(
+                        "subscription 'ingress.verify.dedup_window_secs' must be a positive \
+                         integer"
+                            .into(),
+                    ));
+                }
+                if !dedup_enabled {
+                    return Err(AppError::Validation(
+                        "subscription 'ingress.verify.dedup_window_secs' requires \
+                         'ingress.verify.dedup_event_id: true'"
+                            .into(),
+                    ));
+                }
+            }
         }
         "bearer" => {
             require("secret")?;
@@ -1700,6 +1745,18 @@ fn validate_push_ingress(spec: &serde_yaml::Value) -> AppResult<()> {
             require("service_account")?;
         }
         _ => unreachable!("verify.type already validated against PUSH_VERIFY_TYPES"),
+    }
+
+    if vtype != "stripe_signature" {
+        for field in ["dedup_event_id", "dedup_window_secs"] {
+            if verify.get(field).is_some() {
+                return Err(AppError::Validation(format!(
+                    "subscription 'ingress.verify.{}' is only valid for verify.type \
+                     'stripe_signature', got '{}'",
+                    field, vtype
+                )));
+            }
+        }
     }
 
     Ok(())
@@ -2373,6 +2430,142 @@ spec:
         );
         let err = validate_subscription_spec(&v).unwrap_err();
         assert!(format!("{err}").contains("tolerance_secs"));
+    }
+
+    fn stripe_dedup_spec(verify_extra: &str) -> serde_yaml::Value {
+        yaml(&format!(
+            r#"
+kind: Subscription
+spec:
+  source: webhook
+  mode: push
+  ingress:
+    gateway_path: /ingress/s
+    verify: {{ type: stripe_signature, secret: a{verify_extra} }}
+  dispatch: {{ playbook: p }}
+"#
+        ))
+    }
+
+    #[test]
+    fn push_stripe_dedup_fields_accepted() {
+        for extra in [
+            "",
+            ", dedup_event_id: true",
+            ", dedup_event_id: false",
+            ", dedup_event_id: true, dedup_window_secs: 3600",
+            ", dedup_event_id: true, dedup_window_secs: 259200, tolerance_secs: 300",
+            // No server upper bound: the gateway clamps (u64::MAX is safe there).
+            ", dedup_event_id: true, dedup_window_secs: 18446744073709551615",
+        ] {
+            let v = stripe_dedup_spec(extra);
+            assert!(
+                validate_subscription_spec(&v).is_ok(),
+                "expected accept for {extra:?}: {:?}",
+                validate_subscription_spec(&v)
+            );
+        }
+    }
+
+    #[test]
+    fn push_stripe_bad_dedup_event_id_rejected() {
+        for extra in [
+            ", dedup_event_id: ~",
+            ", dedup_event_id: null",
+            ", dedup_event_id: 'true'",
+            ", dedup_event_id: \"false\"",
+            ", dedup_event_id: 1",
+            // YAML 1.1 booleans are plain strings under serde_yaml 0.9 (YAML 1.2).
+            ", dedup_event_id: yes",
+            ", dedup_event_id: on",
+        ] {
+            let err = validate_subscription_spec(&stripe_dedup_spec(extra)).unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains("dedup_event_id"), "{extra:?}: {msg}");
+            assert!(msg.contains("boolean"), "{extra:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn push_stripe_bad_dedup_window_rejected() {
+        for extra in [
+            ", dedup_event_id: true, dedup_window_secs: 0",
+            ", dedup_event_id: true, dedup_window_secs: -1",
+            ", dedup_event_id: true, dedup_window_secs: '300'",
+            ", dedup_event_id: true, dedup_window_secs: 1.5",
+            ", dedup_event_id: true, dedup_window_secs: ~",
+        ] {
+            let err = validate_subscription_spec(&stripe_dedup_spec(extra)).unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains("dedup_window_secs"), "{extra:?}: {msg}");
+            assert!(msg.contains("positive integer"), "{extra:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn push_stripe_dedup_window_above_u64_max_rejected_at_parse() {
+        // serde_yaml 0.9 refuses an integer above u64::MAX outright, so the
+        // registration fails as invalid YAML before spec validation runs.
+        let src = "kind: Subscription\nmetadata: { path: s }\nspec:\n  source: webhook\n  \
+                   mode: push\n  ingress:\n    gateway_path: /ingress/s\n    verify: { type: \
+                   stripe_signature, secret: a, dedup_event_id: true, \
+                   dedup_window_secs: 18446744073709551616 }\n  dispatch: { playbook: p }\n";
+        let err = registration_identity(src, "playbook").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("Invalid YAML"), "{msg}");
+        assert!(msg.contains("dedup_window_secs"), "{msg}");
+    }
+
+    #[test]
+    fn push_stripe_dedup_window_without_dedup_enabled_rejected() {
+        for extra in [
+            ", dedup_window_secs: 3600",
+            ", dedup_event_id: false, dedup_window_secs: 3600",
+        ] {
+            let err = validate_subscription_spec(&stripe_dedup_spec(extra)).unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("dedup_window_secs") && msg.contains("dedup_event_id: true"),
+                "{extra:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn push_dedup_fields_rejected_on_non_stripe_types() {
+        let bases = [
+            "type: hmac_sha256, header: X-Sig, secret: a",
+            "type: bearer, secret: a",
+            "type: pubsub_oidc, audience: aud, service_account: sa@x.iam.gserviceaccount.com",
+        ];
+        let extras = [
+            ("dedup_event_id", "dedup_event_id: true"),
+            ("dedup_event_id", "dedup_event_id: false"),
+            ("dedup_event_id", "dedup_event_id: ~"),
+            ("dedup_window_secs", "dedup_window_secs: 3600"),
+            ("dedup_window_secs", "dedup_window_secs: ~"),
+        ];
+        for base in bases {
+            // Positive control: the base subscription is valid without dedup.
+            let ok = yaml(&format!(
+                "kind: Subscription\nspec:\n  source: webhook\n  mode: push\n  ingress:\n    \
+                 gateway_path: /ingress/s\n    verify: {{ {base} }}\n  dispatch: {{ playbook: p }}\n"
+            ));
+            assert!(validate_subscription_spec(&ok).is_ok(), "{base}");
+            for (field, extra) in extras {
+                let v = yaml(&format!(
+                    "kind: Subscription\nspec:\n  source: webhook\n  mode: push\n  ingress:\n    \
+                     gateway_path: /ingress/s\n    verify: {{ {base}, {extra} }}\n  \
+                     dispatch: {{ playbook: p }}\n"
+                ));
+                let err = validate_subscription_spec(&v).unwrap_err();
+                let msg = format!("{err}");
+                assert!(
+                    msg.contains(field) && msg.contains("stripe_signature"),
+                    "{base} + {extra}: {msg}"
+                );
+            }
+        }
     }
 
     #[test]

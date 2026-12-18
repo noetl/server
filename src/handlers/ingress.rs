@@ -79,6 +79,16 @@ pub struct VerifyConfig {
     /// Replay window in seconds (`stripe_signature`; gateway default 300).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tolerance_secs: Option<u64>,
+    /// Drop redeliveries of an already-dispatched Stripe event id
+    /// (`stripe_signature` only; noetl/gateway#73).  Omitted when `false`, so
+    /// responses for subscriptions without dedup are unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dedup_event_id: bool,
+    /// How long the gateway remembers a dispatched event id, in seconds.  Only
+    /// sent together with `dedup_event_id: true`; absent means the gateway
+    /// default (259200 s), and the gateway clamps it to 7 days.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedup_window_secs: Option<u64>,
 }
 
 /// The dispatch config the gateway applies per delivery (mirrors the worker's
@@ -158,6 +168,16 @@ pub async fn get_ingress_config(
         .map(str::to_string);
 
     let tolerance_secs = parse_tolerance_secs(verify_block)?;
+    let dedup = parse_dedup(verify_block, &verify_type);
+    for field in dedup.invalid_fields {
+        // Never log the verify block itself (it names the secret alias).
+        tracing::warn!(
+            listener = %listener,
+            field,
+            "ignoring invalid or inapplicable ingress.verify.{} on stored subscription (gateway default applies)",
+            field
+        );
+    }
 
     // Resolve the verify secret from the Wallet for the schemes that need it.
     let secret = match verify_type.as_str() {
@@ -238,6 +258,8 @@ pub async fn get_ingress_config(
             audience,
             service_account,
             tolerance_secs,
+            dedup_event_id: dedup.event_id,
+            dedup_window_secs: dedup.window_secs,
         },
         dispatch: DispatchConfig {
             playbook,
@@ -312,6 +334,59 @@ fn parse_tolerance_secs(verify_block: &serde_yaml::Value) -> AppResult<Option<u6
     }
 }
 
+/// Stripe event-id dedupe settings passed through to the gateway
+/// (noetl/gateway#73), parsed leniently by [`parse_dedup`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DedupSettings {
+    event_id: bool,
+    window_secs: Option<u64>,
+    /// Fields present on the stored row but ignored, either because the value
+    /// is invalid or because it does not apply (the caller warns).  Each field
+    /// appears at most once.
+    invalid_fields: Vec<&'static str>,
+}
+
+/// Read `verify.dedup_event_id` / `verify.dedup_window_secs`.
+///
+/// Only honoured for `stripe_signature`; other schemes always yield
+/// `false`/`None`.  Lenient by design, since stored rows may predate catalog
+/// validation (or be `mode: pull` rows, which skip push-ingress validation):
+/// a non-boolean `dedup_event_id` (including null) means `false`, a
+/// non-positive-integer window is omitted (gateway default), and a window
+/// without `dedup_event_id: true` is dropped.  Never an error.
+///
+/// Every field that is present but ignored is recorded in `invalid_fields`
+/// so the caller can warn:
+/// - either dedup field on a non-`stripe_signature` scheme;
+/// - a non-boolean `dedup_event_id`;
+/// - `dedup_window_secs` (any value) when `dedup_event_id` is not `true`;
+/// - an invalid `dedup_window_secs` when dedup is enabled.
+fn parse_dedup(verify_block: &serde_yaml::Value, verify_type: &str) -> DedupSettings {
+    let mut out = DedupSettings::default();
+    if verify_type != "stripe_signature" {
+        for field in ["dedup_event_id", "dedup_window_secs"] {
+            if verify_block.get(field).is_some() {
+                out.invalid_fields.push(field);
+            }
+        }
+        return out;
+    }
+    if let Some(v) = verify_block.get("dedup_event_id") {
+        match v.as_bool() {
+            Some(b) => out.event_id = b,
+            None => out.invalid_fields.push("dedup_event_id"),
+        }
+    }
+    if let Some(w) = verify_block.get("dedup_window_secs") {
+        match w.as_u64().filter(|n| *n > 0) {
+            Some(n) if out.event_id => out.window_secs = Some(n),
+            // Dedup not enabled (window dropped) or invalid window: one entry.
+            _ => out.invalid_fields.push("dedup_window_secs"),
+        }
+    }
+    out
+}
+
 async fn resolve_secret_alias(credentials: &CredentialService, alias: &str) -> AppResult<String> {
     let resolved = credentials.get(alias, true, None).await?;
     let data = resolved.data.ok_or_else(|| {
@@ -379,12 +454,149 @@ mod tests {
             audience: None,
             service_account: None,
             tolerance_secs: Some(300),
+            dedup_event_id: false,
+            dedup_window_secs: None,
         })
         .unwrap();
         assert_eq!(v["type"], "stripe_signature");
         assert_eq!(v["secret"], "whsec_x");
         assert_eq!(v["tolerance_secs"], 300);
         assert!(v.get("header").is_none());
+    }
+
+    fn stripe_verify(dedup_event_id: bool, dedup_window_secs: Option<u64>) -> VerifyConfig {
+        VerifyConfig {
+            verify_type: "stripe_signature".into(),
+            header: None,
+            secret: Some("whsec_x".into()),
+            audience: None,
+            service_account: None,
+            tolerance_secs: None,
+            dedup_event_id,
+            dedup_window_secs,
+        }
+    }
+
+    #[test]
+    fn dedup_fields_omitted_when_unset() {
+        let s = serde_json::to_string(&stripe_verify(false, None)).unwrap();
+        // Byte-identical to the pre-dedup response shape.
+        assert_eq!(s, r#"{"type":"stripe_signature","secret":"whsec_x"}"#);
+    }
+
+    #[test]
+    fn dedup_fields_serialized_when_set() {
+        let v = serde_json::to_value(stripe_verify(true, None)).unwrap();
+        assert_eq!(v["dedup_event_id"], true);
+        assert!(v.get("dedup_window_secs").is_none());
+        let v = serde_json::to_value(stripe_verify(true, Some(3600))).unwrap();
+        assert_eq!(v["dedup_event_id"], true);
+        assert_eq!(v["dedup_window_secs"], 3600);
+    }
+
+    fn y(src: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(src).unwrap()
+    }
+
+    fn dedup(src: &str, vtype: &str) -> (bool, Option<u64>, Vec<&'static str>) {
+        let d = parse_dedup(&y(src), vtype);
+        (d.event_id, d.window_secs, d.invalid_fields)
+    }
+
+    #[test]
+    fn dedup_parsing_valid_values_pass_through() {
+        let st = "stripe_signature";
+        assert_eq!(dedup("{type: stripe_signature}", st), (false, None, vec![]));
+        assert_eq!(dedup("{dedup_event_id: false}", st), (false, None, vec![]));
+        assert_eq!(dedup("{dedup_event_id: true}", st), (true, None, vec![]));
+        assert_eq!(
+            dedup("{dedup_event_id: true, dedup_window_secs: 3600}", st),
+            (true, Some(3600), vec![])
+        );
+    }
+
+    #[test]
+    fn dedup_parsing_invalid_stored_values_degrade() {
+        let st = "stripe_signature";
+        for bad in ["~", "'true'", "1"] {
+            assert_eq!(
+                dedup(&format!("{{dedup_event_id: {bad}}}"), st),
+                (false, None, vec!["dedup_event_id"]),
+                "{bad}"
+            );
+        }
+        for bad in ["0", "-1", "'300'", "1.5", "~"] {
+            assert_eq!(
+                dedup(
+                    &format!("{{dedup_event_id: true, dedup_window_secs: {bad}}}"),
+                    st
+                ),
+                (true, None, vec!["dedup_window_secs"]),
+                "{bad}"
+            );
+        }
+        // Invalid flag + valid window: dedup off, window dropped; both warn.
+        assert_eq!(
+            dedup("{dedup_event_id: 'yes', dedup_window_secs: 60}", st),
+            (false, None, vec!["dedup_event_id", "dedup_window_secs"])
+        );
+        // Invalid flag + invalid window: each field reported exactly once.
+        assert_eq!(
+            dedup("{dedup_event_id: ~, dedup_window_secs: 0}", st),
+            (false, None, vec!["dedup_event_id", "dedup_window_secs"])
+        );
+    }
+
+    #[test]
+    fn dedup_window_dropped_and_warned_when_not_enabled() {
+        let st = "stripe_signature";
+        for src in [
+            "{dedup_window_secs: 60}",
+            "{dedup_event_id: false, dedup_window_secs: 60}",
+            // Invalid window without dedup: still a single entry.
+            "{dedup_window_secs: 0}",
+            "{dedup_event_id: false, dedup_window_secs: ~}",
+        ] {
+            assert_eq!(
+                dedup(src, st),
+                (false, None, vec!["dedup_window_secs"]),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_never_emitted_for_non_stripe_types_but_warned() {
+        for vtype in ["hmac_sha256", "bearer", "pubsub_oidc"] {
+            assert_eq!(
+                dedup("{dedup_event_id: true, dedup_window_secs: 60}", vtype),
+                (false, None, vec!["dedup_event_id", "dedup_window_secs"]),
+                "{vtype}"
+            );
+            assert_eq!(
+                dedup("{dedup_event_id: false}", vtype),
+                (false, None, vec!["dedup_event_id"]),
+                "{vtype}"
+            );
+            assert_eq!(
+                dedup("{dedup_window_secs: ~}", vtype),
+                (false, None, vec!["dedup_window_secs"]),
+                "{vtype}"
+            );
+            assert_eq!(dedup("{}", vtype), (false, None, vec![]), "{vtype}");
+        }
+    }
+
+    #[test]
+    fn dedup_flag_honours_yaml_tags_like_window() {
+        // as_bool()/as_u64() both strip custom tags, so the two fields agree.
+        assert_eq!(
+            dedup(
+                "{dedup_event_id: !foo true, dedup_window_secs: !foo 60}",
+                "stripe_signature"
+            ),
+            (true, Some(60), vec![])
+        );
     }
 
     #[test]
