@@ -1635,6 +1635,14 @@ const PUSH_VERIFY_TYPES: &[&str] = &["hmac_sha256", "stripe_signature", "bearer"
 ///
 /// `dedup_event_id` / `dedup_window_secs` are only valid for
 /// `stripe_signature`; any other scheme declaring either is rejected.
+///
+/// Like every other check here (verify secret, `tolerance_secs`, ...), the
+/// dedup validation runs for `mode: push` only: a `mode: pull` row is not
+/// validated, yet the ingress endpoint's listener lookup does not check
+/// `mode`.  That gap predates the dedup passthrough and is tracked as a
+/// follow-up.  For dedup specifically, the endpoint's lenient `parse_dedup`
+/// (`src/handlers/ingress.rs`) drops and warns on invalid stored values, so
+/// they never reach the gateway.
 fn validate_push_ingress(spec: &serde_yaml::Value) -> AppResult<()> {
     let ingress = spec.get("ingress").ok_or_else(|| {
         AppError::Validation(
@@ -1701,10 +1709,10 @@ fn validate_push_ingress(spec: &serde_yaml::Value) -> AppResult<()> {
                     ));
                 }
             }
-            let dedup_enabled = match verify.get("dedup_event_id") {
+            let dedup_enabled = match verify.get("dedup_event_id").map(|v| v.as_bool()) {
                 None => false,
-                Some(serde_yaml::Value::Bool(b)) => *b,
-                Some(_) => {
+                Some(Some(b)) => b,
+                Some(None) => {
                     return Err(AppError::Validation(
                         "subscription 'ingress.verify.dedup_event_id' must be a boolean \
                          (true or false)"
@@ -2447,6 +2455,8 @@ spec:
             ", dedup_event_id: false",
             ", dedup_event_id: true, dedup_window_secs: 3600",
             ", dedup_event_id: true, dedup_window_secs: 259200, tolerance_secs: 300",
+            // No server upper bound: the gateway clamps (u64::MAX is safe there).
+            ", dedup_event_id: true, dedup_window_secs: 18446744073709551615",
         ] {
             let v = stripe_dedup_spec(extra);
             assert!(
@@ -2465,6 +2475,9 @@ spec:
             ", dedup_event_id: 'true'",
             ", dedup_event_id: \"false\"",
             ", dedup_event_id: 1",
+            // YAML 1.1 booleans are plain strings under serde_yaml 0.9 (YAML 1.2).
+            ", dedup_event_id: yes",
+            ", dedup_event_id: on",
         ] {
             let err = validate_subscription_spec(&stripe_dedup_spec(extra)).unwrap_err();
             let msg = format!("{err}");
@@ -2487,6 +2500,20 @@ spec:
             assert!(msg.contains("dedup_window_secs"), "{extra:?}: {msg}");
             assert!(msg.contains("positive integer"), "{extra:?}: {msg}");
         }
+    }
+
+    #[test]
+    fn push_stripe_dedup_window_above_u64_max_rejected_at_parse() {
+        // serde_yaml 0.9 refuses an integer above u64::MAX outright, so the
+        // registration fails as invalid YAML before spec validation runs.
+        let src = "kind: Subscription\nmetadata: { path: s }\nspec:\n  source: webhook\n  \
+                   mode: push\n  ingress:\n    gateway_path: /ingress/s\n    verify: { type: \
+                   stripe_signature, secret: a, dedup_event_id: true, \
+                   dedup_window_secs: 18446744073709551616 }\n  dispatch: { playbook: p }\n";
+        let err = registration_identity(src, "playbook").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("Invalid YAML"), "{msg}");
+        assert!(msg.contains("dedup_window_secs"), "{msg}");
     }
 
     #[test]
