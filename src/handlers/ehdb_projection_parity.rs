@@ -42,9 +42,22 @@
 //! | :-- | :-- |
 //! | presence | an authoritative row exists ⇒ the tier holds ≥1 record for that execution |
 //! | currency | the tier's highest `version` equals the authoritative `version` |
-//! | content | at that version, `checksum` and `applied_count` agree |
+//! | content | on the newest record at that version, whatever its writer, `checksum` and `applied_count` are present and agree |
 //! | monotonicity | the tier's records, in `global_sequence` order, carry non-decreasing `version`s |
 //! | identifiability | every tier record parses and names a `version` |
+//!
+//! "Newest" in the content row means greatest `global_sequence` among the
+//! records at the incumbent's version, with or without a `mirror_source`. The
+//! tier is append-only and both `materialize_from_wal` and the server mirror
+//! can append records at one version; when the tier is current
+//! (`tier_version == auth.version`) the serve/read paths pick max
+//! (`version`, `global_sequence`), so that is the record compared
+//! (noetl/server#652). If several records at that version tie on the greatest
+//! `global_sequence` (only possible when the relay omitted it and it defaulted
+//! to 0), there is no unique newest record: that is reported as `order` and the
+//! content checks are skipped for the version. A newest record with no
+//! `checksum` or no usable `applied_count` is `unidentified` (once per record),
+//! never agreement.
 //!
 //! **Content parity is a digest the incumbent authored.** `orch_snapshot::save`
 //! computes `sha256(snapshot)` for the row it stores and the mirror carries it
@@ -167,9 +180,13 @@ pub enum DivergenceKind {
     /// Same version, different `applied_count`.
     AppliedCount,
     /// The tier's versions do not ascend with `global_sequence` — a record was
-    /// lost, duplicated, or written out of order.
+    /// lost, duplicated, or written out of order. Also: several records at the
+    /// incumbent's version tie on the greatest `global_sequence`, so no record
+    /// is uniquely the newest.
     Order,
-    /// A tier record that does not parse, or carries no `version`. It cannot be
+    /// A tier record that does not parse, or carries no `version` (also: the
+    /// newest record at the incumbent's version lacks a `checksum` or a usable
+    /// `applied_count`). It cannot be
     /// compared, which is not the same as agreeing.
     Unidentified,
     /// A record whose `version` is the incumbent's but carries only a digest.
@@ -363,47 +380,141 @@ pub fn compare_cross_store(
     // checksum against a record for a DIFFERENT version would report a content
     // divergence for what is only a stale mirror, and the operator would go
     // looking for corruption that is not there.
-    if let Some(at_version) = by_seq.iter().find(|p| p.version == auth.version) {
+    //
+    // Within that revision, the record compared is the NEWEST one at the
+    // incumbent's version (greatest `global_sequence`), regardless of writer:
+    // a record with no `mirror_source`, or any `mirror_source`, is eligible.
+    // The tier is append-only, and more than one writer can append a record at
+    // the same version — `materialize_from_wal` and the server mirror both do
+    // (noetl/server#652). When the tier is current (tier_version ==
+    // auth.version), the serve/read paths pick max (version, global_sequence),
+    // so that is the record whose content matters. Comparing the OLDEST record
+    // at the version instead would report a divergence the served state does
+    // not have (an earlier WAL-materialised record that a later server record
+    // superseded), and would hide one it does have (a later record that
+    // diverges after an earlier one agreed). When the tier is ahead
+    // (tier_version > auth.version), the compared record is not the served
+    // one; the check then answers whether the tier holds the incumbent's
+    // revision correctly.
+    //
+    // Rollout note: because content is judged on the record the tier would
+    // serve, a later record from another writer (any non-server
+    // `mirror_source`, e.g. `postgres`, `wal_spine`, `ehdb_tier`) that
+    // disagrees with an earlier, agreeing server record at the same version is
+    // now REPORTED, where the old oldest-record selection hid it. That is
+    // intended — it is what a reader would get — and may surface as new
+    // divergences after deploy. The WAL-spine dedup follow-up addresses the
+    // underlying writer asymmetry.
+    //
+    // The store assigns a unique `global_sequence` per tier record, but
+    // `parse_tier_body` defaults a missing or non-u64 relay `global_sequence`
+    // to 0. If more than one record at the incumbent's version shares the
+    // greatest sequence there, there is no unique newest record: the readers
+    // do not agree on which one wins (the serve path, `ehdb_projection_read.rs`
+    // ~378, keeps the last equal element; `stored_projection_full` keeps the
+    // first), so any record picked here could be the one a reader does not
+    // serve. That is reported as `order` and the content checks (checksum,
+    // applied_count, missing body) are skipped for that version rather than
+    // judged on an arbitrary pick. Changing the default-to-0 and aligning the
+    // readers is a cross-reader follow-up.
+    let max_seq_at_version = by_seq
+        .iter()
+        .filter(|p| p.version == auth.version)
+        .map(|p| p.global_sequence)
+        .max();
+    let tied_at_version: Vec<&MirroredSnapshot> = match max_seq_at_version {
+        Some(max_seq) => by_seq
+            .iter()
+            .filter(|p| p.version == auth.version && p.global_sequence == max_seq)
+            .collect(),
+        None => Vec::new(),
+    };
+    if tied_at_version.len() > 1 {
+        divergences.push(Divergence {
+            kind: DivergenceKind::Order,
+            detail: format!(
+                "{} tier records at version {} share the greatest tier seq {} at that \
+                 version, so there is no unique newest record and content parity cannot \
+                 be evaluated (execution {})",
+                tied_at_version.len(),
+                auth.version,
+                tied_at_version[0].global_sequence,
+                auth.execution_id
+            ),
+        });
+    } else if let Some(at_version) = tied_at_version.first() {
+        let no_checksum = at_version.checksum.is_none();
+        let no_applied_count = at_version.applied_count.is_none();
+        if no_checksum && no_applied_count {
+            // One record, one `unidentified`: it carries neither value, so
+            // neither content check can be evaluated.
+            divergences.push(Divergence {
+                kind: DivergenceKind::Unidentified,
+                detail: format!(
+                    "the tier record at version {} (tier seq {}) carries neither a checksum \
+                     nor a usable applied_count, so content and applied_count parity cannot \
+                     be evaluated (execution {})",
+                    auth.version, at_version.global_sequence, auth.execution_id
+                ),
+            });
+        }
         match at_version.checksum.as_deref() {
             Some(c) if c != auth.checksum => divergences.push(Divergence {
                 kind: DivergenceKind::Checksum,
                 detail: format!(
-                    "at version {}: tier checksum {} != incumbent {} — the tier holds \
-                     different content for the revision it claims (execution {})",
+                    "at version {} (tier seq {}): tier checksum {} != incumbent {} — the \
+                     tier holds different content for the revision it claims (execution {})",
                     auth.version,
+                    at_version.global_sequence,
                     truncate(c, 16),
                     truncate(&auth.checksum, 16),
                     auth.execution_id
                 ),
             }),
             Some(_) => {}
+            None if no_applied_count => {} // reported above, once
             None => divergences.push(Divergence {
                 kind: DivergenceKind::Unidentified,
                 detail: format!(
-                    "the tier record at version {} carries no checksum, so content parity \
-                     cannot be evaluated (execution {})",
-                    auth.version, auth.execution_id
+                    "the tier record at version {} (tier seq {}) carries no checksum, so \
+                     content parity cannot be evaluated (execution {})",
+                    auth.version, at_version.global_sequence, auth.execution_id
                 ),
             }),
         }
-        if let Some(ac) = at_version.applied_count {
-            if ac != auth.applied_count {
-                divergences.push(Divergence {
-                    kind: DivergenceKind::AppliedCount,
-                    detail: format!(
-                        "at version {}: tier applied_count {ac} != incumbent {} (execution {})",
-                        auth.version, auth.applied_count, auth.execution_id
-                    ),
-                });
-            }
+        // A missing, null or unparsable `applied_count` is `unidentified`, not
+        // agreement: both tier writers (the server mirror and
+        // `materialize_from_wal`) have always written it, so its absence is
+        // not a legacy shape to forgive. Unequal valid values are
+        // `applied_count`.
+        match at_version.applied_count {
+            Some(ac) if ac != auth.applied_count => divergences.push(Divergence {
+                kind: DivergenceKind::AppliedCount,
+                detail: format!(
+                    "at version {} (tier seq {}): tier applied_count {ac} != incumbent {} \
+                     (execution {})",
+                    auth.version, at_version.global_sequence, auth.applied_count, auth.execution_id
+                ),
+            }),
+            Some(_) => {}
+            None if no_checksum => {} // reported above, once
+            None => divergences.push(Divergence {
+                kind: DivergenceKind::Unidentified,
+                detail: format!(
+                    "the tier record at version {} (tier seq {}) carries no usable \
+                     applied_count, so applied_count parity cannot be evaluated \
+                     (execution {})",
+                    auth.version, at_version.global_sequence, auth.execution_id
+                ),
+            }),
         }
         if !at_version.has_snapshot_body {
             divergences.push(Divergence {
                 kind: DivergenceKind::MissingBody,
                 detail: format!(
-                    "the tier record at version {} carries no `snapshot` body — this tier \
-                     could be verified but not served from (execution {})",
-                    auth.version, auth.execution_id
+                    "the tier record at version {} (tier seq {}) carries no `snapshot` body — \
+                     this tier could be verified but not served from (execution {})",
+                    auth.version, at_version.global_sequence, auth.execution_id
                 ),
             });
         }
@@ -1393,6 +1504,364 @@ mod tests {
         let recs = parse_tier_body(&good).expect("a well-formed body must parse");
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].global_sequence, 1);
+    }
+
+    // ---- noetl/server#652: newest record at the incumbent's version --------
+    //
+    // The tier is append-only and more than one writer (`materialize_from_wal`
+    // and the server mirror) can append a record at one version. Content is
+    // judged on the record with the greatest `global_sequence` at that
+    // version, regardless of `mirror_source` — the record the serve path picks.
+
+    /// A tier record at `version` with an explicit `mirror_source`
+    /// (`None` = a legacy record written before the field existed).
+    /// `mirror_source` is deliberately carried even though `parse_record`
+    /// ignores it: it guards against a future writer filter sneaking in.
+    fn sourced_record(
+        seq: u64,
+        version: i64,
+        checksum: &str,
+        applied: i64,
+        source: Option<&str>,
+    ) -> MirroredRecord {
+        let mut v = json!({
+            "execution_id": 1,
+            "version": version,
+            "checksum": checksum,
+            "applied_count": applied,
+            "snapshot": {"steps": {"a": "done"}},
+        });
+        if let Some(s) = source {
+            v["mirror_source"] = json!(s);
+        }
+        MirroredRecord {
+            global_sequence: seq,
+            payload: v.to_string(),
+        }
+    }
+
+    /// A digest that is not the incumbent's.
+    const BAD_SUM: &str = "8c740d8200000000";
+
+    /// A record at the incumbent's version that agrees with it on every axis.
+    fn good(seq: u64, source: Option<&str>) -> MirroredRecord {
+        let a = control_auth();
+        sourced_record(seq, a.version, &a.checksum, a.applied_count, source)
+    }
+
+    /// At the incumbent's version, same digest, different `applied_count`.
+    fn bad_applied(seq: u64, source: Option<&str>) -> MirroredRecord {
+        let a = control_auth();
+        sourced_record(seq, a.version, &a.checksum, 999, source)
+    }
+
+    /// At the incumbent's version, same `applied_count`, different digest.
+    fn bad_checksum(seq: u64, source: Option<&str>) -> MirroredRecord {
+        let a = control_auth();
+        sourced_record(seq, a.version, BAD_SUM, a.applied_count, source)
+    }
+
+    /// At the incumbent's version, all fields but `snapshot` (digest only).
+    fn without_body(seq: u64) -> MirroredRecord {
+        let a = control_auth();
+        let payload = json!({
+            "version": a.version,
+            "checksum": a.checksum,
+            "applied_count": a.applied_count,
+            "mirror_source": "wal_spine",
+        });
+        MirroredRecord {
+            global_sequence: seq,
+            payload: payload.to_string(),
+        }
+    }
+
+    /// At the incumbent's version, all fields but `checksum`.
+    fn without_checksum(seq: u64) -> MirroredRecord {
+        let a = control_auth();
+        let payload = json!({
+            "version": a.version,
+            "applied_count": a.applied_count,
+            "snapshot": {"steps": {"a": "done"}},
+            "mirror_source": "wal_spine",
+        });
+        MirroredRecord {
+            global_sequence: seq,
+            payload: payload.to_string(),
+        }
+    }
+
+    const SERVER: Option<&str> = Some("server");
+    const WAL: Option<&str> = Some("wal_spine");
+
+    /// Compare: two older revisions, then `tail` at the incumbent's version.
+    fn compare_tail(tail: Vec<MirroredRecord>) -> CrossStoreReport {
+        let auth = control_auth();
+        let mut records = vec![
+            control_record(1, 9_001, "aaaa", 4),
+            control_record(2, 9_002, "bbbb", 8),
+        ];
+        records.extend(tail);
+        compare_cross_store(&auth, &records)
+    }
+
+    #[test]
+    fn newer_matching_server_record_supersedes_older_wal_applied_count() {
+        // Fails on the oldest-at-version selection: the older WAL record's
+        // applied_count would be reported though the served record agrees.
+        let r = compare_tail(vec![bad_applied(3, WAL), good(4, SERVER)]);
+        assert!(r.holds, "newest record matches; got {:?}", r.divergences);
+        assert_eq!(r.tier_version, Some(control_auth().version));
+    }
+
+    #[test]
+    fn newer_non_server_record_with_different_applied_count_is_reported() {
+        let r = compare_tail(vec![good(3, SERVER), bad_applied(4, WAL)]);
+        assert!(!r.holds);
+        assert_eq!(r.kinds(), vec!["applied_count"]);
+    }
+
+    #[test]
+    fn newer_matching_record_supersedes_older_bad_checksum() {
+        let r = compare_tail(vec![bad_checksum(3, WAL), good(4, SERVER)]);
+        assert!(r.holds, "newest record matches; got {:?}", r.divergences);
+    }
+
+    #[test]
+    fn newer_record_with_bad_checksum_is_reported_after_older_good_one() {
+        let r = compare_tail(vec![good(3, SERVER), bad_checksum(4, WAL)]);
+        assert!(!r.holds);
+        assert_eq!(r.kinds(), vec!["checksum"]);
+    }
+
+    // Invariant check, not a regression test for #652: records are sorted by
+    // `global_sequence` before selection, so this also passed before the fix.
+    #[test]
+    fn same_version_selection_is_independent_of_input_order() {
+        let tails = vec![
+            vec![bad_applied(3, WAL), good(4, SERVER)],
+            vec![good(3, SERVER), bad_applied(4, WAL)],
+            vec![bad_checksum(3, WAL), good(4, SERVER)],
+            vec![good(3, SERVER), bad_checksum(4, WAL)],
+            vec![without_body(3), good(4, SERVER)],
+            vec![good(3, SERVER), without_checksum(4)],
+        ];
+        for tail in tails {
+            let forward = compare_tail(tail.clone());
+            let mut reversed = tail;
+            reversed.reverse();
+            let mut all = vec![
+                control_record(2, 9_002, "bbbb", 8),
+                control_record(1, 9_001, "aaaa", 4),
+            ];
+            all.splice(0..0, reversed);
+            let backward = compare_cross_store(&control_auth(), &all);
+            assert_eq!(forward, backward, "input order must not change the verdict");
+        }
+    }
+
+    #[test]
+    fn legacy_record_without_mirror_source_is_still_compared() {
+        // The newest record at the version is legacy (no mirror_source) and
+        // diverges: it must be compared, not skipped for the older server one.
+        let r = compare_tail(vec![good(3, SERVER), bad_applied(4, None)]);
+        assert!(!r.holds);
+        assert_eq!(r.kinds(), vec!["applied_count"]);
+
+        let r = compare_tail(vec![good(3, SERVER), bad_checksum(4, None)]);
+        assert!(!r.holds);
+        assert_eq!(r.kinds(), vec!["checksum"]);
+
+        // A newer legacy record that agrees supersedes an older bad one.
+        let r = compare_tail(vec![bad_applied(3, WAL), good(4, None)]);
+        assert!(
+            r.holds,
+            "legacy newest record matches; got {:?}",
+            r.divergences
+        );
+    }
+
+    #[test]
+    fn missing_body_is_evaluated_on_the_newest_same_version_record() {
+        // Older digest-only, newer full body: holds.
+        let r = compare_tail(vec![without_body(3), good(4, SERVER)]);
+        assert!(r.holds, "newest record has a body; got {:?}", r.divergences);
+
+        // Older full body, newer digest-only: missing_body.
+        let r = compare_tail(vec![good(3, SERVER), without_body(4)]);
+        assert!(!r.holds);
+        assert_eq!(r.kinds(), vec!["missing_body"]);
+    }
+
+    #[test]
+    fn missing_checksum_is_evaluated_on_the_newest_same_version_record() {
+        // Older checksum-less, newer complete: holds.
+        let r = compare_tail(vec![without_checksum(3), good(4, SERVER)]);
+        assert!(
+            r.holds,
+            "newest record has a checksum; got {:?}",
+            r.divergences
+        );
+
+        // Older complete, newer checksum-less: unidentified.
+        let r = compare_tail(vec![good(3, SERVER), without_checksum(4)]);
+        assert!(!r.holds);
+        assert_eq!(r.kinds(), vec!["unidentified"]);
+    }
+
+    #[test]
+    fn rewind_to_incumbent_version_compares_the_newest_record_there() {
+        // good at auth.version, then auth.version+1, then a bad applied_count
+        // record back at auth.version with the highest sequence. The rewind is
+        // an `order` divergence; the tier's highest version is auth.version+1,
+        // so `ahead_version` fires too; and content is judged on the NEWEST
+        // record at auth.version (seq 5), not the earlier agreeing one (seq 3).
+        let a = control_auth();
+        let r = compare_tail(vec![
+            good(3, SERVER),
+            sourced_record(4, a.version + 1, "eeee", 13, SERVER),
+            bad_applied(5, WAL),
+        ]);
+        assert!(!r.holds);
+        assert_eq!(r.kinds(), vec!["ahead_version", "applied_count", "order"]);
+        assert_eq!(r.tier_version, Some(a.version + 1));
+        let applied = r
+            .divergences
+            .iter()
+            .find(|d| d.kind == DivergenceKind::AppliedCount)
+            .expect("applied_count divergence");
+        assert!(applied.detail.contains("tier seq 5"), "{}", applied.detail);
+    }
+
+    #[test]
+    fn unparsable_newest_record_is_unidentified_and_content_uses_newest_parsable() {
+        // Current behaviour: an unparsable record has no known version, so it
+        // cannot be "the newest record at auth.version". It is reported as
+        // `unidentified`, and content is judged on the newest PARSABLE record
+        // at auth.version.
+        let unparsable = |seq: u64, payload: &str| MirroredRecord {
+            global_sequence: seq,
+            payload: payload.to_string(),
+        };
+        let a = control_auth();
+        // Not JSON, and JSON without a `version`.
+        for bad in [
+            "{not json".to_string(),
+            json!({"checksum": a.checksum, "applied_count": a.applied_count}).to_string(),
+        ] {
+            // Newest parsable record agrees: only `unidentified`.
+            let r = compare_tail(vec![good(3, SERVER), unparsable(4, &bad)]);
+            assert!(!r.holds);
+            assert_eq!(r.kinds(), vec!["unidentified"]);
+            assert_eq!(r.tier_version, Some(a.version));
+
+            // Newest parsable record diverges: reported alongside `unidentified`.
+            let r = compare_tail(vec![bad_applied(3, WAL), unparsable(4, &bad)]);
+            assert!(!r.holds);
+            assert_eq!(r.kinds(), vec!["applied_count", "unidentified"]);
+        }
+    }
+
+    /// At the incumbent's version, with `applied_count` set to `applied`
+    /// (`None` = the key is absent) and, optionally, no `checksum`.
+    fn with_applied_value(
+        seq: u64,
+        applied: Option<serde_json::Value>,
+        with_checksum: bool,
+    ) -> MirroredRecord {
+        let a = control_auth();
+        let mut v = json!({
+            "version": a.version,
+            "snapshot": {"steps": {"a": "done"}},
+            "mirror_source": "wal_spine",
+        });
+        if with_checksum {
+            v["checksum"] = json!(a.checksum);
+        }
+        if let Some(ac) = applied {
+            v["applied_count"] = ac;
+        }
+        MirroredRecord {
+            global_sequence: seq,
+            payload: v.to_string(),
+        }
+    }
+
+    fn unidentified_count(r: &CrossStoreReport) -> usize {
+        r.divergences
+            .iter()
+            .filter(|d| d.kind == DivergenceKind::Unidentified)
+            .count()
+    }
+
+    #[test]
+    fn newest_record_without_usable_applied_count_is_unidentified() {
+        // Absent, null and unparsable all count as "no usable applied_count".
+        for applied in [None, Some(json!(null)), Some(json!("twelve"))] {
+            let newest = || with_applied_value(4, applied.clone(), true);
+            // Older record agrees: still unidentified, never agreement.
+            let r = compare_tail(vec![good(3, SERVER), newest()]);
+            assert!(!r.holds, "{applied:?}: {:?}", r.divergences);
+            assert_eq!(r.kinds(), vec!["unidentified"]);
+            assert_eq!(unidentified_count(&r), 1);
+            let d = &r.divergences[0];
+            assert!(d.detail.contains("no usable applied_count"), "{}", d.detail);
+            assert!(d.detail.contains("tier seq 4"), "{}", d.detail);
+
+            // Older record diverges: the newest one is judged, and it is the
+            // missing count that is reported, not the older one's mismatch.
+            let r = compare_tail(vec![bad_applied(3, WAL), newest()]);
+            assert!(!r.holds);
+            assert_eq!(r.kinds(), vec!["unidentified"]);
+            assert_eq!(unidentified_count(&r), 1);
+        }
+    }
+
+    #[test]
+    fn newest_record_without_checksum_or_applied_count_is_one_unidentified() {
+        let r = compare_tail(vec![good(3, SERVER), with_applied_value(4, None, false)]);
+        assert!(!r.holds);
+        assert_eq!(r.kinds(), vec!["unidentified"]);
+        // One record, one `unidentified` — not one per missing field.
+        assert_eq!(unidentified_count(&r), 1, "{:?}", r.divergences);
+        let d = &r.divergences[0];
+        assert!(d.detail.contains("neither a checksum"), "{}", d.detail);
+        assert!(d.detail.contains("tier seq 4"), "{}", d.detail);
+    }
+
+    #[test]
+    fn tied_greatest_sequence_at_version_is_order_and_skips_content() {
+        // Two records at auth.version share the greatest sequence (what the
+        // relay omitting `global_sequence` would produce): no unique newest
+        // record, so `order` and no content verdict — whichever pair of
+        // contents is tied, and whatever the input order.
+        let tails = vec![
+            vec![good(4, SERVER), bad_applied(4, WAL)],
+            vec![good(4, SERVER), bad_checksum(4, WAL)],
+            vec![good(4, SERVER), without_body(4)],
+            vec![good(4, SERVER), good(4, WAL)],
+            vec![good(3, SERVER), bad_applied(4, WAL), good(4, SERVER)],
+        ];
+        for tail in tails {
+            let forward = compare_tail(tail.clone());
+            assert!(!forward.holds);
+            assert_eq!(forward.kinds(), vec!["order"], "{:?}", forward.divergences);
+            assert_eq!(forward.tier_version, Some(control_auth().version));
+            let d = &forward.divergences[0];
+            assert!(d.detail.contains("2 tier records"), "{}", d.detail);
+            assert!(d.detail.contains("version 9003"), "{}", d.detail);
+            assert!(d.detail.contains("tier seq 4"), "{}", d.detail);
+
+            let mut reversed = tail;
+            reversed.reverse();
+            let mut all = vec![
+                control_record(2, 9_002, "bbbb", 8),
+                control_record(1, 9_001, "aaaa", 4),
+            ];
+            all.splice(0..0, reversed);
+            let backward = compare_cross_store(&control_auth(), &all);
+            assert_eq!(forward, backward, "input order must not change the verdict");
+        }
     }
 
     #[test]
