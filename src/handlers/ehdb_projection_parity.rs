@@ -44,7 +44,7 @@
 //! | currency | the tier's highest `version` equals the authoritative `version` |
 //! | content | on the newest record at that version, whatever its writer, `checksum` and `applied_count` are present and agree |
 //! | monotonicity | the tier's records, in `global_sequence` order, carry non-decreasing `version`s |
-//! | identifiability | every tier record parses and names a `version` |
+//! | identifiability | every tier record parses, names a `version`, and carries a u64 `global_sequence` |
 //!
 //! "Newest" in the content row means greatest `global_sequence` among the
 //! records at the incumbent's version, with or without a `mirror_source`. The
@@ -52,12 +52,21 @@
 //! can append records at one version; when the tier is current
 //! (`tier_version == auth.version`) the serve/read paths pick max
 //! (`version`, `global_sequence`), so that is the record compared
-//! (noetl/server#652). If several records at that version tie on the greatest
-//! `global_sequence` (only possible when the relay omitted it and it defaulted
-//! to 0), there is no unique newest record: that is reported as `order` and the
-//! content checks are skipped for the version. A newest record with no
+//! (noetl/server#652). A record whose outer `global_sequence` is missing or not
+//! a u64 is `unidentified`, never ranked at a default. If several records at
+//! that version tie on the greatest `global_sequence` (the store assigns one
+//! per record, so this is a relay or store defect, but the relay JSON can carry
+//! it: two records with the same valid u64, byte-identical duplicates
+//! included), there is no unique newest record: that is reported as `order`
+//! and the content checks are skipped for the version. A newest record with no
 //! `checksum` or no usable `applied_count` is `unidentified` (once per record),
 //! never agreement.
+//!
+//! Only the payload's `checksum` field is read here. Both writers set it (the
+//! server mirror carries the incumbent's `sha256(snapshot)`;
+//! `materialize_from_wal` writes its fold digest as both `digest` and
+//! `checksum`). The fold module's readers (`stored_projection(_full)`) prefer
+//! `digest` and fall back to `checksum`.
 //!
 //! **Content parity is a digest the incumbent authored.** `orch_snapshot::save`
 //! computes `sha256(snapshot)` for the row it stores and the mirror carries it
@@ -103,6 +112,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
 
+// The serve path's integer-or-string reader, shared with the fold module's
+// record selection, so all three readers accept the same `version` shapes.
+use crate::handlers::ehdb_projection_read::read_i64;
 use crate::state::AppState;
 
 /// The tier name, on every metric label and on the relay path.
@@ -139,7 +151,11 @@ pub struct AuthoritativeSnapshot {
 /// One record read back from the tier, before parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirroredRecord {
-    pub global_sequence: u64,
+    /// The relay's outer `global_sequence`, or `None` when it was missing or
+    /// not a u64 (see `parse_global_sequence`). Never defaulted: a record
+    /// without one cannot be ordered, so [`compare_cross_store`] counts it as
+    /// unidentified (noetl/server#652).
+    pub global_sequence: Option<u64>,
     pub payload: String,
 }
 
@@ -184,7 +200,8 @@ pub enum DivergenceKind {
     /// incumbent's version tie on the greatest `global_sequence`, so no record
     /// is uniquely the newest.
     Order,
-    /// A tier record that does not parse, or carries no `version` (also: the
+    /// A tier record that does not parse, or carries no `version` or no valid
+    /// u64 `global_sequence` (also: the
     /// newest record at the incumbent's version lacks a `checksum` or a usable
     /// `applied_count`). It cannot be
     /// compared, which is not the same as agreeing.
@@ -251,20 +268,14 @@ impl CrossStoreReport {
     }
 }
 
-fn read_i64(v: &serde_json::Value) -> Option<i64> {
-    match v {
-        serde_json::Value::Number(n) => n.as_i64(),
-        serde_json::Value::String(s) => s.parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
-/// Parse one tier record. `None` when it carries no usable `version`.
+/// Parse one tier record. `None` when it carries no valid `global_sequence` or
+/// no usable `version`.
 fn parse_record(rec: &MirroredRecord) -> Option<MirroredSnapshot> {
+    let global_sequence = rec.global_sequence?;
     let v: serde_json::Value = serde_json::from_str(&rec.payload).ok()?;
     let version = v.get("version").and_then(read_i64)?;
     Some(MirroredSnapshot {
-        global_sequence: rec.global_sequence,
+        global_sequence,
         version,
         checksum: v
             .get("checksum")
@@ -300,8 +311,9 @@ pub fn compare_cross_store(
         divergences.push(Divergence {
             kind: DivergenceKind::Unidentified,
             detail: format!(
-                "{unparsed} of {} tier record(s) do not parse or carry no `version`; they \
-                 cannot be compared, which is not the same as agreeing",
+                "{unparsed} of {} tier record(s) do not parse, or carry no `version` or no \
+                 valid `global_sequence`; they cannot be compared, which is not the same \
+                 as agreeing",
                 records.len()
             ),
         });
@@ -348,12 +360,52 @@ pub fn compare_cross_store(
     }
 
     // ---- currency --------------------------------------------------------
-    let newest = by_seq
-        .iter()
-        .max_by_key(|p| (p.version, p.global_sequence))
-        .expect("parsed is non-empty");
-    let tier_version = newest.version;
-    if tier_version < auth.version {
+    // The tier's newest record is the UNIQUE greatest (version,
+    // global_sequence), the rule the fold and read paths use
+    // (`select_unique_newest`). A tie there means no reader would serve
+    // anything (both refuse it as ambiguous), so it is `order`, not a currency
+    // verdict: reporting the tied version as `stale_version` would make it
+    // forgivable as `pending_mirror` inside the lag window while the readers
+    // refuse it (noetl/server#652). Both tied records share the version, so
+    // `tier_version` is still well defined. A tie at `auth.version` is
+    // reported once, by the content check below, which also skips content.
+    use crate::handlers::ehdb_projection_read::{select_unique_newest, UniqueNewest};
+    let newest_key = |p: &MirroredSnapshot| (p.version, p.global_sequence);
+    let (tier_version, newest_tied) = match select_unique_newest(&by_seq, newest_key) {
+        UniqueNewest::Empty => unreachable!("parsed is non-empty"),
+        UniqueNewest::Unique(n) => (n.version, false),
+        UniqueNewest::Ambiguous => {
+            let top = by_seq
+                .iter()
+                .max_by_key(|p| newest_key(p))
+                .expect("parsed is non-empty");
+            (top.version, true)
+        }
+    };
+    if newest_tied {
+        if tier_version != auth.version {
+            let top_seq = by_seq
+                .iter()
+                .filter(|p| p.version == tier_version)
+                .map(|p| p.global_sequence)
+                .max()
+                .expect("the tied version has records");
+            let tied = by_seq
+                .iter()
+                .filter(|p| newest_key(p) == (tier_version, top_seq))
+                .count();
+            divergences.push(Divergence {
+                kind: DivergenceKind::Order,
+                detail: format!(
+                    "{tied} tier records share the tier's greatest (version {tier_version}, \
+                     tier seq {top_seq}), so the tier has no unique newest record and no \
+                     reader would serve one; currency against the incumbent's version {} \
+                     cannot be evaluated (execution {})",
+                    auth.version, auth.execution_id
+                ),
+            });
+        }
+    } else if tier_version < auth.version {
         divergences.push(Divergence {
             kind: DivergenceKind::StaleVersion,
             detail: format!(
@@ -406,17 +458,21 @@ pub fn compare_cross_store(
     // divergences after deploy. The WAL-spine dedup follow-up addresses the
     // underlying writer asymmetry.
     //
-    // The store assigns a unique `global_sequence` per tier record, but
-    // `parse_tier_body` defaults a missing or non-u64 relay `global_sequence`
-    // to 0. If more than one record at the incumbent's version shares the
-    // greatest sequence there, there is no unique newest record: the readers
-    // do not agree on which one wins (the serve path, `ehdb_projection_read.rs`
-    // ~378, keeps the last equal element; `stored_projection_full` keeps the
-    // first), so any record picked here could be the one a reader does not
-    // serve. That is reported as `order` and the content checks (checksum,
+    // The store assigns a unique `global_sequence` per tier record, and
+    // `parse_tier_body` no longer defaults a missing or non-u64 relay
+    // `global_sequence` to 0: such a record is `None`, which `parse_record`
+    // rejects, so it is counted as unparsed (`unidentified`) above and never
+    // reaches this selection. A tie is still reachable from the relay: two
+    // records (byte-identical duplicates included) can carry the same valid
+    // u64 `global_sequence`, which the store should never assign but the JSON
+    // can hold. If more than one record at the incumbent's
+    // version shares the greatest sequence, there is no unique newest record,
+    // and every reader now refuses that case rather than picking one (the
+    // serve path demotes as `unreadable`, `stored_projection(_full)` return
+    // `Err`; both via `select_unique_newest`), so there is no served record to
+    // judge. That is reported as `order` and the content checks (checksum,
     // applied_count, missing body) are skipped for that version rather than
-    // judged on an arbitrary pick. Changing the default-to-0 and aligning the
-    // readers is a cross-reader follow-up.
+    // judged on an arbitrary pick.
     let max_seq_at_version = by_seq
         .iter()
         .filter(|p| p.version == auth.version)
@@ -574,7 +630,7 @@ fn control_auth() -> AuthoritativeSnapshot {
 
 fn control_record(seq: u64, version: i64, checksum: &str, applied: i64) -> MirroredRecord {
     MirroredRecord {
-        global_sequence: seq,
+        global_sequence: Some(seq),
         payload: json!({
             "execution_id": 1,
             "version": version,
@@ -939,10 +995,8 @@ fn parse_tier_body(body: &serde_json::Value) -> Result<Vec<MirroredRecord>, Pari
     Ok(arr
         .iter()
         .map(|r| MirroredRecord {
-            global_sequence: r
-                .get("global_sequence")
-                .and_then(|s| s.as_u64())
-                .unwrap_or(0),
+            // Missing or non-u64 stays `None` (counted as unparsed), never 0.
+            global_sequence: crate::handlers::ehdb_projection_read::parse_global_sequence(r),
             payload: r
                 .get("payload")
                 .and_then(|p| p.as_str())
@@ -1503,7 +1557,124 @@ mod tests {
         });
         let recs = parse_tier_body(&good).expect("a well-formed body must parse");
         assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].global_sequence, 1);
+        assert_eq!(recs[0].global_sequence, Some(1));
+    }
+
+    // ---- noetl/server#652: cross-reader global_sequence contract ----------
+
+    /// A relay body whose records carry `seq` (`None` = key absent) around a
+    /// well-formed payload at `version`.
+    fn relay_record(seq: Option<serde_json::Value>, version: i64) -> serde_json::Value {
+        let a = control_auth();
+        let payload = json!({
+            "version": version,
+            "checksum": a.checksum,
+            "applied_count": a.applied_count,
+            "snapshot": {"steps": {"a": "done"}},
+        });
+        let mut r = json!({"payload": payload.to_string()});
+        if let Some(s) = seq {
+            r["global_sequence"] = s;
+        }
+        r
+    }
+
+    fn invalid_sequences() -> Vec<(&'static str, Option<serde_json::Value>)> {
+        vec![
+            ("missing", None),
+            ("null", Some(serde_json::Value::Null)),
+            ("string", Some(json!("7"))),
+            ("negative", Some(json!(-1))),
+            ("fractional", Some(json!(1.5))),
+        ]
+    }
+
+    /// A missing or non-u64 relay sequence is NOT defaulted to 0: the record is
+    /// kept (so it is counted) but carries no sequence, and the comparator
+    /// reports it as `unidentified` instead of ranking it.
+    #[test]
+    fn parse_tier_body_does_not_default_an_invalid_sequence_to_zero() {
+        for (name, seq) in invalid_sequences() {
+            let body = json!({"outcome": "ok", "records": [relay_record(seq, 9_003)]});
+            let recs = parse_tier_body(&body).expect("well-formed body");
+            assert_eq!(recs.len(), 1, "{name}");
+            assert_eq!(recs[0].global_sequence, None, "{name}");
+        }
+        // Positive control: 0 and u64::MAX are valid sequences.
+        for seq in [0u64, u64::MAX] {
+            let rec = relay_record(Some(json!(seq)), 9_003);
+            let body = json!({"outcome": "ok", "records": [rec]});
+            let recs = parse_tier_body(&body).unwrap();
+            assert_eq!(recs[0].global_sequence, Some(seq));
+        }
+    }
+
+    /// End to end through `parse_tier_body` and `compare_cross_store`: a record
+    /// with an invalid sequence is `unidentified`, whether it would be the
+    /// newest record or an older, lower-version one. It is never ranked.
+    #[test]
+    fn a_record_with_an_invalid_sequence_is_unidentified_not_ranked() {
+        let auth = control_auth();
+        for (name, seq) in invalid_sequences() {
+            // Older, lower-version record has the bad sequence; the newest
+            // agrees. Still `unidentified` (strict), and content is judged on
+            // the valid newest record, so nothing else is reported.
+            let body = json!({"outcome": "ok", "records": [
+                relay_record(seq.clone(), 9_002),
+                relay_record(Some(json!(3)), auth.version),
+            ]});
+            let r = compare_cross_store(&auth, &parse_tier_body(&body).unwrap());
+            assert!(!r.holds, "{name}");
+            assert_eq!(
+                r.kinds(),
+                vec!["unidentified"],
+                "{name}: {:?}",
+                r.divergences
+            );
+            assert!(
+                r.divergences[0].detail.contains("1 of 2"),
+                "{name}: {}",
+                r.divergences[0].detail
+            );
+
+            // Two records at the incumbent's version, one with a bad sequence:
+            // under a default of 0 the valid one would win silently; now the
+            // bad one is `unidentified` and no `order` tie is invented.
+            let body = json!({"outcome": "ok", "records": [
+                relay_record(seq.clone(), auth.version),
+                relay_record(Some(json!(0)), auth.version),
+            ]});
+            let r = compare_cross_store(&auth, &parse_tier_body(&body).unwrap());
+            assert_eq!(
+                r.kinds(),
+                vec!["unidentified"],
+                "{name}: {:?}",
+                r.divergences
+            );
+
+            // Alone: nothing identifiable, so also `missing_execution`.
+            let body = json!({"outcome": "ok", "records": [relay_record(seq, auth.version)]});
+            let r = compare_cross_store(&auth, &parse_tier_body(&body).unwrap());
+            assert_eq!(
+                r.kinds(),
+                vec!["missing_execution", "unidentified"],
+                "{name}: {:?}",
+                r.divergences
+            );
+            assert_eq!(r.tier_version, None);
+        }
+        // Positive control: valid sequences, either order, hold.
+        let recs = vec![
+            relay_record(Some(json!(2)), 9_002),
+            relay_record(Some(json!(3)), auth.version),
+        ];
+        let mut rev = recs.clone();
+        rev.reverse();
+        for records in [recs, rev] {
+            let body = json!({"outcome": "ok", "records": records});
+            let r = compare_cross_store(&auth, &parse_tier_body(&body).unwrap());
+            assert!(r.holds, "{:?}", r.divergences);
+        }
     }
 
     // ---- noetl/server#652: newest record at the incumbent's version --------
@@ -1535,7 +1706,7 @@ mod tests {
             v["mirror_source"] = json!(s);
         }
         MirroredRecord {
-            global_sequence: seq,
+            global_sequence: Some(seq),
             payload: v.to_string(),
         }
     }
@@ -1571,7 +1742,7 @@ mod tests {
             "mirror_source": "wal_spine",
         });
         MirroredRecord {
-            global_sequence: seq,
+            global_sequence: Some(seq),
             payload: payload.to_string(),
         }
     }
@@ -1586,7 +1757,7 @@ mod tests {
             "mirror_source": "wal_spine",
         });
         MirroredRecord {
-            global_sequence: seq,
+            global_sequence: Some(seq),
             payload: payload.to_string(),
         }
     }
@@ -1740,7 +1911,7 @@ mod tests {
         // `unidentified`, and content is judged on the newest PARSABLE record
         // at auth.version.
         let unparsable = |seq: u64, payload: &str| MirroredRecord {
-            global_sequence: seq,
+            global_sequence: Some(seq),
             payload: payload.to_string(),
         };
         let a = control_auth();
@@ -1782,7 +1953,7 @@ mod tests {
             v["applied_count"] = ac;
         }
         MirroredRecord {
-            global_sequence: seq,
+            global_sequence: Some(seq),
             payload: v.to_string(),
         }
     }
@@ -1831,10 +2002,11 @@ mod tests {
 
     #[test]
     fn tied_greatest_sequence_at_version_is_order_and_skips_content() {
-        // Two records at auth.version share the greatest sequence (what the
-        // relay omitting `global_sequence` would produce): no unique newest
-        // record, so `order` and no content verdict — whichever pair of
-        // contents is tied, and whatever the input order.
+        // Two records at auth.version share the greatest sequence (a relay
+        // body can carry this with two equal valid u64 sequences; see
+        // `a_relay_body_tie_is_order_including_byte_identical_duplicates`):
+        // no unique newest record, so `order` and no content verdict —
+        // whichever pair of contents is tied, and whatever the input order.
         let tails = vec![
             vec![good(4, SERVER), bad_applied(4, WAL)],
             vec![good(4, SERVER), bad_checksum(4, WAL)],
@@ -1861,6 +2033,88 @@ mod tests {
             all.splice(0..0, reversed);
             let backward = compare_cross_store(&control_auth(), &all);
             assert_eq!(forward, backward, "input order must not change the verdict");
+        }
+    }
+
+    /// noetl/server#652 Round 2: a tie at the tier's GLOBAL greatest
+    /// (version, global_sequence) is `order` even when the tied version is not
+    /// the incumbent's. The fold and read paths refuse that tier as ambiguous,
+    /// so parity must not call it `stale_version`, which the lag window would
+    /// forgive as `pending_mirror`.
+    #[test]
+    fn a_tie_at_the_global_newest_below_the_incumbent_is_order_not_stale() {
+        let auth = AuthoritativeSnapshot {
+            version: 10,
+            ..control_auth()
+        };
+        let tails = [
+            vec![control_record(5, 9, "a", 4), control_record(5, 9, "b", 4)],
+            vec![
+                control_record(3, 8, "c", 2),
+                control_record(5, 9, "a", 4),
+                control_record(5, 9, "a", 4),
+            ],
+        ];
+        for tail in tails {
+            for records in [tail.clone(), tail.iter().rev().cloned().collect()] {
+                let r = compare_cross_store(&auth, &records);
+                assert!(!r.holds);
+                assert_eq!(r.kinds(), vec!["order"], "{:?}", r.divergences);
+                assert!(!r.kinds().contains(&"stale_version"));
+                assert!(
+                    !tolerable(&r),
+                    "a tie must not be forgiven as pending_mirror in the lag window"
+                );
+                assert_eq!(r.tier_version, Some(9));
+                let d = &r.divergences[0];
+                assert!(d.detail.contains("2 tier records"), "{}", d.detail);
+                assert!(d.detail.contains("version 9"), "{}", d.detail);
+                assert!(d.detail.contains("tier seq 5"), "{}", d.detail);
+            }
+        }
+        // Control: the same tier without the tie is plain `stale_version`.
+        let r = compare_cross_store(&auth, &[control_record(5, 9, "a", 4)]);
+        assert_eq!(r.kinds(), vec!["stale_version"], "{:?}", r.divergences);
+        assert!(tolerable(&r));
+    }
+
+    /// The tie is reachable from relay JSON, not only from directly built
+    /// `MirroredRecord`s: two records with the same valid u64
+    /// `global_sequence` at the incumbent's version. Byte-identical duplicates
+    /// are a tie too, and fail closed as `order` rather than being
+    /// deduplicated: the store assigns one sequence per record, so a repeat is
+    /// a relay or store defect to surface.
+    #[test]
+    fn a_relay_body_tie_is_order_including_byte_identical_duplicates() {
+        let auth = control_auth();
+        let dup = relay_record(Some(json!(4)), auth.version);
+        let mut differing = relay_record(Some(json!(4)), auth.version);
+        let payload = json!({
+            "version": auth.version,
+            "checksum": "not-the-incumbent",
+            "applied_count": auth.applied_count,
+            "snapshot": {"steps": {"a": "done"}},
+        });
+        differing["payload"] = json!(payload.to_string());
+        for records in [
+            vec![dup.clone(), dup.clone()],
+            vec![
+                relay_record(Some(json!(2)), 9_002),
+                dup.clone(),
+                dup.clone(),
+            ],
+            vec![dup.clone(), differing.clone()],
+            vec![differing, dup],
+        ] {
+            let body = json!({"outcome": "ok", "records": records});
+            let r = compare_cross_store(&auth, &parse_tier_body(&body).unwrap());
+            assert!(!r.holds);
+            assert_eq!(r.kinds(), vec!["order"], "{:?}", r.divergences);
+            assert!(
+                r.divergences[0].detail.contains("2 tier records"),
+                "{}",
+                r.divergences[0].detail
+            );
         }
     }
 
