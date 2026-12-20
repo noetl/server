@@ -1197,8 +1197,22 @@ pub async fn compare_sources_endpoint(
 /// `Err` for "the tier could not be read" — kept distinct for the same reason
 /// the spine route does: one is an absence, the other is an inability, and a
 /// comparator that scored them alike would report a broken relay as an unarmed
-/// materialiser.
+/// materialiser. A tier whose newest record cannot be identified or trusted
+/// (invalid `global_sequence`, a tie at the top, neither `digest` nor
+/// `checksum`) is also `Err`; see `select_stored_projection`. Callers classify
+/// the result with [`StoredSide`], so an `Err` is never scored as an absence
+/// without being reported.
 pub async fn stored_projection(execution_id: i64) -> Result<Option<(i64, String)>, String> {
+    let body = fetch_projection_tier(execution_id).await?;
+    let selected = select_stored_projection(&body)?;
+    Ok(selected.map(|s| (s.version, s.digest)))
+}
+
+/// The relay's projection-tier body for one execution, unparsed.
+///
+/// Shared by [`stored_projection`] and [`stored_projection_full`] so both read
+/// the same records.
+async fn fetch_projection_tier(execution_id: i64) -> Result<serde_json::Value, String> {
     let base = std::env::var(super::ehdb::WORKER_QUERY_URL_ENV)
         .ok()
         .map(|s| s.trim().to_string())
@@ -1208,7 +1222,7 @@ pub async fn stored_projection(execution_id: i64) -> Result<Option<(i64, String)
         "{}/ehdb/tiers/projection?execution={execution_id}&limit=500",
         base.trim_end_matches('/')
     );
-    let body: serde_json::Value = reqwest::Client::new()
+    reqwest::Client::new()
         .get(&url)
         .timeout(std::time::Duration::from_secs(20))
         .send()
@@ -1216,7 +1230,52 @@ pub async fn stored_projection(execution_id: i64) -> Result<Option<(i64, String)
         .map_err(|e| e.to_string())?
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+/// The newest stored projection record, as selected by
+/// [`select_stored_projection`].
+#[derive(Debug, Clone, PartialEq)]
+struct StoredRecord {
+    version: i64,
+    digest: String,
+    snapshot: Option<serde_json::Value>,
+}
+
+/// Select the newest stored projection record from one relay body.
+///
+/// **Pure**, and the one place [`stored_projection`] and
+/// [`stored_projection_full`] select from, so the comparator and the WAL serve
+/// path cannot diverge on which record is "the stored projection".
+///
+/// The cross-reader contract (noetl/server#652), shared with the serve path
+/// (`ehdb_projection_read`) and the parity comparator:
+///
+/// - every record must carry a valid u64 outer `global_sequence` (see
+///   `parse_global_sequence`), older records included; otherwise `Err`, never
+///   a default of 0;
+/// - the newest record is the unique greatest (`version`, `global_sequence`),
+///   selected BEFORE its digest or body is looked at; a tie at the top is
+///   `Err`, not whichever record came first;
+/// - a newest record without a `digest`/`checksum` is `Err` rather than a
+///   silent fallback to an older record, which would compare a revision the
+///   tier has superseded.
+///
+/// A missing `snapshot` body is NOT an error here: the verdict depends only on
+/// (`version`, `digest`), so both legs judge the same record by the same rule,
+/// and a digest-only newest record still yields `digest_mismatch`,
+/// `stored_ahead_of_spine`, `stored_behind_spine` or `match` instead of being
+/// masked as `no_stored_record`. The newest record's body comes back as
+/// `snapshot: None`, and the serve path refuses to serve it separately (see
+/// [`wal_servable_body`]); it never falls back to an older record's body.
+///
+/// Records whose payload does not parse or that carry no `version` cannot be
+/// ranked and are skipped, as before. `Ok(None)` means no rankable record.
+fn select_stored_projection(body: &serde_json::Value) -> Result<Option<StoredRecord>, String> {
+    use super::ehdb_projection_read::{
+        parse_global_sequence, read_i64, select_unique_newest, UniqueNewest,
+    };
+
     if let Some(o) = body.get("outcome").and_then(|o| o.as_str()) {
         if o != "ok" {
             return Err(format!("tier outcome={o}"));
@@ -1226,40 +1285,169 @@ pub async fn stored_projection(execution_id: i64) -> Result<Option<(i64, String)
         .get("records")
         .and_then(|r| r.as_array())
         .ok_or_else(|| "no records array".to_string())?;
-    let mut best: Option<(i64, u64, String)> = None;
+
+    struct Ranked {
+        version: i64,
+        seq: u64,
+        payload: serde_json::Value,
+    }
+    let mut ranked: Vec<Ranked> = Vec::with_capacity(records.len());
     for r in records {
-        let seq = r
-            .get("global_sequence")
-            .and_then(|s| s.as_u64())
-            .unwrap_or(0);
-        let p = match r.get("payload").and_then(|p| p.as_str()) {
+        let seq = parse_global_sequence(r)
+            .ok_or_else(|| "tier record has no valid u64 global_sequence".to_string())?;
+        let payload = match r.get("payload").and_then(|p| p.as_str()) {
             Some(s) => match serde_json::from_str::<serde_json::Value>(s) {
                 Ok(v) => v,
                 Err(_) => continue,
             },
             None => r.clone(),
         };
-        let (Some(v), Some(d)) = (
-            p.get("version").and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
-            }),
-            p.get("digest")
-                .or_else(|| p.get("checksum"))
-                .and_then(|d| d.as_str()),
-        ) else {
+        let Some(version) = payload.get("version").and_then(read_i64) else {
             continue;
         };
-        // Newest by (version, sequence) — the same rule the read path uses, so
-        // the comparator judges the record a reader would serve.
-        if best
-            .as_ref()
-            .is_none_or(|(bv, bs, _)| (v, seq) > (*bv, *bs))
-        {
-            best = Some((v, seq, d.to_string()));
+        ranked.push(Ranked {
+            version,
+            seq,
+            payload,
+        });
+    }
+
+    // Newest by (version, sequence) — the same rule the read path uses, so
+    // the comparator judges the record a reader would serve.
+    const TIED: &str = "several tier records share the greatest (version, global_sequence); \
+                        no unique newest record";
+    let newest = match select_unique_newest(&ranked, |r| (r.version, r.seq)) {
+        UniqueNewest::Empty => return Ok(None),
+        UniqueNewest::Unique(r) => r,
+        UniqueNewest::Ambiguous => return Err(TIED.to_string()),
+    };
+    let p = &newest.payload;
+    let digest = p
+        .get("digest")
+        .or_else(|| p.get("checksum"))
+        .and_then(|d| d.as_str())
+        .ok_or_else(|| {
+            format!(
+                "newest tier record (version {}, global_sequence {}) carries no digest",
+                newest.version, newest.seq
+            )
+        })?;
+    let snapshot = p.get("snapshot").filter(|s| !s.is_null()).cloned();
+    Ok(Some(StoredRecord {
+        version: newest.version,
+        digest: digest.to_string(),
+        snapshot,
+    }))
+}
+
+/// The stored side of one comparison, as read from the projection tier.
+///
+/// Three values, not two (noetl/server#652): an `Err` from
+/// [`stored_projection`] / [`stored_projection_full`] — the relay could not be
+/// read, or its newest record could not be identified or trusted (invalid
+/// `global_sequence`, a tie at the top, no digest) — is NOT an absence.
+/// [`verdict_for`] only takes `Option<(version, digest)>`, and the
+/// [`REFOLD_VERDICTS`] label set is closed, so an unreadable tier still scores
+/// `no_stored_record` there; this type is what keeps the error from being
+/// dropped on the way. Callers report [`StoredSide::Unreadable`] via
+/// [`warn_stored_unreadable`] (and `refold_endpoint` in its body) instead of
+/// letting it read as an unarmed materialiser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredSide<'a> {
+    /// The tier's newest record, `(version, digest)`.
+    Present(i64, &'a str),
+    /// The tier holds nothing rankable for this execution.
+    Absent,
+    /// The tier could not be read, or its newest record is untrusted.
+    Unreadable(&'a str),
+}
+
+impl<'a> StoredSide<'a> {
+    /// Classify one stored read; `pair` projects a record to
+    /// `(version, digest)`.
+    fn of<T>(stored: &'a Result<Option<T>, String>, pair: fn(&'a T) -> (i64, &'a str)) -> Self {
+        match stored {
+            Ok(Some(rec)) => {
+                let (v, d) = pair(rec);
+                Self::Present(v, d)
+            }
+            Ok(None) => Self::Absent,
+            Err(e) => Self::Unreadable(e.as_str()),
         }
     }
-    Ok(best.map(|(v, _, d)| (v, d)))
+
+    /// What [`verdict_for`] is given.
+    fn pair(self) -> Option<(i64, &'a str)> {
+        match self {
+            Self::Present(v, d) => Some((v, d)),
+            Self::Absent | Self::Unreadable(_) => None,
+        }
+    }
+
+    /// The read or integrity error, when there was one.
+    fn read_error(self) -> Option<&'a str> {
+        match self {
+            Self::Unreadable(e) => Some(e),
+            Self::Present(..) | Self::Absent => None,
+        }
+    }
+}
+
+/// Surface an unreadable stored projection rather than letting it pass as
+/// `no_stored_record` silently (noetl/server#652). `caller` names the leg.
+fn warn_stored_unreadable(
+    caller: &'static str,
+    execution_id: i64,
+    verdict: ReFoldVerdict,
+    error: &str,
+) {
+    tracing::warn!(
+        target: "noetl_server::ehdb_projection_fold",
+        execution_id,
+        caller,
+        verdict = verdict.as_str(),
+        error,
+        "stored projection unreadable or untrusted (not absent); refusing to use it"
+    );
+}
+
+/// What [`stored_projection_full`] returns: the newest record's
+/// `(version, digest, snapshot body)`.
+type StoredFull = Result<Option<(i64, String, Option<serde_json::Value>)>, String>;
+
+/// The verdict one comparison leg reports for its stored side: the one
+/// decision `refold_endpoint` and `wal_projection_state` share, so they cannot
+/// disagree on a record, and neither can drop an unreadable stored side
+/// (noetl/server#652). Records the refold metric, warns when the stored side
+/// is unreadable, and returns the read error for the caller's body.
+fn judge_stored<'a>(
+    caller: &'static str,
+    execution_id: i64,
+    side: StoredSide<'a>,
+    truth: &Result<FoldedState, FoldRefusal>,
+) -> (ReFoldVerdict, Option<&'a str>) {
+    let verdict = verdict_for(side.pair(), truth);
+    crate::metrics::record_ehdb_projection_refold(verdict.as_str());
+    let read_error = side.read_error();
+    if let Some(e) = read_error {
+        warn_stored_unreadable(caller, execution_id, verdict, e);
+    }
+    (verdict, read_error)
+}
+
+/// The body `wal_projection_state` may serve for a `Match` verdict: the
+/// selected newest record's own snapshot, or `None` (refused) when it carries
+/// none. Kept apart from the verdict on purpose: a bodiless record is still
+/// judged (noetl/server#652), it just cannot be served.
+fn wal_servable_body(verdict: ReFoldVerdict, stored: &StoredFull) -> Option<serde_json::Value> {
+    if verdict != ReFoldVerdict::Match {
+        return None;
+    }
+    stored
+        .as_ref()
+        .ok()
+        .and_then(|o| o.as_ref())
+        .and_then(|(_, _, body)| body.clone())
 }
 
 /// `GET /api/ehdb/projection-refold/executions/{id}` — the Phase 2 comparator.
@@ -1278,12 +1466,9 @@ pub async fn refold_endpoint(
         .await
         .and_then(|(source, events)| fold(source, events));
     let stored = stored_projection(execution_id).await;
-    let stored_pair = match &stored {
-        Ok(Some((v, d))) => Some((*v, d.as_str())),
-        _ => None,
-    };
-    let verdict = verdict_for(stored_pair, &spine);
-    crate::metrics::record_ehdb_projection_refold(verdict.as_str());
+    let side = StoredSide::of(&stored, |(v, d)| (*v, d.as_str()));
+    let stored_pair = side.pair();
+    let (verdict, read_error) = judge_stored("refold_endpoint", execution_id, side, &spine);
     if let Err(r) = &spine {
         crate::metrics::record_ehdb_projection_refold_refusal(r.reason());
     }
@@ -1299,7 +1484,10 @@ pub async fn refold_endpoint(
         "spine_refusal": spine.as_ref().err(),
         "stored_version": stored_pair.map(|(v, _)| v),
         "stored_digest": stored_pair.map(|(_, d)| d),
-        "stored_read_error": stored.as_ref().err(),
+        "stored_read_error": read_error,
+        // `true` when the verdict's `no_stored_record` is really an unreadable
+        // or untrusted tier, not an absence (noetl/server#652).
+        "stored_unreadable": read_error.is_some(),
     })))
 }
 
@@ -1779,13 +1967,12 @@ pub async fn wal_projection_state(
     // after, because the snapshot returned here carries `version: 0`.
     let truth = fold_from_postgres_hydrated(pool, result_store, execution_id).await;
     let stored = stored_projection_full(execution_id).await;
-    let pair = stored
-        .as_ref()
-        .ok()
-        .and_then(|o| o.as_ref())
-        .map(|(v, d, _)| (*v, d.as_str()));
-    let verdict = verdict_for(pair, &truth);
-    crate::metrics::record_ehdb_projection_refold(verdict.as_str());
+    let side = StoredSide::of(&stored, |(v, d, _)| (*v, d.as_str()));
+    // An unreadable or untrusted stored side is still refused (no body is
+    // served below), but reported rather than passing as an unarmed
+    // materialiser. A bodiless newest record is judged on (version, digest)
+    // like any other; it is only refused for serving.
+    let (verdict, _) = judge_stored("wal_projection_state", execution_id, side, &truth);
     if let Err(r) = &truth {
         crate::metrics::record_ehdb_projection_refold_refusal(r.reason());
     }
@@ -1817,7 +2004,8 @@ pub async fn wal_projection_state(
         // and `evaluate` cannot produce one for stored > spine, so there is no
         // value this branch could return for an ahead snapshot.
         if verdict == ReFoldVerdict::StoredBehindSpine && serve_on_behind_enabled() {
-            if let (Some((sv, sd, body)), Ok(sp)) =
+            // A bodiless newest record has nothing to serve; skip the grant.
+            if let (Some((sv, sd, body @ Some(_))), Ok(sp)) =
                 (stored.as_ref().ok().and_then(|o| o.as_ref()), &truth)
             {
                 match grant_for_behind(
@@ -1842,78 +2030,21 @@ pub async fn wal_projection_state(
         }
         return (None, verdict);
     }
-    let body = stored.ok().flatten().and_then(|(_, _, body)| body);
-    (body, verdict)
+    (wal_servable_body(verdict, &stored), verdict)
 }
 
 /// As [`stored_projection`], but also returning the stored snapshot body.
+///
+/// Same selection as [`stored_projection`] (see `select_stored_projection`),
+/// so both legs judge the same `(version, digest)`. The body is the newest
+/// record's own, `None` when it carries none; the caller decides whether that
+/// can be served ([`wal_servable_body`]), never an older record's body.
 pub async fn stored_projection_full(
     execution_id: i64,
 ) -> Result<Option<(i64, String, Option<serde_json::Value>)>, String> {
-    let base = std::env::var(super::ehdb::WORKER_QUERY_URL_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "WORKER_QUERY_URL unset".to_string())?;
-    let url = format!(
-        "{}/ehdb/tiers/projection?execution={execution_id}&limit=500",
-        base.trim_end_matches('/')
-    );
-    let body: serde_json::Value = reqwest::Client::new()
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(o) = body.get("outcome").and_then(|o| o.as_str()) {
-        if o != "ok" {
-            return Err(format!("tier outcome={o}"));
-        }
-    }
-    let records = body
-        .get("records")
-        .and_then(|r| r.as_array())
-        .ok_or_else(|| "no records array".to_string())?;
-    let mut best: Option<(i64, u64, String, Option<serde_json::Value>)> = None;
-    for r in records {
-        let seq = r
-            .get("global_sequence")
-            .and_then(|s| s.as_u64())
-            .unwrap_or(0);
-        let p = match r.get("payload").and_then(|p| p.as_str()) {
-            Some(s) => match serde_json::from_str::<serde_json::Value>(s) {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
-            None => r.clone(),
-        };
-        let (Some(v), Some(d)) = (
-            p.get("version").and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
-            }),
-            p.get("digest")
-                .or_else(|| p.get("checksum"))
-                .and_then(|d| d.as_str()),
-        ) else {
-            continue;
-        };
-        if best
-            .as_ref()
-            .is_none_or(|(bv, bs, _, _)| (v, seq) > (*bv, *bs))
-        {
-            best = Some((
-                v,
-                seq,
-                d.to_string(),
-                p.get("snapshot").filter(|s| !s.is_null()).cloned(),
-            ));
-        }
-    }
-    Ok(best.map(|(v, _, d, b)| (v, d, b)))
+    let body = fetch_projection_tier(execution_id).await?;
+    let selected = select_stored_projection(&body)?;
+    Ok(selected.map(|s| (s.version, s.digest, s.snapshot)))
 }
 
 /// `GET /api/ehdb/projection-fold/diff/{id}` — WHICH FIELDS diverge, and how.
@@ -4803,5 +4934,357 @@ mod differing_fields_tests {
                 "`fold_with_body` does not apply {normaliser} but `fold` does"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod stored_projection_tests {
+    // noetl/server#652: the cross-reader `global_sequence` contract, as applied
+    // by `select_stored_projection` (behind `stored_projection` and
+    // `stored_projection_full`).
+    use super::*;
+    use serde_json::{json, Value};
+
+    /// A relay record with a valid `seq`, at `version`, with a digest and body.
+    fn rec(seq: u64, version: i64, digest: &str) -> Value {
+        let payload = json!({
+            "version": version,
+            "digest": digest,
+            "snapshot": {"v": version},
+        });
+        json!({"global_sequence": seq, "payload": payload.to_string()})
+    }
+
+    /// A relay record with a valid `seq` and exactly `payload`.
+    fn rec_with(seq: u64, payload: Value) -> Value {
+        json!({"global_sequence": seq, "payload": payload.to_string()})
+    }
+
+    fn body(records: Vec<Value>) -> Value {
+        json!({"outcome": "ok", "records": records})
+    }
+
+    fn with_sequence(mut r: Value, seq: Option<Value>) -> Value {
+        let obj = r.as_object_mut().expect("record is an object");
+        match seq {
+            Some(s) => {
+                obj.insert("global_sequence".into(), s);
+            }
+            None => {
+                obj.remove("global_sequence");
+            }
+        }
+        r
+    }
+
+    fn invalid_sequences() -> Vec<(&'static str, Option<Value>)> {
+        vec![
+            ("missing", None),
+            ("null", Some(Value::Null)),
+            ("string", Some(json!("7"))),
+            ("negative", Some(json!(-1))),
+            ("fractional", Some(json!(1.5))),
+        ]
+    }
+
+    // `select_stored_projection` is the one selection both entry points use
+    // (`stored_projection` and `stored_projection_full` share it, with no
+    // per-leg flag), so testing it directly covers both.
+
+    #[test]
+    fn a_valid_tier_selects_the_newest_record_in_either_order() {
+        let recs = vec![rec(1, 9, "d9"), rec(3, 10, "d10b"), rec(2, 10, "d10a")];
+        let mut rev = recs.clone();
+        rev.reverse();
+        for b in [body(recs), body(rev)] {
+            let got = select_stored_projection(&b)
+                .expect("valid tier")
+                .expect("non-empty tier");
+            assert_eq!(got.version, 10);
+            assert_eq!(got.digest, "d10b");
+            assert_eq!(got.snapshot, Some(json!({"v": 10})));
+        }
+        // `checksum` is accepted where `digest` is absent.
+        let payload = json!({"version": 4, "checksum": "c4", "snapshot": {"v": 4}});
+        let b = body(vec![rec_with(1, payload)]);
+        assert_eq!(select_stored_projection(&b).unwrap().unwrap().digest, "c4");
+    }
+
+    #[test]
+    fn an_empty_tier_is_none_and_a_refusal_is_err() {
+        assert_eq!(select_stored_projection(&body(vec![])), Ok(None));
+        assert!(
+            select_stored_projection(&json!({"outcome": "unavailable", "records": []})).is_err()
+        );
+        assert!(select_stored_projection(&json!({"outcome": "ok"})).is_err());
+    }
+
+    /// Missing, null, string, negative and fractional sequences fail closed,
+    /// whether the record is the only one, the newest, or an OLDER one.
+    #[test]
+    fn a_record_without_a_valid_sequence_fails_closed() {
+        for (name, seq) in invalid_sequences() {
+            let alone = body(vec![with_sequence(rec(0, 10, "d"), seq.clone())]);
+            let newest = body(vec![
+                rec(1, 9, "d9"),
+                with_sequence(rec(0, 10, "d10"), seq.clone()),
+            ]);
+            let older = body(vec![
+                with_sequence(rec(0, 9, "d9"), seq),
+                rec(2, 10, "d10-newest"),
+            ]);
+            for (case, b) in [("alone", alone), ("newest", newest), ("older", older)] {
+                let got = select_stored_projection(&b);
+                let err = got.expect_err(&format!("{name}/{case} must fail closed"));
+                assert!(
+                    err.contains("no valid u64 global_sequence"),
+                    "{name}/{case}: {err}"
+                );
+            }
+        }
+    }
+
+    /// A tie at the greatest (version, sequence) is `Err` in either order,
+    /// rather than whichever record a strict `>` scan saw first.
+    #[test]
+    fn a_tie_at_the_newest_version_and_sequence_fails_closed_in_either_order() {
+        let a = rec(5, 10, "da");
+        let b = rec(5, 10, "db");
+        let older = rec(4, 9, "d9");
+        for recs in [
+            vec![a.clone(), b.clone()],
+            vec![b.clone(), a.clone()],
+            vec![older.clone(), a.clone(), b.clone()],
+            vec![b.clone(), older.clone(), a.clone()],
+        ] {
+            let got = select_stored_projection(&body(recs));
+            let err = got.expect_err("a tie has no newest record");
+            assert!(err.contains("no unique newest"), "{err}");
+        }
+    }
+
+    /// Byte-identical duplicates at the greatest (version, sequence) are still
+    /// a tie, and fail closed. Deduplicating them would be safe only if the
+    /// relay guaranteed identical bytes mean one record; it does not, and the
+    /// store assigns a unique `global_sequence` per record, so a repeat is a
+    /// relay or store defect to surface, not to paper over.
+    #[test]
+    fn byte_identical_duplicates_at_the_top_fail_closed_as_a_tie() {
+        let dup = rec(5, 10, "d10");
+        for recs in [
+            vec![dup.clone(), dup.clone()],
+            vec![rec(4, 9, "d9"), dup.clone(), dup.clone()],
+        ] {
+            let got = select_stored_projection(&body(recs));
+            let err = got.expect_err("identical duplicates are still a tie");
+            assert!(err.contains("no unique newest"), "{err}");
+        }
+    }
+
+    /// noetl/server#652 P2-1: a stored read that fails (relay error, or an
+    /// untrusted newest record) is `Unreadable`, NOT `Absent`. Both feed
+    /// `verdict_for` `None` (the verdict label set is closed), but the error is
+    /// kept so the callers report it instead of passing it off as an unarmed
+    /// materialiser.
+    #[test]
+    fn an_unreadable_stored_read_is_not_an_absence() {
+        fn pair(r: &(i64, String)) -> (i64, &str) {
+            (r.0, r.1.as_str())
+        }
+        let present: Result<Option<(i64, String)>, String> = Ok(Some((10, "d".into())));
+        let absent: Result<Option<(i64, String)>, String> = Ok(None);
+        let failed: Result<Option<(i64, String)>, String> = Err("boom".into());
+
+        let p = StoredSide::of(&present, pair);
+        assert_eq!(p, StoredSide::Present(10, "d"));
+        assert_eq!(p.pair(), Some((10, "d")));
+        assert_eq!(p.read_error(), None);
+
+        let a = StoredSide::of(&absent, pair);
+        assert_eq!(a, StoredSide::Absent);
+        assert_eq!(a.pair(), None);
+        assert_eq!(a.read_error(), None);
+
+        let f = StoredSide::of(&failed, pair);
+        assert_eq!(f, StoredSide::Unreadable("boom"));
+        assert_eq!(f.pair(), None, "an unreadable tier must never be compared");
+        assert_eq!(f.read_error(), Some("boom"));
+        assert_ne!(f, a, "unreadable must stay distinguishable from absent");
+
+        // Every integrity failure of `select_stored_projection` lands in
+        // `Unreadable`, never `Absent`.
+        let digestless = rec_with(2, json!({"version": 10, "snapshot": {"v": 10}}));
+        let integrity_failures = [
+            body(vec![with_sequence(rec(0, 10, "d"), None)]),
+            body(vec![rec(5, 10, "da"), rec(5, 10, "db")]),
+            body(vec![rec(1, 9, "d9"), digestless]),
+            json!({"outcome": "unavailable", "records": []}),
+        ];
+        for b in &integrity_failures {
+            let got = select_stored_projection(b).map(|o| o.map(|r| (r.version, r.digest)));
+            let side = StoredSide::of(&got, pair);
+            assert!(
+                matches!(side, StoredSide::Unreadable(_)),
+                "{b}: {side:?} must be unreadable, not absent"
+            );
+        }
+    }
+
+    /// Behavioural half of the caller-propagation check: the shared decision
+    /// both legs call (`judge_stored`) returns the read error of an untrusted
+    /// tier, for each leg's own projection of the same selection, with the
+    /// same verdict, rather than scoring it as a silent absence.
+    #[test]
+    fn judge_stored_surfaces_an_unreadable_side_for_both_legs() {
+        let truth: Result<FoldedState, FoldRefusal> = Ok(FoldedState {
+            source: FoldSource::Postgres,
+            version: 10,
+            applied_count: 1,
+            digest: "d10".into(),
+        });
+        let tied = body(vec![rec(5, 10, "da"), rec(5, 10, "db")]);
+        let sel = select_stored_projection(&tied);
+        let refold = sel.clone().map(|o| o.map(|r| (r.version, r.digest)));
+        let wal = sel.map(|o| o.map(|r| (r.version, r.digest, r.snapshot)));
+        let (rv, re) = judge_stored(
+            "refold_endpoint",
+            1,
+            StoredSide::of(&refold, |(v, d)| (*v, d.as_str())),
+            &truth,
+        );
+        let (wv, we) = judge_stored(
+            "wal_projection_state",
+            1,
+            StoredSide::of(&wal, |(v, d, _)| (*v, d.as_str())),
+            &truth,
+        );
+        assert_eq!(rv, ReFoldVerdict::NoStoredRecord);
+        assert_eq!(rv, wv, "both legs must agree");
+        assert!(re.is_some_and(|e| e.contains("no unique newest")), "{re:?}");
+        assert_eq!(re, we, "both legs must surface the same read error");
+        assert_eq!(wal_servable_body(wv, &wal), None);
+    }
+
+    /// Wiring half: both legs route their stored side through `judge_stored`
+    /// under their own caller name. Asserted at the source because both legs
+    /// need a live relay; the decision itself is tested above.
+    #[test]
+    fn both_legs_surface_an_unreadable_stored_projection() {
+        let src = include_str!("ehdb_projection_fold.rs");
+        let code = src
+            .split_once("\n#[cfg(test)]")
+            .map(|(above, _)| above)
+            .unwrap_or(src);
+        for (start_marker, caller) in [
+            (
+                "pub async fn wal_projection_state",
+                "\"wal_projection_state\"",
+            ),
+            ("pub async fn refold_endpoint(", "\"refold_endpoint\""),
+        ] {
+            let start = code.find(start_marker).expect("leg not found");
+            let body = &code[start..];
+            let end = body.find("\n}\n").map(|i| i + 3).unwrap_or(body.len());
+            let body = &body[..end];
+            assert!(body.len() > 400, "{start_marker} slice too small");
+            assert!(
+                body.contains("StoredSide::of("),
+                "{start_marker} no longer classifies the stored read"
+            );
+            assert!(
+                body.contains("judge_stored(") && body.contains(caller),
+                "{start_marker} no longer reports its stored side via judge_stored"
+            );
+        }
+    }
+
+    /// A newer record without a digest is `Err`, not a silent fallback to the
+    /// older record that has one, in either order.
+    #[test]
+    fn a_newest_record_without_a_digest_fails_closed_instead_of_falling_back() {
+        let digestless = rec_with(2, json!({"version": 10, "snapshot": {"v": 10}}));
+        let older = rec(1, 9, "d9");
+        for recs in [
+            vec![older.clone(), digestless.clone()],
+            vec![digestless.clone(), older.clone()],
+        ] {
+            let got = select_stored_projection(&body(recs));
+            let err = got.expect_err("must not fall back to version 9");
+            assert!(err.contains("no digest"), "{err}");
+        }
+        // An OLDER digest-less record is irrelevant: the newest decides.
+        let recs = vec![
+            rec_with(1, json!({"version": 9, "snapshot": {"v": 9}})),
+            rec(2, 10, "d10"),
+        ];
+        let got = select_stored_projection(&body(recs));
+        assert_eq!(got.unwrap().unwrap().digest, "d10");
+    }
+
+    /// noetl/server#652 Round 2: a newest record without a snapshot body is
+    /// still judged on (version, digest) by both legs — never masked as
+    /// `no_stored_record`, never a fallback to an older record — and the WAL
+    /// leg refuses to serve it separately.
+    #[test]
+    fn a_bodiless_newest_record_is_judged_but_not_served() {
+        let truth = |digest: &str| -> Result<FoldedState, FoldRefusal> {
+            Ok(FoldedState {
+                source: FoldSource::Postgres,
+                version: 10,
+                applied_count: 3,
+                digest: digest.into(),
+            })
+        };
+        let bodiless = rec_with(2, json!({"version": 10, "digest": "d10"}));
+        let older = rec(1, 9, "d9");
+        for recs in [
+            vec![older.clone(), bodiless.clone()],
+            vec![bodiless.clone(), older.clone()],
+        ] {
+            let b = body(recs);
+            let sel = select_stored_projection(&b)
+                .expect("a bodiless newest record is not an integrity failure")
+                .expect("non-empty tier");
+            assert_eq!((sel.version, sel.digest.as_str()), (10, "d10"));
+            assert_eq!(sel.snapshot, None, "no fallback to version 9's body");
+
+            let refold: Result<Option<(i64, String)>, String> =
+                Ok(Some((sel.version, sel.digest.clone())));
+            let wal: Result<Option<(i64, String, Option<Value>)>, String> = Ok(Some((
+                sel.version,
+                sel.digest.clone(),
+                sel.snapshot.clone(),
+            )));
+            for (spine_digest, want) in [
+                ("other", ReFoldVerdict::DigestMismatch),
+                ("d10", ReFoldVerdict::Match),
+            ] {
+                let t = truth(spine_digest);
+                let (rv, re) = judge_stored(
+                    "refold_endpoint",
+                    1,
+                    StoredSide::of(&refold, |(v, d)| (*v, d.as_str())),
+                    &t,
+                );
+                let (wv, we) = judge_stored(
+                    "wal_projection_state",
+                    1,
+                    StoredSide::of(&wal, |(v, d, _)| (*v, d.as_str())),
+                    &t,
+                );
+                assert_eq!(wv, want, "WAL leg, spine digest {spine_digest}");
+                assert_eq!(rv, wv, "both legs must agree");
+                assert_eq!((re, we), (None, None), "readable, not unreadable");
+                assert_eq!(wal_servable_body(wv, &wal), None, "nothing to serve");
+            }
+        }
+        // A bodied newest record is served on `Match` only.
+        let wal: Result<Option<(i64, String, Option<Value>)>, String> =
+            Ok(Some((10, "d10".into(), Some(json!({"v": 10})))));
+        assert_eq!(
+            wal_servable_body(ReFoldVerdict::Match, &wal),
+            Some(json!({"v": 10}))
+        );
+        assert_eq!(wal_servable_body(ReFoldVerdict::DigestMismatch, &wal), None);
     }
 }

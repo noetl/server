@@ -339,6 +339,65 @@ pub struct ServedSnapshot {
     pub routing_meta: Option<Value>,
 }
 
+/// The outer `global_sequence` of one projection-tier record, or `None` when it
+/// is missing or not a JSON integer in `0..=u64::MAX` (null, a string, a
+/// negative number, a fraction).
+///
+/// Shared by every projection-tier reader (this serve path, the refold/WAL
+/// path in `ehdb_projection_fold`, and the cross-store parity comparator) so
+/// they cannot disagree on which records are rankable (noetl/server#652). It
+/// never defaults: a record without a usable sequence has no position in the
+/// tier's order, and ranking it at 0 would let it tie with, or lose to, a
+/// record it may actually supersede.
+pub(crate) fn parse_global_sequence(rec: &Value) -> Option<u64> {
+    rec.get("global_sequence").and_then(Value::as_u64)
+}
+
+/// The result of [`select_unique_newest`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UniqueNewest<'a, T> {
+    /// No items.
+    Empty,
+    /// Exactly one item carries the greatest key.
+    Unique(&'a T),
+    /// More than one item carries the greatest key: there is no newest record,
+    /// and any pick would depend on input order.
+    Ambiguous,
+}
+
+/// The single item with the greatest `key`, or [`UniqueNewest::Ambiguous`]
+/// when several share it.
+///
+/// Independent of the slice's order by construction: a unique maximum is the
+/// same element whatever the order, and a tie is reported rather than broken.
+/// `Iterator::max_by_key` (keeps the last equal element) and a strict `>` scan
+/// (keeps the first) both break ties by position, which is how two readers of
+/// the same tier came to serve different records (noetl/server#652).
+pub(crate) fn select_unique_newest<'a, T, K: Ord>(
+    items: &'a [T],
+    key: impl Fn(&T) -> K,
+) -> UniqueNewest<'a, T> {
+    let mut best: Option<(&'a T, K)> = None;
+    let mut tied = false;
+    for item in items {
+        let k = key(item);
+        let ord = best.as_ref().map(|(_, bk)| k.cmp(bk));
+        match ord {
+            None | Some(std::cmp::Ordering::Greater) => {
+                best = Some((item, k));
+                tied = false;
+            }
+            Some(std::cmp::Ordering::Equal) => tied = true,
+            Some(std::cmp::Ordering::Less) => {}
+        }
+    }
+    match best {
+        None => UniqueNewest::Empty,
+        Some(_) if tied => UniqueNewest::Ambiguous,
+        Some((item, _)) => UniqueNewest::Unique(item),
+    }
+}
+
 /// One tier record, reduced to what the read path needs.
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -374,11 +433,14 @@ fn decide(
         return Err(DemoteReason::Missing);
     }
     // Newest by (version, sequence): the mirror appends per upsert, so the tail
-    // is the current read model and the earlier records are its history.
-    let newest = records
-        .iter()
-        .max_by_key(|c| (c.version, c.global_sequence))
-        .expect("records is non-empty");
+    // is the current read model and the earlier records are its history. A tie
+    // at the top has no newest record; serving either would depend on the order
+    // the relay returned them, so it demotes as `unreadable` (noetl/server#652).
+    let newest = match select_unique_newest(records, |c| (c.version, c.global_sequence)) {
+        UniqueNewest::Unique(c) => c,
+        UniqueNewest::Empty => return Err(DemoteReason::Missing),
+        UniqueNewest::Ambiguous => return Err(DemoteReason::Unreadable),
+    };
 
     let Some(body) = newest.snapshot.as_ref() else {
         return Err(DemoteReason::NoBody);
@@ -460,10 +522,13 @@ fn parse_candidates(body: &Value) -> Result<Vec<Candidate>, DemoteReason> {
     };
     let mut out = Vec::with_capacity(arr.len());
     for r in arr {
-        let global_sequence = r
-            .get("global_sequence")
-            .and_then(|s| s.as_u64())
-            .unwrap_or(0);
+        // Every record must carry a usable sequence, including older ones: a
+        // record without one cannot be ranked, so the newest record cannot be
+        // identified and the answer is not a record set this path can trust.
+        // Checked before the payload, so no record is skipped first.
+        let Some(global_sequence) = parse_global_sequence(r) else {
+            return Err(DemoteReason::Unreadable);
+        };
         let payload = match r.get("payload").and_then(|p| p.as_str()) {
             Some(s) => match serde_json::from_str::<Value>(s) {
                 Ok(v) => v,
@@ -497,7 +562,10 @@ fn parse_candidates(body: &Value) -> Result<Vec<Candidate>, DemoteReason> {
     Ok(out)
 }
 
-fn read_i64(v: &Value) -> Option<i64> {
+/// An integer, or a string holding one. Also used by `ehdb_projection_fold`'s
+/// record selection and `ehdb_projection_parity`, so all three readers accept
+/// the same `version` shapes.
+pub(crate) fn read_i64(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
 }
@@ -824,6 +892,182 @@ mod tests {
                 .version,
             10
         );
+    }
+
+    // ---- noetl/server#652: cross-reader global_sequence contract ----------
+
+    /// A tie at the greatest (version, sequence) has no newest record, so it
+    /// demotes as `unreadable` whatever the input order, rather than serving
+    /// whichever record the relay happened to return last.
+    #[test]
+    fn a_tie_at_the_newest_version_and_sequence_demotes_in_either_order() {
+        let a = candidate(10, 5, Some(snap(10)), None);
+        let b = candidate(10, 5, Some(snap(11)), None);
+        let older = candidate(9, 4, Some(snap(9)), None);
+        for recs in [
+            vec![a.clone(), b.clone()],
+            vec![b.clone(), a.clone()],
+            vec![older.clone(), a.clone(), b.clone()],
+            vec![b.clone(), older.clone(), a.clone()],
+        ] {
+            assert_eq!(
+                decide(&recs, Some(10), None, 0, chrono::Utc::now()).unwrap_err(),
+                DemoteReason::Unreadable
+            );
+        }
+        // A tie BELOW the newest record is not ambiguous: the newest is unique.
+        let newer = candidate(11, 6, Some(snap(12)), None);
+        for recs in [
+            vec![a.clone(), b.clone(), newer.clone()],
+            vec![newer.clone(), b.clone(), a.clone()],
+        ] {
+            let got = decide(&recs, Some(11), None, 0, chrono::Utc::now()).unwrap();
+            assert_eq!((got.version, got.global_sequence), (11, 6));
+        }
+    }
+
+    /// Same version, different sequences: the greater sequence wins in either
+    /// order.
+    #[test]
+    fn the_sequence_breaks_a_version_tie_independent_of_input_order() {
+        let early = candidate(10, 5, Some(snap(10)), None);
+        let late = candidate(10, 6, Some(snap(11)), None);
+        for recs in [vec![early.clone(), late.clone()], vec![late, early]] {
+            let got = decide(&recs, Some(10), None, 0, chrono::Utc::now()).unwrap();
+            assert_eq!(got.global_sequence, 6);
+            assert_eq!(got.snapshot, Some(snap(11)));
+        }
+    }
+
+    fn tier_body(records: Vec<Value>) -> Value {
+        serde_json::json!({"outcome": "ok", "records": records})
+    }
+
+    /// A well-formed relay record at `version` with a valid `seq`.
+    fn tier_record(seq: u64, version: i64) -> Value {
+        let body = snap(version);
+        let payload = serde_json::json!({
+            "version": version,
+            "checksum": sha256_of(&body),
+            "applied_count": version,
+            "snapshot": body,
+            "updated_at": "2026-12-20T00:00:00Z",
+        });
+        serde_json::json!({"global_sequence": seq, "payload": payload.to_string()})
+    }
+
+    /// Every way the outer sequence can be unusable.
+    fn invalid_sequences() -> Vec<(&'static str, Option<Value>)> {
+        vec![
+            ("missing", None),
+            ("null", Some(Value::Null)),
+            ("string", Some(serde_json::json!("7"))),
+            ("negative", Some(serde_json::json!(-1))),
+            ("fractional", Some(serde_json::json!(1.5))),
+        ]
+    }
+
+    fn with_sequence(mut rec: Value, seq: Option<Value>) -> Value {
+        let obj = rec.as_object_mut().expect("record is an object");
+        match seq {
+            Some(s) => {
+                obj.insert("global_sequence".into(), s);
+            }
+            None => {
+                obj.remove("global_sequence");
+            }
+        }
+        rec
+    }
+
+    #[test]
+    fn parse_global_sequence_accepts_only_u64_integers() {
+        for (name, seq) in invalid_sequences() {
+            let rec = with_sequence(serde_json::json!({}), seq);
+            assert_eq!(parse_global_sequence(&rec), None, "{name}");
+        }
+        assert_eq!(
+            parse_global_sequence(&serde_json::json!({"global_sequence": 0})),
+            Some(0)
+        );
+        assert_eq!(
+            parse_global_sequence(&serde_json::json!({"global_sequence": u64::MAX})),
+            Some(u64::MAX)
+        );
+    }
+
+    /// A record without a usable sequence demotes the whole read as
+    /// `unreadable`; it is neither skipped nor ranked at 0. Including when it
+    /// is an OLDER record: the contract is strict, not newest-only.
+    #[test]
+    fn a_record_without_a_valid_sequence_fails_the_read_closed() {
+        for (name, seq) in invalid_sequences() {
+            // Alone.
+            let body = tier_body(vec![with_sequence(tier_record(0, 10), seq.clone())]);
+            assert_eq!(
+                parse_candidates(&body).unwrap_err(),
+                DemoteReason::Unreadable,
+                "{name}"
+            );
+            // As the newest record, beside a valid older one.
+            let body = tier_body(vec![
+                tier_record(1, 9),
+                with_sequence(tier_record(0, 10), seq.clone()),
+            ]);
+            assert_eq!(
+                parse_candidates(&body).unwrap_err(),
+                DemoteReason::Unreadable,
+                "{name}: newest"
+            );
+            // As a LOWER-version record, beside a valid newer one.
+            let body = tier_body(vec![
+                with_sequence(tier_record(0, 9), seq),
+                tier_record(2, 10),
+            ]);
+            assert_eq!(
+                parse_candidates(&body).unwrap_err(),
+                DemoteReason::Unreadable,
+                "{name}: older"
+            );
+        }
+        // Positive control: valid sequences parse, and the read is served from
+        // the newest record whatever the array order.
+        let recs = vec![tier_record(1, 9), tier_record(2, 10)];
+        let mut rev = recs.clone();
+        rev.reverse();
+        for body in [tier_body(recs), tier_body(rev)] {
+            let cands = parse_candidates(&body).expect("valid sequences parse");
+            assert_eq!(cands.len(), 2);
+            let got = decide(&cands, Some(10), None, 0, chrono::Utc::now()).unwrap();
+            assert_eq!((got.version, got.global_sequence), (10, 2));
+        }
+    }
+
+    #[test]
+    fn select_unique_newest_is_order_independent() {
+        let items = [(1, 'a'), (3, 'b'), (2, 'c')];
+        let mut rev = items;
+        rev.reverse();
+        for xs in [&items[..], &rev[..]] {
+            assert_eq!(
+                select_unique_newest(xs, |x| x.0),
+                UniqueNewest::Unique(&(3, 'b'))
+            );
+        }
+        let tied = [(3, 'a'), (1, 'b'), (3, 'c')];
+        let mut tied_rev = tied;
+        tied_rev.reverse();
+        for xs in [&tied[..], &tied_rev[..]] {
+            assert_eq!(select_unique_newest(xs, |x| x.0), UniqueNewest::Ambiguous);
+        }
+        // A tie that is later beaten is not ambiguous.
+        let beaten = [(2, 'a'), (2, 'b'), (5, 'c')];
+        assert_eq!(
+            select_unique_newest(&beaten, |x| x.0),
+            UniqueNewest::Unique(&(5, 'c'))
+        );
+        let empty: [(i32, char); 0] = [];
+        assert_eq!(select_unique_newest(&empty, |x| x.0), UniqueNewest::Empty);
     }
 
     /// A typed refusal is `unreadable`, never `missing`.
