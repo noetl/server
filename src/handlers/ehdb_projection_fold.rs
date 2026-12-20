@@ -452,15 +452,89 @@ pub fn events_from_tier_records(
             "records present but none carried an event_id".into(),
         ));
     }
-    events.sort_by_key(|e| e.event_id);
     // The tier is append-only and the mirror is best-effort behind a retrying
     // drain, so the same authoritative event CAN appear twice. `apply_event` is
     // not idempotent — a duplicated event is a second state transition — so a
     // duplicate folds into a state that never existed, silently. Postgres
     // cannot produce this (the primary key forbids it), which is exactly why it
     // has to be handled on the way out of the tier rather than assumed away.
-    events.dedup_by_key(|e| e.event_id);
+    sort_and_dedup_events(&mut events);
     Ok(events)
+}
+
+/// Order events by `event_id` and drop repeated ids, keeping the FIRST in input
+/// order (the sort is stable). Returns how many duplicates were dropped.
+///
+/// The durable tier's contract: records sharing an event_id are treated as
+/// retried mirror writes of one authoritative event, so the first wins without
+/// comparing content. The WAL spine is stricter — see
+/// [`events_from_spine_payloads`].
+fn sort_and_dedup_events(events: &mut Vec<crate::db::models::Event>) -> usize {
+    let before = events.len();
+    events.sort_by_key(|e| e.event_id);
+    events.dedup_by_key(|e| e.event_id);
+    before - events.len()
+}
+
+/// Turn the WAL spine's `events` array into foldable events: parse, order by
+/// `event_id`, dedup. Returns the events and the number of duplicates dropped.
+///
+/// `apply_event` is not idempotent, so an event_id must fold exactly once:
+///
+/// * payloads repeating an event_id with **identical** content are one event
+///   served twice — all but one are dropped and counted;
+/// * payloads repeating an event_id with **different** content are refused
+///   with [`FoldRefusal::Unparseable`] naming the event_id. Neither copy can be
+///   shown to be the authoritative one, and picking either folds a state that
+///   may never have existed.
+///
+/// Content is compared on the raw JSON payload (object key order does not
+/// matter), not on the parsed [`Event`], because parsing defaults some fields
+/// (an unparseable `created_at` becomes "now") and would make identical
+/// payloads compare unequal — or hide a real difference in a field the parser
+/// ignores.
+///
+/// Pure, so the spine's parsing rules are reachable by a unit test without the
+/// worker relay behind `fold_spine_inner`.
+fn events_from_spine_payloads(
+    events_json: &[serde_json::Value],
+) -> Result<(Vec<crate::db::models::Event>, usize), FoldRefusal> {
+    if events_json.is_empty() {
+        return Err(FoldRefusal::NoEvents);
+    }
+    let mut parsed: Vec<(crate::db::models::Event, &serde_json::Value)> =
+        Vec::with_capacity(events_json.len());
+    for p in events_json {
+        if let Some(ev) = event_from_tier_payload(p) {
+            parsed.push((ev, p));
+        }
+    }
+    if parsed.is_empty() {
+        return Err(FoldRefusal::Unparseable(
+            "spine events carried no event_id".into(),
+        ));
+    }
+    parsed.sort_by_key(|(e, _)| e.event_id);
+    let mut events: Vec<crate::db::models::Event> = Vec::with_capacity(parsed.len());
+    let mut prev: Option<(i64, &serde_json::Value)> = None;
+    let mut dropped = 0usize;
+    for (ev, raw) in parsed {
+        if let Some((prev_id, prev_raw)) = prev {
+            if prev_id == ev.event_id {
+                if prev_raw != raw {
+                    return Err(FoldRefusal::Unparseable(format!(
+                        "WAL spine served conflicting payloads for event_id {}",
+                        ev.event_id
+                    )));
+                }
+                dropped += 1;
+                continue;
+            }
+        }
+        prev = Some((ev.event_id, raw));
+        events.push(ev);
+    }
+    Ok((events, dropped))
 }
 
 /// Build an [`Event`] from a tier record's payload.
@@ -740,6 +814,11 @@ fn fold(
 /// Used by the field-level diff endpoint, which needs the events themselves
 /// rather than a state.
 ///
+/// The events are ordered by `event_id` and each event_id appears once: exact
+/// duplicate payloads on the spine are deduplicated (with a warning), and
+/// conflicting payloads for one event_id refuse — see
+/// [`events_from_spine_payloads`].
+///
 /// ⚠ Spine-pinned on purpose: a *diff* is asking "what do these two sources
 /// each say", so it must not take the recovery ladder's fallback. Anything
 /// asking "what is this execution's state" wants [`events_for_recovery`].
@@ -755,11 +834,42 @@ async fn fold_spine_inner(
     execution_id: i64,
     head: Option<i64>,
 ) -> Result<Vec<crate::db::models::Event>, FoldRefusal> {
-    let base = std::env::var(super::ehdb::WORKER_QUERY_URL_ENV)
+    let base = spine_relay_base()?;
+    spine_events_from_relay(&base, execution_id, head).await
+}
+
+/// The worker relay base URL for [`fold_spine_inner`], from
+/// [`super::ehdb::WORKER_QUERY_URL_ENV`].
+///
+/// Under `cfg(test)` a task-local override
+/// (`differing_fields_tests::SPINE_RELAY_BASE`) wins, so tests can drive
+/// `fold_spine_inner` end to end against a mock relay without `set_var`: the
+/// override is scoped to the test's own future, so parallel tests (and the
+/// other modules reading the same variable) never see it.
+fn spine_relay_base() -> Result<String, FoldRefusal> {
+    #[cfg(test)]
+    {
+        if let Ok(base) = differing_fields_tests::SPINE_RELAY_BASE.try_with(Clone::clone) {
+            return Ok(base);
+        }
+    }
+    std::env::var(super::ehdb::WORKER_QUERY_URL_ENV)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| FoldRefusal::SourceUnavailable("WORKER_QUERY_URL unset".into()))?;
+        .ok_or_else(|| FoldRefusal::SourceUnavailable("WORKER_QUERY_URL unset".into()))
+}
+
+/// The relay read behind [`fold_spine_inner`], with the worker base URL given
+/// explicitly — so the whole production path (HTTP read, outcome gate,
+/// completeness gate, parse, dedup, conflict refusal) is testable against a
+/// mock relay without `set_var`, which would race every other test reading
+/// the same variable.
+async fn spine_events_from_relay(
+    base: &str,
+    execution_id: i64,
+    head: Option<i64>,
+) -> Result<Vec<crate::db::models::Event>, FoldRefusal> {
     let mut url = format!(
         "{}/ehdb/state-spine?execution={execution_id}",
         base.trim_end_matches('/')
@@ -805,21 +915,17 @@ async fn fold_spine_inner(
         .get("events")
         .and_then(|e| e.as_array())
         .ok_or_else(|| FoldRefusal::Unparseable("no events array".into()))?;
-    if events_json.is_empty() {
-        return Err(FoldRefusal::NoEvents);
+    let (events, dropped) = events_from_spine_payloads(events_json)?;
+    if dropped > 0 {
+        // Not a refusal: the copies were JSON-equal, so the deduplicated
+        // set is the correct history. Logged because the spine repeating an
+        // event_id is itself worth knowing.
+        tracing::warn!(
+            execution_id,
+            dropped,
+            "WAL spine served identical duplicate payloads; folding each event_id once"
+        );
     }
-    let mut events: Vec<crate::db::models::Event> = Vec::with_capacity(events_json.len());
-    for p in events_json {
-        if let Some(ev) = event_from_tier_payload(p) {
-            events.push(ev);
-        }
-    }
-    if events.is_empty() {
-        return Err(FoldRefusal::Unparseable(
-            "spine events carried no event_id".into(),
-        ));
-    }
-    events.sort_by_key(|e| e.event_id);
     Ok(events)
 }
 
@@ -3126,6 +3232,13 @@ mod tests {
              recovery path is reading the in-flight-only index directly again — \
              which is the whole of ai-meta#307."
         );
+        // The URL-injected relay read is the same door by another name.
+        let relay_sites = code.matches("spine_events_from_relay(").count();
+        assert_eq!(
+            relay_sites, 2,
+            "expected exactly 2: the definition and `fold_spine_inner`. Any other \
+             caller reaches the in-flight-only spine index around the ladder."
+        );
     }
 
     /// The equivalence gate must be able to FAIL, including on the shape that
@@ -3226,6 +3339,152 @@ mod tests {
             ev.iter().map(|e| e.event_id).collect::<Vec<_>>(),
             vec![1, 2],
             "a duplicate event was applied twice; the folded state never existed"
+        );
+    }
+
+    /// A WAL-spine payload as served by `/ehdb/state-spine` (slim, verbatim).
+    fn spine_payload(event_id: i64, event_type: &str, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "event_id": event_id, "execution_id": 9, "catalog_id": 7,
+            "event_type": event_type, "node_name": "s",
+            "status": status, "created_at": "2026-09-11T08:00:00Z",
+            "meta": {"command_id": "c0"}
+        })
+    }
+
+    /// An event_id served twice with identical content folds once, and the
+    /// result is ordered by event_id.
+    #[test]
+    fn a_duplicated_spine_event_is_folded_once() {
+        let (ev, dropped) = events_from_spine_payloads(&[
+            spine_payload(3, "command.completed", "ok"),
+            spine_payload(1, "step.enter", "ok"),
+            spine_payload(2, "command.issued", "ok"),
+            spine_payload(1, "step.enter", "ok"),
+        ])
+        .expect("identical duplicates must not refuse");
+        assert_eq!(
+            ev.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "a duplicate spine event was applied twice; the folded state never existed"
+        );
+        assert_eq!(dropped, 1);
+    }
+
+    /// "Identical" is JSON equality, so object key order does not make two
+    /// copies of one event conflict.
+    #[test]
+    fn spine_duplicates_with_reordered_keys_are_identical() {
+        let a = spine_payload(4, "step.enter", "ok");
+        let b: serde_json::Value = serde_json::from_str(
+            r#"{"meta":{"command_id":"c0"},"created_at":"2026-09-11T08:00:00Z",
+                "status":"ok","node_name":"s","event_type":"step.enter",
+                "catalog_id":7,"execution_id":9,"event_id":4}"#,
+        )
+        .unwrap();
+        let (ev, dropped) = events_from_spine_payloads(&[a, b]).expect("folds");
+        assert_eq!(dropped, 1);
+        assert_eq!(ev.len(), 1);
+    }
+
+    /// Two payloads sharing an event_id with different content refuse, naming
+    /// the event_id — neither copy is provably authoritative, so keeping either
+    /// would fold a state that may never have existed.
+    #[test]
+    fn conflicting_spine_payloads_for_one_event_id_refuse() {
+        let first = spine_payload(5, "command.issued", "RUNNING");
+        let second = spine_payload(5, "command.completed", "COMPLETED");
+        let input = vec![spine_payload(9, "step.enter", "ok"), first, second];
+        match events_from_spine_payloads(&input) {
+            Err(FoldRefusal::Unparseable(msg)) => {
+                assert!(msg.contains("conflicting"), "{msg}");
+                assert!(msg.contains("event_id 5"), "{msg}");
+            }
+            other => panic!("conflicting payloads must refuse, got {other:?}"),
+        }
+    }
+
+    /// A conflict hidden behind an identical copy still refuses: every repeat
+    /// is compared, not just the first pair.
+    #[test]
+    fn a_conflict_after_an_identical_duplicate_still_refuses() {
+        let mut conflicting = spine_payload(6, "step.enter", "ok");
+        conflicting["meta"] = serde_json::json!({"command_id": "other"});
+        let input = vec![
+            spine_payload(6, "step.enter", "ok"),
+            spine_payload(6, "step.enter", "ok"),
+            conflicting,
+        ];
+        assert!(matches!(
+            events_from_spine_payloads(&input),
+            Err(FoldRefusal::Unparseable(_))
+        ));
+    }
+
+    /// Large, shuffled input with many identical duplicates: big enough that
+    /// an unstable or partial sort would show up as misordering or a missed
+    /// adjacent duplicate.
+    #[test]
+    fn many_shuffled_spine_duplicates_fold_to_the_unique_ordered_set() {
+        let n: i64 = 200;
+        // A fixed permutation of 0..n, each id appearing three times.
+        let input: Vec<_> = (0..3 * n)
+            .map(|i| (i * 7919) % n + 1)
+            .map(|id| spine_payload(id, "step.enter", "ok"))
+            .collect();
+        let (ev, dropped) = events_from_spine_payloads(&input).expect("folds");
+        assert_eq!(
+            ev.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+            (1..=n).collect::<Vec<_>>()
+        );
+        assert_eq!(dropped, 2 * n as usize);
+    }
+
+    /// Folding deduplicated spine input is indistinguishable from folding the
+    /// unique set: same applied_count, version and digest.
+    #[test]
+    fn folding_deduplicated_spine_input_matches_folding_the_unique_set() {
+        let unique = vec![
+            spine_payload(1, "step.enter", "ok"),
+            spine_payload(2, "command.issued", "ok"),
+            spine_payload(3, "command.completed", "ok"),
+        ];
+        let with_dups = vec![
+            unique[2].clone(),
+            unique[1].clone(),
+            unique[0].clone(),
+            unique[1].clone(),
+            unique[2].clone(),
+        ];
+
+        let (dedup_ev, dropped) = events_from_spine_payloads(&with_dups).expect("folds");
+        let (unique_ev, none) = events_from_spine_payloads(&unique).expect("folds");
+        assert_eq!(dropped, 2);
+        assert_eq!(none, 0);
+
+        let a = fold(FoldSource::WalSpine, dedup_ev).expect("folds");
+        let b = fold(FoldSource::WalSpine, unique_ev).expect("folds");
+        assert_eq!(a.applied_count, unique.len(), "each event applied once");
+        assert_eq!(a.applied_count, b.applied_count);
+        assert_eq!(a.version, b.version);
+        assert_eq!(
+            a.digest, b.digest,
+            "a duplicate changed the folded state; dedup is not effective"
+        );
+    }
+
+    /// Positive control: distinct event_ids are never merged.
+    #[test]
+    fn distinct_spine_event_ids_stay_distinct() {
+        let (ev, dropped) = events_from_spine_payloads(&[
+            spine_payload(10, "step.enter", "ok"),
+            spine_payload(11, "step.enter", "ok"),
+        ])
+        .expect("folds");
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            ev.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+            vec![10, 11]
         );
     }
 
@@ -4621,6 +4880,216 @@ mod differing_fields_tests {
             slice.len()
         );
         slice
+    }
+
+    /// `fold_spine_inner` must only resolve the base URL and RETURN the
+    /// result of `spine_events_from_relay` as its tail expression. The
+    /// behavioural `fold_spine_inner_*` tests below catch a wrapper that drops
+    /// or rewrites the result; this pins the shape so parsing added to the
+    /// wrapper (outside the mock-relay-tested function) is rejected too.
+    #[test]
+    fn fold_spine_inner_delegates_to_the_tested_relay_read() {
+        let code = code_only(include_str!("ehdb_projection_fold.rs"));
+        let wrapper = fn_body(&code, "async fn fold_spine_inner(");
+        assert!(
+            wrapper
+                .ends_with("\n    spine_events_from_relay(&base, execution_id, head).await\n}\n"),
+            "fold_spine_inner must return `spine_events_from_relay(..).await` \
+             as its tail expression"
+        );
+        assert_eq!(
+            wrapper.matches("spine_events_from_relay(").count(),
+            1,
+            "fold_spine_inner must call spine_events_from_relay exactly once"
+        );
+        assert!(
+            !wrapper.contains("let _")
+                && !wrapper.contains("Vec::new()")
+                && !wrapper.contains("events_from_spine_payloads(")
+                && !wrapper.contains("event_from_tier_payload(")
+                && !wrapper.contains("sort_by_key"),
+            "fold_spine_inner discards, replaces or re-parses the relay read \
+             outside the path the mock-relay tests cover"
+        );
+    }
+
+    tokio::task_local! {
+        /// Test-only relay base for `spine_relay_base`. Task-local, so each
+        /// test's override lives only inside its own `scope` — no env var,
+        /// nothing for parallel tests to race on.
+        pub(super) static SPINE_RELAY_BASE: String;
+    }
+
+    /// Run the production `fold_spine_inner` against the relay at `base`.
+    async fn fold_spine_inner_at(
+        base: String,
+    ) -> Result<Vec<crate::db::models::Event>, FoldRefusal> {
+        SPINE_RELAY_BASE
+            .scope(base, fold_spine_inner(9, None))
+            .await
+    }
+
+    /// A one-route mock of the worker relay serving `body` at
+    /// `GET /ehdb/state-spine`. Returns the base URL.
+    async fn mock_spine_relay(body: serde_json::Value) -> String {
+        let app = axum::Router::new().route(
+            "/ehdb/state-spine",
+            axum::routing::get(move || {
+                let body = body.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        base
+    }
+
+    fn spine_body(events: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({"outcome": "ok", "complete": true, "events": events})
+    }
+
+    fn relay_payload(event_id: i64, event_type: &str) -> serde_json::Value {
+        serde_json::json!({
+            "event_id": event_id, "execution_id": 9, "catalog_id": 7,
+            "event_type": event_type, "node_name": "s",
+            "status": "ok", "created_at": "2026-09-11T08:00:00Z",
+            "meta": {"command_id": "c0"}
+        })
+    }
+
+    /// Behavioural wiring: JSON-equal duplicates served by the relay (one with
+    /// reordered keys) come out of the production spine read deduplicated and
+    /// ordered, and fold exactly like the unique set.
+    #[tokio::test]
+    async fn spine_relay_read_dedups_json_equal_duplicates() {
+        let unique = vec![
+            relay_payload(1, "step.enter"),
+            relay_payload(2, "command.issued"),
+            relay_payload(3, "command.completed"),
+        ];
+        let reordered: serde_json::Value = serde_json::from_str(
+            r#"{"meta":{"command_id":"c0"},"created_at":"2026-09-11T08:00:00Z",
+                "status":"ok","node_name":"s","event_type":"command.issued",
+                "catalog_id":7,"execution_id":9,"event_id":2}"#,
+        )
+        .unwrap();
+        let served = vec![
+            unique[2].clone(),
+            unique[0].clone(),
+            unique[1].clone(),
+            reordered,
+            unique[2].clone(),
+        ];
+        let base = mock_spine_relay(spine_body(served)).await;
+
+        let events = spine_events_from_relay(&base, 9, None)
+            .await
+            .expect("JSON-equal duplicates must not refuse");
+        assert_eq!(
+            events.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "the spine relay read applied a duplicate event; dedup is not wired in"
+        );
+
+        let base_unique = mock_spine_relay(spine_body(unique.clone())).await;
+        let unique_events = spine_events_from_relay(&base_unique, 9, None)
+            .await
+            .expect("unique set folds");
+        let a = fold(FoldSource::WalSpine, events).expect("folds");
+        let b = fold(FoldSource::WalSpine, unique_events).expect("folds");
+        assert_eq!(a.applied_count, unique.len(), "each event applied once");
+        assert_eq!(a.version, b.version);
+        assert_eq!(a.digest, b.digest);
+    }
+
+    /// Behavioural wiring: conflicting payloads for one event_id served by the
+    /// relay refuse through the production spine read.
+    #[tokio::test]
+    async fn spine_relay_read_refuses_conflicting_payloads() {
+        let served = vec![
+            relay_payload(4, "command.issued"),
+            relay_payload(4, "command.completed"),
+        ];
+        let base = mock_spine_relay(spine_body(served)).await;
+        match spine_events_from_relay(&base, 9, None).await {
+            Err(FoldRefusal::Unparseable(msg)) => {
+                assert!(msg.contains("conflicting"), "{msg}");
+                assert!(msg.contains("event_id 4"), "{msg}");
+            }
+            other => panic!("conflicting payloads must refuse, got {other:?}"),
+        }
+    }
+
+    /// End to end through the production wrapper: `fold_spine_inner` returns
+    /// the relay read's deduplicated, ordered events (not a dropped or empty
+    /// result).
+    #[tokio::test]
+    async fn fold_spine_inner_dedups_relay_duplicates() {
+        let served = vec![
+            relay_payload(3, "command.completed"),
+            relay_payload(1, "step.enter"),
+            relay_payload(2, "command.issued"),
+            relay_payload(1, "step.enter"),
+            relay_payload(3, "command.completed"),
+        ];
+        let base = mock_spine_relay(spine_body(served)).await;
+        let events = fold_spine_inner_at(base)
+            .await
+            .expect("JSON-equal duplicates must not refuse");
+        assert_eq!(
+            events.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "fold_spine_inner did not return the relay read's deduplicated events"
+        );
+    }
+
+    /// End to end through the production wrapper: conflicting payloads for
+    /// one event_id refuse out of `fold_spine_inner`.
+    #[tokio::test]
+    async fn fold_spine_inner_refuses_conflicting_relay_payloads() {
+        let served = vec![
+            relay_payload(4, "command.issued"),
+            relay_payload(4, "command.completed"),
+        ];
+        let base = mock_spine_relay(spine_body(served)).await;
+        match fold_spine_inner_at(base).await {
+            Err(FoldRefusal::Unparseable(msg)) => {
+                assert!(msg.contains("conflicting"), "{msg}");
+                assert!(msg.contains("event_id 4"), "{msg}");
+            }
+            other => panic!("conflicting payloads must refuse, got {other:?}"),
+        }
+    }
+
+    /// The conflict check is on the RAW JSON, not the parsed `Event`: two
+    /// payloads that differ only in a field the parser drops still refuse.
+    /// Comparing parsed events would see them as equal and silently keep one.
+    #[tokio::test]
+    async fn spine_relay_read_refuses_a_conflict_in_an_unparsed_field() {
+        let first = relay_payload(5, "step.enter");
+        let mut second = relay_payload(5, "step.enter");
+        second["not_an_event_field"] = serde_json::json!("differs");
+
+        // Precondition: the parser really does drop the field, so the two
+        // parse to the same Event and only the raw comparison can tell them
+        // apart. Without this the test could pass for the wrong reason.
+        let pa = event_from_tier_payload(&first).expect("parses");
+        let pb = event_from_tier_payload(&second).expect("parses");
+        assert_eq!(
+            serde_json::to_value(&pa).unwrap(),
+            serde_json::to_value(&pb).unwrap(),
+            "the extra field is retained by the parsed Event; pick one it drops"
+        );
+
+        let base = mock_spine_relay(spine_body(vec![first, second])).await;
+        assert!(
+            matches!(
+                spine_events_from_relay(&base, 9, None).await,
+                Err(FoldRefusal::Unparseable(msg)) if msg.contains("event_id 5")
+            ),
+            "payloads differing only in an unparsed field must refuse"
+        );
     }
 
     /// An event carrying the over-budget reference envelope the probe emits.
