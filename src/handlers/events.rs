@@ -2406,17 +2406,116 @@ fn parse_event_rows(rows: Vec<sqlx::postgres::PgRow>) -> Vec<crate::db::models::
         .collect()
 }
 
-/// Outcome of a bounded state rebuild (noetl/ai-meta#101 block b).  The caller
-/// sets `applied_count = total` (the live event count) after a rebuild: a
-/// rebuild folds in every event after the snapshot, so the state reflects all
-/// events; any straggler the window still missed is caught by the next
-/// trigger's count mismatch.
+/// Outcome of a bounded state rebuild (noetl/ai-meta#101 block b).  Callers
+/// set `applied_count = folded_count`: the exact number of events the rebuilt
+/// `state` reflects, read in the same database snapshot as the fold's events
+/// (noetl/server#652), never a count taken before or after it.
 #[derive(Clone)]
 struct RebuildResult {
     state: crate::engine::state::WorkflowState,
     last_event_id: i64,
     snapshot_version: i64,
     routing_meta: Option<serde_json::Value>,
+    /// How many events the folded `state` reflects (noetl/server#652).
+    ///
+    /// - No snapshot, version-0 WAL snapshot refold, chain walk: the fold is
+    ///   from scratch, so it is the number of events loaded.
+    /// - Watermarked snapshot: [`COUNT_THROUGH_HEAD_SQL`] at the fold's head,
+    ///   run in the SAME `REPEATABLE READ READ ONLY` transaction as the
+    ///   events-since query, so a straggler that commits mid-rebuild is either
+    ///   in both (folded and counted) or in neither.
+    ///
+    /// A certificate-skipped rebuild (`rebuild_or_skip`) returns the cached
+    /// value, which stays exact because the skip is only taken when the chain
+    /// has not advanced.
+    folded_count: i64,
+}
+
+/// `folded_count` for the snapshot branch of [`rebuild_state_uncached`]
+/// (noetl/server#652). Mirrors [`fold_after_snapshot`]: a version-0 snapshot
+/// with events in hand is refolded from scratch (`from_events` is `None`
+/// exactly when the slice is empty), so the loaded window is the count.
+/// Otherwise the snapshot base plus the window is what the state reflects,
+/// i.e. the events at or below the head, counted in the fold's own snapshot.
+///
+/// Not `snap.applied_count + events.len()`: the straggler margin re-loads
+/// events the snapshot already holds, and legacy snapshots carry no count.
+fn snapshot_folded_count(version: i64, events_len: usize, through_head: Option<i64>) -> i64 {
+    if version == 0 && events_len > 0 {
+        events_len as i64
+    } else {
+        through_head.unwrap_or(0)
+    }
+}
+
+/// Whether the snapshot branch needs the in-transaction bounded count: every
+/// case [`snapshot_folded_count`] does not answer from the window length.
+fn needs_through_head_count(version: i64, events_len: usize) -> bool {
+    !(version == 0 && events_len > 0)
+}
+
+/// Upper bound for the in-transaction count: the fold's head, never below the
+/// snapshot's own watermark (a window holding only below-watermark stragglers
+/// still sits on a base that reflects every event up to `version`).
+fn through_head_bound(version: i64, last_event_id: i64) -> i64 {
+    version.max(last_event_id)
+}
+
+/// Events at or below a rebuilt head. Same definition the EHDB tier uses for
+/// `applied_count` at a version (`ehdb_projection_fold::bounded_fold_at`: the
+/// events `1..=version`). Only ever run inside the rebuild's own
+/// `REPEATABLE READ` transaction (noetl/server#652).
+const COUNT_THROUGH_HEAD_SQL: &str =
+    "SELECT COUNT(*) FROM noetl.event WHERE execution_id = $1 AND event_id <= $2";
+
+/// Isolation for the watermarked rebuild's event query + bounded count: one
+/// MVCC snapshot for both statements (noetl/server#652). Must be the first
+/// statement in the transaction.
+const REBUILD_SNAPSHOT_TX_SQL: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+/// Install an event-scan rebuild into the orchestrator cache and invalidate the
+/// pre-rebuild consistency proof (noetl/server#652).
+///
+/// `applied_count` is the rebuild's exact `folded_count`. `total` was counted
+/// before the rebuild's event query, so it proves nothing about the rebuilt
+/// state: it is cleared so the mismatch check and the snapshot gate cannot
+/// act on it this pass (`skipped_unsettled`).
+///
+/// `last_count_check` is deliberately left alone: the next consistency count
+/// waits out the 1 s `COUNT_THROTTLE` like any other. Clearing it made every
+/// rebuild force an immediate recount, and under steady arrival an event
+/// landing between that count and the next query mismatches, rebuilds and
+/// forces again: a rebuild loop with no throttle.
+fn install_event_scan_rebuild(
+    cache: &mut crate::state::ExecOrchState,
+    total: &mut Option<i64>,
+    r: RebuildResult,
+) {
+    cache.applied_count = r.folded_count;
+    cache.state = Some(r.state);
+    cache.last_event_id = r.last_event_id;
+    cache.snapshot_version = r.snapshot_version;
+    cache.routing_meta = r.routing_meta;
+    *total = None;
+}
+
+/// Whether this pass runs the throttled consistency `COUNT(*)`: forced, cold
+/// cache, never counted, or the throttle has elapsed. A rebuild does not reset
+/// the throttle (noetl/server#652, see [`install_event_scan_rebuild`]).
+fn consistency_count_due(
+    force: bool,
+    cold: bool,
+    last_check: Option<std::time::Instant>,
+    now: std::time::Instant,
+    throttle: std::time::Duration,
+) -> bool {
+    force || cold || last_check.is_none_or(|t| now.duration_since(t) >= throttle)
+}
+
+/// A fresh `total` that the applied events plus the new ones do not account
+/// for: a straggler is below the watermark and a bounded rebuild is due.
+fn count_mismatch(total: Option<i64>, applied_count: i64, new_events: usize) -> bool {
+    matches!(total, Some(t) if applied_count + new_events as i64 != t)
 }
 
 /// Margin (seconds) the snapshot rebuild re-scans behind the snapshot's write
@@ -2599,8 +2698,18 @@ async fn rebuild_state_uncached(
         Some(snap) => {
             // Events after the snapshot: newer by id, OR (straggler) below the
             // version watermark but emitted within the margin of the snapshot.
+            //
+            // noetl/server#652: the window query and the count of events the
+            // fold reflects run in ONE `REPEATABLE READ READ ONLY` transaction,
+            // so a straggler committing mid-rebuild cannot be counted without
+            // being folded (two READ COMMITTED statements could). Hydration
+            // talks to the result store, so it runs after the snapshot ends.
             let margin_floor =
                 snap.updated_at - chrono::Duration::seconds(REBUILD_STRAGGLER_MARGIN_SECS);
+            let mut tx = pool.begin().await?;
+            sqlx::query(REBUILD_SNAPSHOT_TX_SQL)
+                .execute(&mut *tx)
+                .await?;
             let mut events_since = parse_event_rows(
                 sqlx::query(&format!(
                     "{ORCH_EVENT_COLS} WHERE execution_id = $1 \
@@ -2609,13 +2718,9 @@ async fn rebuild_state_uncached(
                 .bind(execution_id)
                 .bind(snap.version)
                 .bind(margin_floor)
-                .fetch_all(pool)
+                .fetch_all(&mut *tx)
                 .await?,
             );
-            hydrate_result_references(&mut events_since, result_store, keep_refs).await;
-            let core: Vec<noetl_orchestrate_core::event::Event> =
-                events_since.iter().map(Into::into).collect();
-            let ws = fold_after_snapshot(snap.state, snap.version, &core);
             // The window includes everything after the snapshot, so the highest
             // loaded id is the current head.
             let last_event_id = events_since
@@ -2623,11 +2728,29 @@ async fn rebuild_state_uncached(
                 .map(|e| e.event_id)
                 .max()
                 .unwrap_or(snap.version);
+            let through_head = if needs_through_head_count(snap.version, events_since.len()) {
+                Some(
+                    sqlx::query_scalar::<_, i64>(COUNT_THROUGH_HEAD_SQL)
+                        .bind(execution_id)
+                        .bind(through_head_bound(snap.version, last_event_id))
+                        .fetch_one(&mut *tx)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            tx.commit().await?;
+            hydrate_result_references(&mut events_since, result_store, keep_refs).await;
+            let core: Vec<noetl_orchestrate_core::event::Event> =
+                events_since.iter().map(Into::into).collect();
+            let folded_count = snapshot_folded_count(snap.version, core.len(), through_head);
+            let ws = fold_after_snapshot(snap.state, snap.version, &core);
             Ok(RebuildResult {
                 state: ws,
                 last_event_id,
                 snapshot_version: snap.version,
                 routing_meta: snap.routing_meta,
+                folded_count,
             })
         }
         None => {
@@ -2654,6 +2777,7 @@ async fn rebuild_state_uncached(
                 last_event_id,
                 snapshot_version: 0,
                 routing_meta,
+                folded_count: all_events.len() as i64,
             })
         }
     }
@@ -2844,6 +2968,7 @@ async fn rebuild_state_chain_walk(
             last_event_id,
             snapshot_version: 0,
             routing_meta,
+            folded_count: events.len() as i64,
         },
         collected: events.len(),
         trigger_event_type,
@@ -3083,10 +3208,10 @@ pub(crate) async fn advance_snapshot(
         state.config.refs_in_state,
     )
     .await?;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM noetl.event WHERE execution_id = $1")
-        .bind(execution_id)
-        .fetch_one(pool)
-        .await?;
+    // noetl/server#652: the rebuild's own exact count, read in the same
+    // database snapshot as its events. A second query here, however bounded,
+    // could count a straggler that committed after the fold.
+    let count = r.folded_count;
     crate::services::orch_snapshot::save(
         pool,
         execution_id,
@@ -3869,14 +3994,17 @@ pub(crate) async fn trigger_orchestrator_inner(
         // whole orchestrator on a large log.  So throttle it: a fresh `total` gates
         // the mismatch→rebuild + snapshot paths; between checks the incremental
         // apply + the immediate straggler handling below carry correctness.  Cold
-        // cache always counts (it needs `total` to seed `applied_count`).
+        // cache always counts (its `total` is then cleared by the rebuild, which
+        // seeds `applied_count` from its exact `folded_count`).
         const COUNT_THROTTLE: std::time::Duration = std::time::Duration::from_millis(1000);
         let now = std::time::Instant::now();
-        let do_count = force_count
-            || cache.state.is_none()
-            || cache
-                .last_count_check
-                .is_none_or(|t| now.duration_since(t) >= COUNT_THROTTLE);
+        let do_count = consistency_count_due(
+            force_count,
+            cache.state.is_none(),
+            cache.last_count_check,
+            now,
+            COUNT_THROTTLE,
+        );
         total = if do_count {
             cache.last_count_check = Some(now);
             Some(
@@ -3900,11 +4028,9 @@ pub(crate) async fn trigger_orchestrator_inner(
                 state.config.refs_in_state,
             )
             .await?;
-            cache.state = Some(r.state);
-            cache.last_event_id = r.last_event_id;
-            cache.applied_count = total.unwrap_or(0);
-            cache.snapshot_version = r.snapshot_version;
-            cache.routing_meta = r.routing_meta;
+            // Also clears `total`, so the mismatch check below cannot fire a
+            // second rebuild off a count taken before this one (noetl/server#652).
+            install_event_scan_rebuild(&mut cache, &mut total, r);
             did_rebuild = true;
         }
 
@@ -3938,7 +4064,7 @@ pub(crate) async fn trigger_orchestrator_inner(
             // The straggler is below the watermark, so it is never in the
             // `> watermark` load — no double count.  A rare double-trigger overcount
             // self-heals: the next check mismatches once and the rebuild resets
-            // `applied_count = total`.
+            // `applied_count` to its exact `folded_count`.
             cache.applied_count += strag.len() as i64;
         }
 
@@ -3973,8 +4099,7 @@ pub(crate) async fn trigger_orchestrator_inner(
         // new events, so the reconcile poller (no new events, fresh count) still
         // catches a stuck execution.  Without a fresh `total` (throttled), trust the
         // incremental apply.
-        let mismatch =
-            matches!(total, Some(t) if cache.applied_count + new_events.len() as i64 != t);
+        let mismatch = count_mismatch(total, cache.applied_count, new_events.len());
         if mismatch {
             let r = rebuild_state(
                 pool,
@@ -3983,11 +4108,10 @@ pub(crate) async fn trigger_orchestrator_inner(
                 state.config.refs_in_state,
             )
             .await?;
-            cache.state = Some(r.state);
-            cache.last_event_id = r.last_event_id;
-            cache.applied_count = total.unwrap_or(cache.applied_count);
-            cache.snapshot_version = r.snapshot_version;
-            cache.routing_meta = r.routing_meta;
+            // `total` predates this rebuild's event query: it is cleared, so
+            // the snapshot gate below stays shut this pass; the next throttled
+            // count settles it (noetl/server#652).
+            install_event_scan_rebuild(&mut cache, &mut total, r);
             did_rebuild = true;
         } else if !new_events.is_empty() {
             let ws = cache.state.as_mut().unwrap();
@@ -4849,15 +4973,11 @@ pub(crate) async fn apply_worker_orchestration(
             .await
             {
                 Ok(r) => {
-                    let total: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM noetl.event WHERE execution_id = $1",
-                    )
-                    .bind(execution_id)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap_or(0);
+                    // noetl/server#652: the rebuild's exact count from its own
+                    // database snapshot, not a second query that could see
+                    // events committed after the fold.
                     cache.last_event_id = r.last_event_id;
-                    cache.applied_count = total;
+                    cache.applied_count = r.folded_count;
                     cache.snapshot_version = r.snapshot_version;
                     cache.routing_meta = r.routing_meta;
                     cache.state = Some(r.state);
@@ -6872,6 +6992,330 @@ mod wal_snapshot_double_apply_tests {
             canonical_state_digest(&fold_after_snapshot(snap, 0, &[])),
             want
         );
+    }
+}
+
+#[cfg(test)]
+mod rebuild_applied_count_tests {
+    //! noetl/server#652: a rebuild must not pair its new head with a count
+    //! taken outside the rebuild's own database snapshot.
+    use super::{
+        consistency_count_due, count_mismatch, install_event_scan_rebuild,
+        needs_through_head_count, snapshot_folded_count, snapshot_gate_outcome, through_head_bound,
+        RebuildResult, COUNT_THROUGH_HEAD_SQL, REBUILD_SNAPSHOT_TX_SQL,
+    };
+    use crate::engine::state::WorkflowState;
+    use crate::state::ExecOrchState;
+    use std::time::{Duration, Instant};
+
+    const INTERVAL: i64 = 500;
+    const THROTTLE: Duration = Duration::from_millis(1000);
+    /// A snowflake head: far past the 500-event interval from version 0.
+    const HEAD: i64 = 717_028_015_384_821_801;
+    /// A watermarked snapshot version, more than an interval behind HEAD.
+    const WATERMARK: i64 = HEAD - 10_000;
+
+    fn rebuilt(folded: i64, snapshot_version: i64) -> RebuildResult {
+        RebuildResult {
+            state: WorkflowState::new(1, 2),
+            last_event_id: HEAD,
+            snapshot_version,
+            routing_meta: None,
+            folded_count: folded,
+        }
+    }
+
+    fn gate(cache: &ExecOrchState, total: Option<i64>) -> Option<&'static str> {
+        snapshot_gate_outcome(
+            false,
+            total,
+            cache.applied_count,
+            cache.last_event_id,
+            cache.snapshot_version,
+            INTERVAL,
+            cache.state.is_some(),
+        )
+    }
+
+    #[test]
+    fn snapshot_branch_folded_count_truth_table() {
+        // Version-0 WAL snapshot with events: refolded from scratch, the
+        // window is the count and no extra query runs.
+        assert!(!needs_through_head_count(0, 12));
+        assert_eq!(snapshot_folded_count(0, 12, None), 12);
+        // Everything else takes the in-transaction count at the head.
+        assert!(needs_through_head_count(0, 0));
+        assert!(needs_through_head_count(WATERMARK, 12));
+        assert!(needs_through_head_count(WATERMARK, 0));
+        assert_eq!(snapshot_folded_count(0, 0, Some(0)), 0);
+        assert_eq!(snapshot_folded_count(WATERMARK, 12, Some(540)), 540);
+        assert_eq!(snapshot_folded_count(WATERMARK, 0, Some(528)), 528);
+        // The count is never snap.applied_count + window: the margin overlap
+        // re-loads events the snapshot holds, so 528 + 12 would overcount.
+        assert_ne!(snapshot_folded_count(WATERMARK, 12, Some(530)), 528 + 12);
+    }
+
+    #[test]
+    fn the_count_bound_never_drops_below_the_watermark() {
+        assert_eq!(through_head_bound(WATERMARK, HEAD), HEAD);
+        assert_eq!(through_head_bound(WATERMARK, WATERMARK), WATERMARK);
+        // A window of only below-watermark stragglers: the base still reflects
+        // everything up to the watermark.
+        assert_eq!(through_head_bound(WATERMARK, WATERMARK - 5), WATERMARK);
+    }
+
+    #[test]
+    fn the_rebuild_snapshot_sql_is_one_read_only_repeatable_read_snapshot() {
+        assert_eq!(
+            REBUILD_SNAPSHOT_TX_SQL,
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+        );
+        let sql = COUNT_THROUGH_HEAD_SQL;
+        assert!(sql.contains("FROM noetl.event"));
+        assert!(sql.contains("execution_id = $1"));
+        assert!(
+            sql.contains("event_id <= $2"),
+            "inclusive of the head (the tier's 1..=version), bounded by it: {sql}"
+        );
+    }
+
+    /// THE RACE. COUNT(*) = 10 before the rebuild, the rebuild's later query
+    /// folds 12 events, the WAL snapshot version is 0 and the head is a
+    /// snowflake, so the interval gate is wide open.
+    #[test]
+    fn a_rebuild_never_opens_the_gate_on_its_pre_rebuild_count() {
+        let pre_count = Some(10);
+
+        // Pin the old behaviour: `applied_count = total` with the new head
+        // passed the gate and wrote a snapshot at HEAD claiming 10 events.
+        assert_eq!(
+            snapshot_gate_outcome(false, pre_count, 10, HEAD, 0, INTERVAL, true),
+            None,
+            "fixture must reproduce the old write, vacuous otherwise"
+        );
+
+        let mut cache = ExecOrchState::default();
+        let mut total = pre_count;
+        install_event_scan_rebuild(&mut cache, &mut total, rebuilt(12, 0));
+
+        assert_eq!(
+            cache.applied_count, 12,
+            "the folded count, not the stale 10"
+        );
+        assert_eq!(cache.last_event_id, HEAD);
+        assert_eq!(cache.snapshot_version, 0);
+        assert!(cache.state.is_some());
+        assert_eq!(total, None, "the pre-rebuild proof is invalidated");
+        assert_eq!(gate(&cache, total), Some("skipped_unsettled"));
+    }
+
+    /// Round 2: a rebuild, exact or not, never resets the 1 s throttle. A
+    /// forced recount after every rebuild loops under steady arrival.
+    #[test]
+    fn a_rebuild_preserves_the_count_throttle() {
+        for version in [0, WATERMARK] {
+            let checked = Instant::now();
+            let mut cache = ExecOrchState {
+                last_count_check: Some(checked),
+                ..Default::default()
+            };
+            let mut total = Some(10);
+            install_event_scan_rebuild(&mut cache, &mut total, rebuilt(12, version));
+            assert_eq!(
+                cache.last_count_check,
+                Some(checked),
+                "version {version}: the rebuild must not clear last_count_check"
+            );
+            assert!(
+                !consistency_count_due(false, false, cache.last_count_check, checked, THROTTLE),
+                "version {version}: no recount inside the throttle after a rebuild"
+            );
+            assert!(consistency_count_due(
+                false,
+                false,
+                cache.last_count_check,
+                checked + THROTTLE,
+                THROTTLE
+            ));
+        }
+    }
+
+    /// Both event-scan rebuild sites (cold cache and mismatch) go through the
+    /// same transition, whatever state the cache was in.
+    #[test]
+    fn cold_and_mismatch_rebuilds_both_invalidate_the_proof() {
+        // Cold: empty slot, count just taken.
+        let mut cold = ExecOrchState {
+            last_count_check: Some(Instant::now()),
+            ..Default::default()
+        };
+        let mut total = Some(10);
+        install_event_scan_rebuild(&mut cold, &mut total, rebuilt(12, 0));
+        assert_eq!((cold.applied_count, total), (12, None));
+        assert!(cold.last_count_check.is_some());
+        // The mismatch check after a cold rebuild cannot fire on the old count.
+        assert!(!count_mismatch(total, cold.applied_count, 3));
+
+        // Mismatch: warm slot with a stale applied count.
+        let mut warm = ExecOrchState {
+            state: Some(WorkflowState::new(1, 2)),
+            applied_count: 9,
+            last_event_id: 100,
+            last_count_check: Some(Instant::now()),
+            ..Default::default()
+        };
+        let mut total = Some(10);
+        assert!(count_mismatch(total, warm.applied_count, 0));
+        install_event_scan_rebuild(&mut warm, &mut total, rebuilt(12, 0));
+        assert_eq!((warm.applied_count, total), (12, None));
+        assert_eq!(warm.last_event_id, HEAD);
+        assert!(warm.last_count_check.is_some());
+    }
+
+    /// Round 2, P2-2 (self-written snapshots, `projector_owns_snapshot ==
+    /// false`). A watermarked rebuild used to seed `applied_count` from the
+    /// pre-rebuild `total` (10) while folding more (12): the next throttled
+    /// count (12) mismatched, rebuilt, seeded the lagging count again, and the
+    /// gate never opened under steady arrival. The exact in-snapshot count
+    /// seeds 12, so the next throttled pass settles and opens the gate.
+    #[test]
+    fn a_watermarked_rebuild_seeds_exactly_and_the_next_pass_opens_the_gate() {
+        let checked = Instant::now();
+        let mut cache = ExecOrchState {
+            state: Some(WorkflowState::new(1, 2)),
+            applied_count: 9,
+            last_event_id: WATERMARK,
+            snapshot_version: WATERMARK,
+            last_count_check: Some(checked),
+            ..Default::default()
+        };
+        let mut total = Some(10);
+        assert!(count_mismatch(total, cache.applied_count, 0));
+        install_event_scan_rebuild(&mut cache, &mut total, rebuilt(12, WATERMARK));
+        assert_eq!(
+            cache.applied_count, 12,
+            "seeded from the fold, not the lagging 10"
+        );
+        assert_eq!(gate(&cache, total), Some("skipped_unsettled"));
+
+        // Next pass, after the throttle: the fresh count matches the fold.
+        let later = checked + THROTTLE;
+        assert!(consistency_count_due(
+            false,
+            false,
+            cache.last_count_check,
+            later,
+            THROTTLE
+        ));
+        let fresh = Some(12);
+        assert!(
+            !count_mismatch(fresh, cache.applied_count, 0),
+            "a fresh count equal to the fold must not trigger a redundant rebuild"
+        );
+        assert_eq!(gate(&cache, fresh), None, "the snapshot gate opens");
+
+        // Steady arrival: two events landed after the rebuild and are applied
+        // incrementally on that pass, still no mismatch.
+        assert!(!count_mismatch(Some(14), cache.applied_count, 2));
+        // Only a genuine unaccounted event mismatches.
+        assert!(count_mismatch(Some(13), cache.applied_count, 0));
+    }
+
+    fn fn_body<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+        let s = src.find(start).expect("function exists");
+        let rest = &src[s..];
+        &rest[..rest.find(end).expect("end marker exists")]
+    }
+
+    /// CI has no Postgres: guard the wiring of the rebuild sites from source,
+    /// as `claim_cancel_check_tests` does.
+    #[test]
+    fn every_rebuild_site_uses_the_fixed_transition() {
+        let src = include_str!("events.rs");
+        let drive = fn_body(
+            src,
+            "pub(crate) async fn trigger_orchestrator_inner(",
+            "\nasync fn apply_orchestration_result(",
+        );
+        assert_eq!(
+            drive
+                .matches("install_event_scan_rebuild(&mut cache, &mut total, r);")
+                .count(),
+            2,
+            "cold-cache and mismatch rebuilds must both install via the helper"
+        );
+        assert!(!drive.contains("cache.applied_count = total"));
+
+        let install = fn_body(src, "fn install_event_scan_rebuild(", "\n}\n");
+        assert!(install.contains("cache.applied_count = r.folded_count;"));
+        assert!(
+            !install.contains("last_count_check"),
+            "a rebuild must never touch the count throttle"
+        );
+
+        // Crash recovery and the projector take the rebuild's own count; no
+        // second query, bounded or not, runs outside the rebuild snapshot.
+        let apply = fn_body(
+            src,
+            "pub(crate) async fn apply_worker_orchestration(",
+            "\nasync fn emit_playbook_failed(",
+        );
+        assert!(apply.contains("cache.applied_count = r.folded_count;"));
+        assert!(!apply.contains("COUNT_THROUGH_HEAD_SQL"));
+        assert!(!apply.contains("\"SELECT COUNT(*) FROM noetl.event WHERE execution_id = $1\""));
+
+        let advance = fn_body(src, "pub(crate) async fn advance_snapshot(", "\n}\n");
+        assert!(advance.contains("let count = r.folded_count;"));
+        assert!(!advance.contains("SELECT COUNT"));
+        assert!(!advance.contains("COUNT_THROUGH_HEAD_SQL"));
+
+        // The bounded count runs exactly once in production code: inside the
+        // rebuild's transaction (the test module is excluded).
+        let prod = &src[..src.find("mod rebuild_applied_count_tests").unwrap()];
+        assert_eq!(prod.matches("(COUNT_THROUGH_HEAD_SQL)").count(), 1);
+    }
+
+    /// The watermarked rebuild's window query and its count share ONE
+    /// `REPEATABLE READ READ ONLY` transaction, in that order, and the
+    /// transaction ends before hydration.
+    #[test]
+    fn the_watermarked_rebuild_reads_events_and_count_in_one_snapshot() {
+        let src = include_str!("events.rs");
+        let uncached = fn_body(src, "async fn rebuild_state_uncached(", "\n}\n");
+        let at = |needle: &str| {
+            uncached
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing `{needle}`"))
+        };
+        let begin = at("let mut tx = pool.begin().await?;");
+        let iso = at("sqlx::query(REBUILD_SNAPSHOT_TX_SQL)");
+        let events = at(".fetch_all(&mut *tx)");
+        let count = at("sqlx::query_scalar::<_, i64>(COUNT_THROUGH_HEAD_SQL)");
+        let count_on_tx = at(".fetch_one(&mut *tx)");
+        let commit = at("tx.commit().await?;");
+        let hydrate = at("hydrate_result_references(&mut events_since");
+        assert!(begin < iso && iso < events && events < count && count < count_on_tx);
+        assert!(count_on_tx < commit && commit < hydrate);
+        assert!(
+            !uncached[begin..commit].contains("(pool)"),
+            "no statement inside the rebuild snapshot may run on the pool"
+        );
+    }
+
+    /// Every rebuild builder reports an exact fold count.
+    #[test]
+    fn every_rebuild_builder_reports_its_folded_count() {
+        let src = include_str!("events.rs");
+        let uncached = fn_body(src, "async fn rebuild_state_uncached(", "\n}\n");
+        assert!(uncached.contains(
+            "let folded_count = snapshot_folded_count(snap.version, core.len(), through_head);"
+        ));
+        assert!(uncached.contains("folded_count: all_events.len() as i64,"));
+        assert_eq!(uncached.matches("folded_count").count(), 4);
+
+        let walk = fn_body(src, "async fn rebuild_state_chain_walk(", "\n}\n");
+        assert!(walk.contains("folded_count: events.len() as i64,"));
+        assert_eq!(walk.matches("folded_count:").count(), 1);
     }
 }
 

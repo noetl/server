@@ -149,6 +149,34 @@ pub async fn save(
     Ok(())
 }
 
+/// The `ehdb_projection_read` outcome for a WAL-sourced read, given whether
+/// `wal_projection_state` returned a body and its re-fold verdict. `None` means
+/// record nothing here.
+///
+/// - `Match` with a body: `served_tier` (the caller records it only once the
+///   body deserialises, so nothing unserved is ever counted as served).
+/// - `Match` without a body: `no_body`. The newest record's digest agreed but
+///   it carries no snapshot, so nothing is served (noetl/server#652).
+/// - A body on a NON-Match verdict is serve-on-behind granted (ai-meta#332):
+///   the snapshot was verified at its own version and `rebuild_state` folds
+///   forward from it. `wal_projection_state` already recorded
+///   `stale_within_window`, so recording the raw verdict too would
+///   double-count one read as both served and refused: `None`.
+/// - Otherwise the refusal verdict itself.
+fn wal_read_outcome(
+    has_body: bool,
+    verdict: crate::handlers::ehdb_projection_fold::ReFoldVerdict,
+) -> Option<&'static str> {
+    use crate::handlers::ehdb_projection_fold::ReFoldVerdict;
+    use crate::handlers::ehdb_projection_read::DemoteReason;
+    match (verdict, has_body) {
+        (ReFoldVerdict::Match, true) => Some("served_tier"),
+        (ReFoldVerdict::Match, false) => Some(DemoteReason::NoBody.as_str()),
+        (_, true) => None,
+        (v, false) => Some(v.as_str()),
+    }
+}
+
 /// Load the latest orchestrator state snapshot for an execution, if any.
 ///
 /// Returns `None` when no snapshot exists yet (early in a run, before the
@@ -190,19 +218,11 @@ pub async fn load_latest(
             execution_id,
         )
         .await;
-        // ⚠ `body.is_some()` on a NON-Match verdict means serve-on-behind granted
-        // (ai-meta#332): the snapshot was verified at its own version and
-        // `rebuild_state` will fold forward from it. `wal_projection_state`
-        // already recorded `stale_within_window` for that case, so recording the
-        // raw verdict here too would double-count one read as both served and
-        // refused.
-        let served_on_behind = body.is_some()
-            && verdict != crate::handlers::ehdb_projection_fold::ReFoldVerdict::Match;
-        if !served_on_behind {
-            crate::metrics::record_ehdb_projection_read(match verdict {
-                crate::handlers::ehdb_projection_fold::ReFoldVerdict::Match => "served_tier",
-                v => v.as_str(),
-            });
+        // `served_tier` is recorded only once the body has deserialised, i.e.
+        // only when something is actually served (noetl/server#652).
+        let outcome = wal_read_outcome(body.is_some(), verdict);
+        if let Some(label) = outcome.filter(|l| *l != "served_tier") {
+            crate::metrics::record_ehdb_projection_read(label);
         }
         let Some(body) = body else {
             if verdict.is_fault() {
@@ -216,14 +236,19 @@ pub async fn load_latest(
             return Ok(None);
         };
         return match serde_json::from_value::<WorkflowState>(body) {
-            Ok(state) => Ok(Some(LoadedSnapshot {
-                state,
-                version: 0,
-                applied_count: 0,
-                updated_at: chrono::Utc::now(),
-                routing_meta: None,
-                checksum: None,
-            })),
+            Ok(state) => {
+                if outcome == Some("served_tier") {
+                    crate::metrics::record_ehdb_projection_read("served_tier");
+                }
+                Ok(Some(LoadedSnapshot {
+                    state,
+                    version: 0,
+                    applied_count: 0,
+                    updated_at: chrono::Utc::now(),
+                    routing_meta: None,
+                    checksum: None,
+                }))
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "noetl_server::ehdb_projection_read",
@@ -453,6 +478,44 @@ pub async fn recovery_read_comparison(
 
 #[cfg(test)]
 mod tests {
+
+    /// noetl/server#652: a digest-matching record with no snapshot body serves
+    /// nothing, so it must be `no_body`, never `served_tier`.
+    #[test]
+    fn a_bodiless_match_is_no_body_not_served_tier() {
+        use super::wal_read_outcome;
+        use crate::handlers::ehdb_projection_fold::ReFoldVerdict;
+
+        assert_eq!(
+            wal_read_outcome(false, ReFoldVerdict::Match),
+            Some("no_body")
+        );
+        assert_eq!(
+            wal_read_outcome(true, ReFoldVerdict::Match),
+            Some("served_tier")
+        );
+
+        let others = [
+            ReFoldVerdict::DigestMismatch,
+            ReFoldVerdict::StoredAheadOfSpine,
+            ReFoldVerdict::StoredBehindSpine,
+            ReFoldVerdict::NoStoredRecord,
+            ReFoldVerdict::SpineRefused,
+        ];
+        for v in others {
+            // Serve-on-behind: already recorded by `wal_projection_state`.
+            assert_eq!(wal_read_outcome(true, v), None, "{v:?}");
+            assert_eq!(wal_read_outcome(false, v), Some(v.as_str()), "{v:?}");
+        }
+        // `served_tier` only ever comes with a body.
+        for v in others.into_iter().chain([ReFoldVerdict::Match]) {
+            assert_ne!(wal_read_outcome(false, v), Some("served_tier"), "{v:?}");
+        }
+        // Both Match labels are existing read outcomes, not new ones.
+        for l in ["no_body", "served_tier"] {
+            assert!(crate::handlers::ehdb_projection_read::READ_OUTCOMES.contains(&l));
+        }
+    }
 
     /// The snapshot checksum must be over the CANONICAL form.
     ///
