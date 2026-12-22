@@ -260,6 +260,16 @@ pub(crate) async fn deliver(m: &SnapshotMirror) {
         );
         return;
     };
+    deliver_to(m, &base).await;
+}
+
+/// [`deliver`] against an explicit relay base URL.
+///
+/// Split out so tests can point it at a fake relay without mutating process
+/// env (`cargo test` shares it across threads).
+async fn deliver_to(m: &SnapshotMirror, base: &str) {
+    let execution_id = m.execution_id;
+    let version = m.version;
 
     // Same route the read resolves through, for the same reason the event log's
     // append does: writing where the comparator reads is then true by
@@ -311,14 +321,63 @@ pub(crate) async fn deliver(m: &SnapshotMirror) {
                      and is {MIRROR_SOURCE_ENV}=server set on it?"
                 );
             } else if status.is_success() {
-                crate::metrics::record_ehdb_projection_mirror("mirrored");
-                // Seconds from acceptance to durable in the tier. THE number the
-                // comparator's lag tolerance is checked against: the window is a
-                // promise about how long this can take, and without the
-                // histogram it would be an assumption.
-                crate::metrics::observe_ehdb_projection_mirror_lag(
-                    m.enqueued_at.elapsed().as_secs_f64(),
-                );
+                // noetl/server#651 — a 2xx is not proof of an append. The
+                // worker's relay can answer 200 for a record its tier service
+                // refused, so read the receipt with the event log's classifier
+                // (one record per request, so `requested = 1`).
+                //
+                // ⚠ A body that cannot be read stays `mirrored`, matching the
+                // event-log mirror: the relay decided success before writing it.
+                // It is logged (with the error chain), as the event-log mirror
+                // does, so it is not silent.
+                //
+                // ⚠ This catches only what the receipt admits. The worker's
+                // projection path may label a refused append `parity_diverged`
+                // rather than `append_refused`, and `parity_diverged` must not be
+                // read as non-delivery (on the event log it means the record
+                // landed). The worker fix — count appended from the serve result
+                // — is still required to close the projection case. No retry
+                // loop here: a negative receipt is metered, as any other refusal
+                // on this path already is.
+                let receipt = match r.text().await {
+                    Ok(body) => body,
+                    Err(e) => {
+                        warn!(
+                            target: "noetl_server::ehdb_projection_mirror",
+                            execution_id, version, status = status.as_u16(),
+                            error = %crate::handlers::ehdb_eventlog_mirror::error_chain(&e),
+                            "projection tier relay answered 2xx but its receipt could not be \
+                             read — counted as mirrored"
+                        );
+                        String::new()
+                    }
+                };
+                match crate::handlers::ehdb_eventlog_mirror::classify_ack(&receipt, 1) {
+                    crate::handlers::ehdb_eventlog_mirror::AckVerdict::Delivered => {
+                        crate::metrics::record_ehdb_projection_mirror("mirrored");
+                        // Seconds from acceptance to durable in the tier. THE
+                        // number the comparator's lag tolerance is checked
+                        // against: the window is a promise about how long this
+                        // can take, and without the histogram it would be an
+                        // assumption.
+                        crate::metrics::observe_ehdb_projection_mirror_lag(
+                            m.enqueued_at.elapsed().as_secs_f64(),
+                        );
+                    }
+                    verdict => {
+                        // Not durable, so no lag sample: the histogram measures
+                        // time to durable, and a refusal never got there.
+                        crate::metrics::record_ehdb_projection_mirror("degraded");
+                        warn!(
+                            target: "noetl_server::ehdb_projection_mirror",
+                            execution_id, version, status = status.as_u16(),
+                            verdict = ?verdict,
+                            detail = %receipt.chars().take(400).collect::<String>(),
+                            "projection tier relay answered 2xx with a negative receipt — the \
+                             snapshot was not appended (noetl/server#651)"
+                        );
+                    }
+                }
             } else {
                 let detail = r.text().await.unwrap_or_default();
                 crate::metrics::record_ehdb_projection_mirror("degraded");
@@ -499,6 +558,105 @@ mod tests {
                 Some("server")
             );
             assert!(armed, "{raw:?} must arm it");
+        }
+    }
+
+    // ---- noetl/server#651 — a 2xx is not proof of an append ---------------
+
+    /// A relay that answers every request with `code` and `body`.
+    async fn fixed_relay(code: u16, body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 65536];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn outcome(o: &str) -> u64 {
+        crate::metrics::ehdb_projection_mirror_total()
+            .with_label_values(&[o])
+            .get()
+    }
+
+    fn lag_samples() -> u64 {
+        crate::metrics::ehdb_projection_mirror_lag_seconds().get_sample_count()
+    }
+
+    fn one_snapshot() -> SnapshotMirror {
+        let record = mirror_payload(651_900, 1, 1, "c", &snap(), chrono::Utc::now(), None);
+        SnapshotMirror {
+            execution_id: 651_900,
+            version: 1,
+            record: record.to_string(),
+            enqueued_at: std::time::Instant::now(),
+        }
+    }
+
+    /// The worker relay's 200 for an append its tier service refused.
+    const REFUSED_200: &str = r#"{"action":"ehdb.tier.append","outcome":"ok","appended":1,"serve_state":"append_refused"}"#;
+
+    /// ⭐ A 200 `append_refused` is `degraded`, not `mirrored`, and is not a
+    /// lag sample.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_2xx_append_refused_is_degraded_not_mirrored() {
+        let base = fixed_relay(200, REFUSED_200).await;
+        let (m0, d0, l0) = (outcome("mirrored"), outcome("degraded"), lag_samples());
+        deliver_to(&one_snapshot(), &base).await;
+        assert_eq!(outcome("degraded") - d0, 1);
+        assert_eq!(
+            outcome("mirrored") - m0,
+            0,
+            "a refused append counted as mirrored"
+        );
+        assert_eq!(lag_samples() - l0, 0, "a refusal is not time-to-durable");
+    }
+
+    /// A short count is also a negative receipt.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_2xx_short_count_is_degraded() {
+        let base = fixed_relay(200, r#"{"outcome":"ok","appended":0}"#).await;
+        let (m0, d0) = (outcome("mirrored"), outcome("degraded"));
+        deliver_to(&one_snapshot(), &base).await;
+        assert_eq!(outcome("degraded") - d0, 1);
+        assert_eq!(outcome("mirrored") - m0, 0);
+    }
+
+    /// Healthy and legacy receipts are still `mirrored` with a lag sample —
+    /// including `parity_diverged`, which must not be read as non-delivery.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn healthy_and_legacy_2xx_receipts_are_still_mirrored() {
+        for body in [
+            "",
+            "{}",
+            r#"{"outcome":"ok","appended":1,"serve_state":"served_primary"}"#,
+            r#"{"outcome":"ok","appended":1,"serve_state":"parity_diverged"}"#,
+            r#"{"outcome":"ok","appended":1}"#,
+        ] {
+            let base = fixed_relay(200, body).await;
+            let (m0, d0, l0) = (outcome("mirrored"), outcome("degraded"), lag_samples());
+            deliver_to(&one_snapshot(), &base).await;
+            assert_eq!(outcome("mirrored") - m0, 1, "{body:?}");
+            assert_eq!(outcome("degraded") - d0, 0, "{body:?}");
+            assert_eq!(lag_samples() - l0, 1, "{body:?}");
         }
     }
 
