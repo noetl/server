@@ -199,6 +199,18 @@ pub struct ExecOrchState {
     /// bounded by the snapshot interval instead of the whole (growing) event
     /// log — which is what OOM'd the server at scale.
     pub snapshot_version: i64,
+    /// `applied_count` embodied in the last persisted `projection_snapshot`:
+    /// the base of the snapshot-write interval.  The orchestrator writes a new
+    /// snapshot once `applied_count - snapshot_applied_count` reaches the
+    /// interval (a count of EVENTS).  `snapshot_version` cannot serve as that
+    /// base: it and `last_event_id` are snowflake ids (ms timestamp << 22), so
+    /// their difference is not an event count.  0 when no snapshot backs the
+    /// cache (no snapshot, version-0 WAL refold, chain walk); a legacy row with
+    /// no `meta.applied_count` also reads 0, which only makes the next write
+    /// earlier.  Written only together with `snapshot_version`: when a
+    /// rebuild is installed (seeded from the snapshot, or 0) and on a
+    /// successful save; never on a failed save.
+    pub snapshot_applied_count: i64,
     /// Last time the O(events) consistency `COUNT(*)` ran for this execution
     /// (noetl/ai-meta#101 block b throughput).  That count grows with the log
     /// (≈27ms at 60k events) and would dominate the hot path if run on every

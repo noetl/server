@@ -5725,7 +5725,8 @@ pub fn ehdb_projection_snapshot_gate_total() -> &'static IntCounterVec {
 ///   (`total != applied_count`). **The dominant one on short executions**, and
 ///   the finding that gates any soak.
 /// * `skipped_interval` — settled, but fewer than the snapshot interval's worth
-///   of ids since the last one.
+///   of applied EVENTS (`applied_count - snapshot_applied_count`, a count, not
+///   an event-id distance) since the last persisted snapshot.
 /// * `skipped_projector_owns` — the projector owns the snapshot in this
 ///   deployment, so the orchestrator does not write it.
 /// * `skipped_no_state` — nothing folded to write.
