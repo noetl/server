@@ -12,7 +12,10 @@
 //! `aggregate_type = "orchestrator_workflow_state"` and
 //! `aggregate_id = execution_id`. `version` is the snapshot watermark
 //! (highest applied `event_id`); `meta.applied_count` carries the number of
-//! events folded in so the caller can detect stragglers after a rebuild.
+//! events folded in: the `applied_count` the snapshot embodies. A rebuild from
+//! the snapshot seeds `ExecOrchState::snapshot_applied_count` with it (clamped
+//! by `snapshot_base_count`), the base of the snapshot-write interval
+//! (noetl/server#652); it also lets a rebuild reason about stragglers.
 
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -28,7 +31,10 @@ pub struct LoadedSnapshot {
     pub state: WorkflowState,
     /// Highest `event_id` folded into the snapshot.
     pub version: i64,
-    /// Number of events folded in (for straggler detection on rebuild).
+    /// Number of events folded in: the `applied_count` this snapshot embodies.
+    /// Seeds `ExecOrchState::snapshot_applied_count` on a rebuild from it (clamped
+    /// by `snapshot_base_count`), the base the snapshot-write interval counts
+    /// from (noetl/server#652).
     pub applied_count: i64,
     /// Wall-clock time the snapshot was written.  The rebuild re-scans events
     /// with `created_at` newer than this minus a margin, so a straggler that

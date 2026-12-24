@@ -2415,6 +2415,12 @@ struct RebuildResult {
     state: crate::engine::state::WorkflowState,
     last_event_id: i64,
     snapshot_version: i64,
+    /// The interval base: the `applied_count` embodied in the persisted
+    /// snapshot this rebuild started from (see
+    /// `ExecOrchState::snapshot_applied_count`). 0 for a fold from scratch (no
+    /// snapshot, version-0 WAL snapshot, chain walk). See
+    /// [`snapshot_base_count`].
+    snapshot_applied_count: i64,
     routing_meta: Option<serde_json::Value>,
     /// How many events the folded `state` reflects (noetl/server#652).
     ///
@@ -2445,6 +2451,24 @@ fn snapshot_folded_count(version: i64, events_len: usize, through_head: Option<i
         events_len as i64
     } else {
         through_head.unwrap_or(0)
+    }
+}
+
+/// `snapshot_applied_count` for the snapshot branch of
+/// [`rebuild_state_uncached`]: the interval base the snapshot-write gate counts
+/// from.
+///
+/// - Version-0 (WAL) snapshot: refolded from scratch, nothing persisted backs
+///   it as a watermark, so the base is 0.
+/// - Watermarked snapshot: the snapshot's own `meta.applied_count`, clamped to
+///   `[0, folded_count]`. A legacy row without the field reads 0, which only
+///   makes the next write earlier; the upper clamp keeps the gate's delta
+///   non-negative if the stored count ever exceeds what the rebuild counted.
+fn snapshot_base_count(version: i64, snap_applied_count: i64, folded_count: i64) -> i64 {
+    if version == 0 {
+        0
+    } else {
+        snap_applied_count.clamp(0, folded_count.max(0))
     }
 }
 
@@ -2495,6 +2519,7 @@ fn install_event_scan_rebuild(
     cache.state = Some(r.state);
     cache.last_event_id = r.last_event_id;
     cache.snapshot_version = r.snapshot_version;
+    cache.snapshot_applied_count = r.snapshot_applied_count;
     cache.routing_meta = r.routing_meta;
     *total = None;
 }
@@ -2622,6 +2647,43 @@ fn forget_rebuild(execution_id: i64) {
     }
 }
 
+/// Keep a cached rebuild in step with a snapshot this server just saved
+/// (noetl/server#652 review follow-up).
+///
+/// When the chain certificate licenses reusing a cached rebuild, its
+/// `snapshot_version` / `snapshot_applied_count` are installed as the interval
+/// base. Without this, an entry cached before a successful save still carries
+/// the OLD base, so the next certified skip re-installs it and the gate
+/// re-opens on events the new snapshot already holds (a redundant write per
+/// certified pass until the chain moves).
+///
+/// The entry is patched only when it describes exactly the fold that was
+/// saved: folded up to the saved `version` (`last_event_id == version`) AND
+/// embodying the saved count (`folded_count == applied`). The head alone is
+/// not enough: a below-head straggler changes `folded_count` without moving
+/// `last_event_id`. Any other entry is dropped instead, so a count is never
+/// written into a state it does not describe; the next pass rebuilds.
+/// With `NOETL_CHAIN_CERT` off the map is empty (or not yet initialised), so
+/// this does nothing.
+fn note_snapshot_saved(execution_id: i64, version: i64, applied: i64) {
+    let Some(m) = REBUILD_CACHE.get() else {
+        return;
+    };
+    let Ok(mut m) = m.lock() else {
+        return;
+    };
+    match m.get_mut(&execution_id) {
+        Some(r) if r.last_event_id == version && r.folded_count == applied => {
+            r.snapshot_version = version;
+            r.snapshot_applied_count = applied;
+        }
+        Some(_) => {
+            m.remove(&execution_id);
+        }
+        None => {}
+    }
+}
+
 /// The orchestrator's per-drive state rebuild — **the hot refold**.
 ///
 /// Wrapped by the chain-certificate skip (noetl/ai-meta#366): when the digest
@@ -2744,11 +2806,14 @@ async fn rebuild_state_uncached(
             let core: Vec<noetl_orchestrate_core::event::Event> =
                 events_since.iter().map(Into::into).collect();
             let folded_count = snapshot_folded_count(snap.version, core.len(), through_head);
+            let snapshot_applied_count =
+                snapshot_base_count(snap.version, snap.applied_count, folded_count);
             let ws = fold_after_snapshot(snap.state, snap.version, &core);
             Ok(RebuildResult {
                 state: ws,
                 last_event_id,
                 snapshot_version: snap.version,
+                snapshot_applied_count,
                 routing_meta: snap.routing_meta,
                 folded_count,
             })
@@ -2776,6 +2841,7 @@ async fn rebuild_state_uncached(
                 state,
                 last_event_id,
                 snapshot_version: 0,
+                snapshot_applied_count: 0,
                 routing_meta,
                 folded_count: all_events.len() as i64,
             })
@@ -2967,6 +3033,7 @@ async fn rebuild_state_chain_walk(
             state: ws,
             last_event_id,
             snapshot_version: 0,
+            snapshot_applied_count: 0,
             routing_meta,
             folded_count: events.len() as i64,
         },
@@ -3221,6 +3288,9 @@ pub(crate) async fn advance_snapshot(
         &r.state,
     )
     .await?;
+    // Reached only on a successful save (`?` above): keep a reusable cached
+    // rebuild's interval base in step with the row just written.
+    note_snapshot_saved(execution_id, r.last_event_id, count);
     Ok(SnapshotAdvance {
         execution_id,
         version: r.last_event_id,
@@ -3939,6 +4009,7 @@ pub(crate) async fn trigger_orchestrator_inner(
             cache.last_event_id = cw.result.last_event_id;
             cache.applied_count = cw.collected as i64;
             cache.snapshot_version = cw.result.snapshot_version;
+            cache.snapshot_applied_count = cw.result.snapshot_applied_count;
             cache.routing_meta = cw.result.routing_meta;
             cache.last_count_check = Some(std::time::Instant::now());
             // The full chain rebuild always reflects the latest state, so treat
@@ -4195,8 +4266,7 @@ pub(crate) async fn trigger_orchestrator_inner(
         state.config.projector_owns_snapshot,
         total,
         cache.applied_count,
-        cache.last_event_id,
-        cache.snapshot_version,
+        cache.snapshot_applied_count,
         SNAPSHOT_INTERVAL_EVENTS,
         cache.state.is_some(),
     );
@@ -4222,6 +4292,10 @@ pub(crate) async fn trigger_orchestrator_inner(
         match saved {
             Ok(()) => {
                 cache.snapshot_version = version;
+                cache.snapshot_applied_count = applied;
+                // A cached rebuild the certificate may reuse must carry the
+                // same base, or a certified skip re-installs the old one.
+                note_snapshot_saved(execution_id, version, applied);
                 crate::metrics::record_ehdb_projection_snapshot_gate("written");
             }
             Err(e) => {
@@ -4979,6 +5053,7 @@ pub(crate) async fn apply_worker_orchestration(
                     cache.last_event_id = r.last_event_id;
                     cache.applied_count = r.folded_count;
                     cache.snapshot_version = r.snapshot_version;
+                    cache.snapshot_applied_count = r.snapshot_applied_count;
                     cache.routing_meta = r.routing_meta;
                     cache.state = Some(r.state);
                     crate::metrics::record_orchestrate_drive("cold_rebuild");
@@ -6068,13 +6143,17 @@ mod tests {
 /// `None` means the gate OPENS and a snapshot is written. Exactly one reason
 /// fires per pass, in evaluation order, so the labels sum to the number of
 /// passes and the ratio `written / total` is the tier's coverage denominator.
-#[allow(clippy::too_many_arguments)]
+///
+/// The interval is a count of EVENTS applied since the last persisted
+/// snapshot: `applied_count - applied_at_snapshot` (the cache's
+/// `snapshot_applied_count`). It is never an event-id distance: ids are
+/// snowflakes (ms timestamp << 22), so two events 1 ms apart already differ by
+/// more than 4 million and an id-based interval almost never held a write back.
 pub(crate) fn snapshot_gate_outcome(
     projector_owns_snapshot: bool,
     total: Option<i64>,
     applied_count: i64,
-    last_event_id: i64,
-    snapshot_version: i64,
+    applied_at_snapshot: i64,
     interval: i64,
     has_state: bool,
 ) -> Option<&'static str> {
@@ -6082,7 +6161,7 @@ pub(crate) fn snapshot_gate_outcome(
         Some("skipped_projector_owns")
     } else if total != Some(applied_count) {
         Some("skipped_unsettled")
-    } else if last_event_id - snapshot_version < interval {
+    } else if applied_count.saturating_sub(applied_at_snapshot) < interval {
         Some("skipped_interval")
     } else if !has_state {
         Some("skipped_no_state")
@@ -6206,7 +6285,7 @@ mod snapshot_gate_tests {
     #[test]
     fn the_gate_opens_when_settled_and_past_the_interval() {
         assert_eq!(
-            snapshot_gate_outcome(false, Some(10), 10, 1_000, 0, 500, true),
+            snapshot_gate_outcome(false, Some(500), 500, 0, 500, true),
             None
         );
     }
@@ -6218,11 +6297,11 @@ mod snapshot_gate_tests {
     #[test]
     fn an_unsettled_pass_is_the_dominant_skip_on_short_executions() {
         assert_eq!(
-            snapshot_gate_outcome(false, None, 13, 1_000, 0, 500, true),
+            snapshot_gate_outcome(false, None, 13, 0, 500, true),
             Some("skipped_unsettled")
         );
         assert_eq!(
-            snapshot_gate_outcome(false, Some(12), 13, 1_000, 0, 500, true),
+            snapshot_gate_outcome(false, Some(12), 13, 0, 500, true),
             Some("skipped_unsettled")
         );
     }
@@ -6230,16 +6309,44 @@ mod snapshot_gate_tests {
     #[test]
     fn each_skip_reason_is_distinguishable() {
         assert_eq!(
-            snapshot_gate_outcome(true, Some(10), 10, 1_000, 0, 500, true),
+            snapshot_gate_outcome(true, Some(600), 600, 0, 500, true),
             Some("skipped_projector_owns")
         );
         assert_eq!(
-            snapshot_gate_outcome(false, Some(10), 10, 100, 0, 500, true),
+            snapshot_gate_outcome(false, Some(10), 10, 0, 500, true),
             Some("skipped_interval")
         );
         assert_eq!(
-            snapshot_gate_outcome(false, Some(10), 10, 1_000, 0, 500, false),
+            snapshot_gate_outcome(false, Some(600), 600, 0, 500, false),
             Some("skipped_no_state")
+        );
+    }
+
+    /// `applied_count - applied_at_snapshot` saturates: a base above the count
+    /// (a negative delta) holds the write back, and extreme inputs cannot
+    /// overflow or panic; a saturated delta still opens a settled pass.
+    #[test]
+    fn the_interval_delta_saturates() {
+        assert_eq!(
+            snapshot_gate_outcome(false, Some(100), 100, 600, 500, true),
+            Some("skipped_interval")
+        );
+        assert_eq!(
+            snapshot_gate_outcome(false, Some(i64::MIN), i64::MIN, i64::MAX, 500, true),
+            Some("skipped_interval")
+        );
+        assert_eq!(
+            snapshot_gate_outcome(false, Some(i64::MAX), i64::MAX, i64::MIN, 500, true),
+            None
+        );
+        assert_eq!(
+            snapshot_gate_outcome(false, Some(i64::MAX), i64::MAX, i64::MIN, i64::MAX, true),
+            None,
+            "a delta saturated at i64::MAX meets an interval of i64::MAX"
+        );
+        assert_eq!(
+            snapshot_gate_outcome(false, None, i64::MAX, i64::MIN, 500, true),
+            Some("skipped_unsettled")
         );
     }
 
@@ -6250,10 +6357,10 @@ mod snapshot_gate_tests {
     #[test]
     fn every_gate_label_is_pinned() {
         let emitted = [
-            snapshot_gate_outcome(true, Some(1), 1, 1, 0, 1, true),
-            snapshot_gate_outcome(false, None, 1, 1, 0, 1, true),
-            snapshot_gate_outcome(false, Some(1), 1, 0, 0, 1, true),
-            snapshot_gate_outcome(false, Some(1), 1, 1, 0, 1, false),
+            snapshot_gate_outcome(true, Some(1), 1, 0, 1, true),
+            snapshot_gate_outcome(false, None, 1, 0, 1, true),
+            snapshot_gate_outcome(false, Some(1), 1, 1, 1, true),
+            snapshot_gate_outcome(false, Some(1), 1, 0, 1, false),
         ];
         for e in emitted {
             let label = e.expect("each of these inputs must skip");
@@ -7001,8 +7108,9 @@ mod rebuild_applied_count_tests {
     //! taken outside the rebuild's own database snapshot.
     use super::{
         consistency_count_due, count_mismatch, install_event_scan_rebuild,
-        needs_through_head_count, snapshot_folded_count, snapshot_gate_outcome, through_head_bound,
-        RebuildResult, COUNT_THROUGH_HEAD_SQL, REBUILD_SNAPSHOT_TX_SQL,
+        needs_through_head_count, note_snapshot_saved, rebuild_cache, snapshot_base_count,
+        snapshot_folded_count, snapshot_gate_outcome, through_head_bound, RebuildResult,
+        COUNT_THROUGH_HEAD_SQL, REBUILD_SNAPSHOT_TX_SQL,
     };
     use crate::engine::state::WorkflowState;
     use crate::state::ExecOrchState;
@@ -7010,16 +7118,25 @@ mod rebuild_applied_count_tests {
 
     const INTERVAL: i64 = 500;
     const THROTTLE: Duration = Duration::from_millis(1000);
-    /// A snowflake head: far past the 500-event interval from version 0.
+    /// A snowflake head. Its id distance from version 0 (or from WATERMARK)
+    /// is irrelevant to the snapshot interval, which counts EVENTS.
     const HEAD: i64 = 717_028_015_384_821_801;
-    /// A watermarked snapshot version, more than an interval behind HEAD.
+    /// A watermarked snapshot version, 10,000 ids behind HEAD: more than the
+    /// interval in id units, which must NOT by itself open the gate.
     const WATERMARK: i64 = HEAD - 10_000;
+    /// One millisecond in snowflake id units (41-bit ms timestamp << 22).
+    const ONE_MS: i64 = 1 << 22;
 
     fn rebuilt(folded: i64, snapshot_version: i64) -> RebuildResult {
+        rebuilt_with_base(folded, snapshot_version, 0)
+    }
+
+    fn rebuilt_with_base(folded: i64, snapshot_version: i64, base: i64) -> RebuildResult {
         RebuildResult {
             state: WorkflowState::new(1, 2),
             last_event_id: HEAD,
             snapshot_version,
+            snapshot_applied_count: base,
             routing_meta: None,
             folded_count: folded,
         }
@@ -7030,11 +7147,287 @@ mod rebuild_applied_count_tests {
             false,
             total,
             cache.applied_count,
-            cache.last_event_id,
-            cache.snapshot_version,
+            cache.snapshot_applied_count,
             INTERVAL,
             cache.state.is_some(),
         )
+    }
+
+    /// A settled, warm cache: `applied` events applied, `base` of them already
+    /// in the last persisted snapshot at `version`, head at `head`.
+    fn settled(applied: i64, base: i64, version: i64, head: i64) -> ExecOrchState {
+        ExecOrchState {
+            state: Some(WorkflowState::new(1, 2)),
+            applied_count: applied,
+            last_event_id: head,
+            snapshot_version: version,
+            snapshot_applied_count: base,
+            ..Default::default()
+        }
+    }
+
+    /// The bug: two events whose snowflake ids are 1,000 ms apart differ by
+    /// ~4.2e9, so `last_event_id - snapshot_version >= 500` held and the gate
+    /// opened on a handful of events. Only 12 events were applied since the
+    /// base: the interval holds the write back.
+    #[test]
+    fn far_apart_ids_with_few_events_skip_the_interval() {
+        let version = HEAD - 1_000 * ONE_MS;
+        assert!(HEAD - version >= INTERVAL, "fixture: ids far apart");
+        let cache = settled(112, 100, version, HEAD);
+        assert_eq!(gate(&cache, Some(112)), Some("skipped_interval"));
+        // Even a single event 1 ms after the snapshot.
+        let cache = settled(101, 100, HEAD - ONE_MS, HEAD);
+        assert_eq!(gate(&cache, Some(101)), Some("skipped_interval"));
+    }
+
+    /// The interval boundary is in events, independent of id distance: 499
+    /// since the base skips, exactly 500 opens, with ids only 3 apart.
+    #[test]
+    fn the_interval_counts_events_not_id_distance() {
+        let head = WATERMARK + 3;
+        let cache = settled(599, 100, WATERMARK, head);
+        assert_eq!(gate(&cache, Some(599)), Some("skipped_interval"));
+        let cache = settled(600, 100, WATERMARK, head);
+        assert_eq!(
+            gate(&cache, Some(600)),
+            None,
+            "500 events since the base open the gate even 3 ids from it"
+        );
+        // Far-apart ids do not change the boundary either.
+        let cache = settled(599, 100, WATERMARK - 1_000_000 * ONE_MS, HEAD);
+        assert_eq!(gate(&cache, Some(599)), Some("skipped_interval"));
+    }
+
+    /// After a successful save the base resets to the saved count (the save
+    /// branch assigns `snapshot_version = version` and `snapshot_applied_count
+    /// = applied` together), so one later event far away in id space skips.
+    #[test]
+    fn a_successful_save_resets_the_interval_base() {
+        let mut cache = settled(600, 100, WATERMARK, HEAD);
+        assert_eq!(gate(&cache, Some(600)), None);
+        // What the `Ok(())` arm of the save does.
+        let (version, applied) = (cache.last_event_id, cache.applied_count);
+        cache.snapshot_version = version;
+        cache.snapshot_applied_count = applied;
+        // One more event, a full second later.
+        cache.last_event_id += 1_000 * ONE_MS;
+        cache.applied_count += 1;
+        assert_eq!(gate(&cache, Some(601)), Some("skipped_interval"));
+    }
+
+    /// Cold reload from a watermarked snapshot that embodied 528 events; the
+    /// rebuild folded 540. 12 events since the base: skip, although HEAD is
+    /// 10,000 ids past the watermark.
+    #[test]
+    fn a_cold_reload_counts_from_the_snapshots_applied_count() {
+        let base = snapshot_base_count(WATERMARK, 528, 540);
+        assert_eq!(base, 528);
+        let mut cache = ExecOrchState::default();
+        let mut total = Some(540);
+        install_event_scan_rebuild(
+            &mut cache,
+            &mut total,
+            rebuilt_with_base(540, WATERMARK, base),
+        );
+        assert_eq!(cache.snapshot_version, WATERMARK);
+        assert_eq!(cache.snapshot_applied_count, 528);
+        // Next settled pass.
+        assert_eq!(gate(&cache, Some(540)), Some("skipped_interval"));
+        // 488 more events: 500 since the base, opens.
+        cache.applied_count = 1_028;
+        assert_eq!(gate(&cache, Some(1_028)), None);
+    }
+
+    /// No snapshot / version-0 WAL snapshot: the fold is from scratch, the
+    /// base is 0 (a version-0 row's stored count is ignored). 499 skip, 500
+    /// open, though HEAD is a snowflake far from 0.
+    #[test]
+    fn a_fold_from_scratch_has_base_zero() {
+        assert_eq!(snapshot_base_count(0, 0, 499), 0);
+        assert_eq!(snapshot_base_count(0, 528, 540), 0);
+        for (folded, want) in [(499, Some("skipped_interval")), (500, None)] {
+            let mut cache = ExecOrchState::default();
+            let mut total = Some(folded);
+            install_event_scan_rebuild(
+                &mut cache,
+                &mut total,
+                rebuilt_with_base(folded, 0, snapshot_base_count(0, 0, folded)),
+            );
+            assert_eq!(cache.snapshot_applied_count, 0);
+            assert_eq!(gate(&cache, Some(folded)), want, "folded {folded}");
+        }
+    }
+
+    /// The base is clamped to `[0, folded_count]`: a stored count above the
+    /// rebuilt count cannot make the delta negative, a negative one reads 0,
+    /// and a legacy row (no `meta.applied_count`, read as 0) only writes early.
+    #[test]
+    fn the_snapshot_base_is_clamped() {
+        assert_eq!(snapshot_base_count(WATERMARK, 600, 540), 540);
+        assert_eq!(snapshot_base_count(WATERMARK, -5, 540), 0);
+        assert_eq!(snapshot_base_count(WATERMARK, 0, 540), 0);
+        assert_eq!(snapshot_base_count(WATERMARK, 7, -1), 0);
+        let cache = settled(
+            540,
+            snapshot_base_count(WATERMARK, 600, 540),
+            WATERMARK,
+            HEAD,
+        );
+        assert_eq!(gate(&cache, Some(540)), Some("skipped_interval"));
+        let legacy = settled(540, snapshot_base_count(WATERMARK, 0, 540), WATERMARK, HEAD);
+        assert_eq!(gate(&legacy, Some(540)), None);
+    }
+
+    /// Every `cache.snapshot_version` assignment in production code is
+    /// immediately followed by the matching `cache.snapshot_applied_count`
+    /// assignment, and the save's failure arm sets neither.
+    #[test]
+    fn every_snapshot_version_write_is_paired_with_its_base() {
+        let src = include_str!("events.rs");
+        let prod = &src[..src.find("mod rebuild_applied_count_tests").unwrap()];
+        let lines: Vec<&str> = prod.lines().map(str::trim).collect();
+        let mut pairs = 0;
+        for (i, l) in lines.iter().enumerate() {
+            if let Some(rhs) = l.strip_prefix("cache.snapshot_version = ") {
+                let next = lines.get(i + 1).copied().unwrap_or("");
+                let want = match rhs {
+                    "version;" => "cache.snapshot_applied_count = applied;".to_string(),
+                    _ => {
+                        let src_expr = rhs
+                            .strip_suffix(".snapshot_version;")
+                            .unwrap_or_else(|| panic!("unexpected source: {l}"));
+                        format!("cache.snapshot_applied_count = {src_expr}.snapshot_applied_count;")
+                    }
+                };
+                assert_eq!(next, want, "unpaired write at `{l}`");
+                pairs += 1;
+            }
+        }
+        assert_eq!(
+            pairs, 4,
+            "install helper, chain walk, save, worker cold rebuild"
+        );
+        assert_eq!(
+            prod.matches("cache.snapshot_applied_count = ").count(),
+            pairs
+        );
+
+        let save = fn_body(
+            src,
+            "let saved = crate::services::orch_snapshot::save(",
+            "// 2. Look up catalog_id",
+        );
+        let err_arm = &save[save.find("Err(e) =>").expect("failure arm")..];
+        assert!(!err_arm.contains("snapshot_version"));
+        assert!(!err_arm.contains("snapshot_applied_count"));
+
+        let drive = fn_body(
+            src,
+            "pub(crate) async fn trigger_orchestrator_inner(",
+            "\nasync fn apply_orchestration_result(",
+        );
+        let gate_call = &drive[drive
+            .find("snapshot_gate_outcome(")
+            .expect("drive calls the gate")..];
+        // Only the call itself: cut at its closing `);` before normalising.
+        let gate_call = &gate_call[..gate_call.find(");").expect("gate call closes") + 2];
+        let gate_call: String = gate_call.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(
+            gate_call,
+            "snapshot_gate_outcome(state.config.projector_owns_snapshot,total,\
+             cache.applied_count,cache.snapshot_applied_count,SNAPSHOT_INTERVAL_EVENTS,\
+             cache.state.is_some(),);",
+            "the drive gates on events since the snapshot base"
+        );
+
+        // The save's success arm keeps a reusable cached rebuild in step.
+        let ok_arm = &save[save.find("Ok(()) =>").expect("success arm")
+            ..save.find("Err(e) =>").expect("failure arm")];
+        assert!(
+            ok_arm.contains("note_snapshot_saved(execution_id, version, applied);"),
+            "the self-save Ok arm must sync REBUILD_CACHE"
+        );
+
+        // advance_snapshot syncs REBUILD_CACHE only after its save succeeded.
+        let advance = fn_body(src, "pub(crate) async fn advance_snapshot(", "\n}\n");
+        let save_at = advance
+            .find("crate::services::orch_snapshot::save(")
+            .expect("advance_snapshot saves");
+        let saved_at = save_at
+            + advance[save_at..]
+                .find(".await?;")
+                .expect("the save propagates its error");
+        let note_at = advance
+            .find("note_snapshot_saved(execution_id, r.last_event_id, count);")
+            .expect("advance_snapshot syncs REBUILD_CACHE");
+        assert!(
+            note_at > saved_at,
+            "note_snapshot_saved must follow the successful save"
+        );
+    }
+
+    /// A successful save patches a cached rebuild of exactly the saved fold
+    /// (same head and count), so a certified skip re-installs the NEW base; a
+    /// cached rebuild from any other fold is dropped. No env var or DB: `rebuild_cache()`
+    /// initialises without `NOETL_CHAIN_CERT`.
+    #[test]
+    fn a_successful_save_syncs_the_rebuild_cache() {
+        // Unique per test so a parallel test cannot collide on the entry.
+        let id = -652_000_001;
+        rebuild_cache()
+            .lock()
+            .unwrap()
+            .insert(id, rebuilt_with_base(600, WATERMARK, 100));
+
+        note_snapshot_saved(id, HEAD, 600);
+        let r = rebuild_cache()
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .expect("an entry at the saved version is patched, not dropped");
+        assert_eq!(r.snapshot_applied_count, 600);
+        assert_eq!(r.snapshot_version, HEAD);
+        let mut cache = ExecOrchState::default();
+        let mut total = Some(600);
+        install_event_scan_rebuild(&mut cache, &mut total, r);
+        assert_eq!(
+            gate(&cache, Some(600)),
+            Some("skipped_interval"),
+            "a certified reuse after the save must not re-open the gate"
+        );
+
+        // An entry from a different fold than the saved one is dropped.
+        rebuild_cache()
+            .lock()
+            .unwrap()
+            .insert(id, rebuilt_with_base(600, WATERMARK, 100));
+        note_snapshot_saved(id, HEAD - ONE_MS, 599);
+        assert!(!rebuild_cache().lock().unwrap().contains_key(&id));
+
+        // Different head, same count: dropped, so the version check is
+        // exercised on its own.
+        rebuild_cache()
+            .lock()
+            .unwrap()
+            .insert(id, rebuilt_with_base(600, WATERMARK, 100));
+        note_snapshot_saved(id, HEAD - ONE_MS, 600);
+        assert!(
+            !rebuild_cache().lock().unwrap().contains_key(&id),
+            "an entry at another version with the saved count is dropped"
+        );
+
+        // Same head, different count (a below-head straggler was folded in
+        // after the saved fold): dropped, not patched.
+        rebuild_cache()
+            .lock()
+            .unwrap()
+            .insert(id, rebuilt_with_base(601, WATERMARK, 100));
+        note_snapshot_saved(id, HEAD, 600);
+        assert!(
+            !rebuild_cache().lock().unwrap().contains_key(&id),
+            "an entry at the saved version with another folded_count is dropped"
+        );
     }
 
     #[test]
@@ -7079,28 +7472,28 @@ mod rebuild_applied_count_tests {
         );
     }
 
-    /// THE RACE. COUNT(*) = 10 before the rebuild, the rebuild's later query
-    /// folds 12 events, the WAL snapshot version is 0 and the head is a
-    /// snowflake, so the interval gate is wide open.
+    /// THE RACE. COUNT(*) = 510 before the rebuild, the rebuild's later query
+    /// folds 512 events, the WAL snapshot version is 0 (base 0), so the
+    /// interval alone would let the write through.
     #[test]
     fn a_rebuild_never_opens_the_gate_on_its_pre_rebuild_count() {
-        let pre_count = Some(10);
+        let pre_count = Some(510);
 
         // Pin the old behaviour: `applied_count = total` with the new head
-        // passed the gate and wrote a snapshot at HEAD claiming 10 events.
+        // passed the gate and wrote a snapshot at HEAD claiming 510 events.
         assert_eq!(
-            snapshot_gate_outcome(false, pre_count, 10, HEAD, 0, INTERVAL, true),
+            snapshot_gate_outcome(false, pre_count, 510, 0, INTERVAL, true),
             None,
             "fixture must reproduce the old write, vacuous otherwise"
         );
 
         let mut cache = ExecOrchState::default();
         let mut total = pre_count;
-        install_event_scan_rebuild(&mut cache, &mut total, rebuilt(12, 0));
+        install_event_scan_rebuild(&mut cache, &mut total, rebuilt(512, 0));
 
         assert_eq!(
-            cache.applied_count, 12,
-            "the folded count, not the stale 10"
+            cache.applied_count, 512,
+            "the folded count, not the stale 510"
         );
         assert_eq!(cache.last_event_id, HEAD);
         assert_eq!(cache.snapshot_version, 0);
@@ -7178,23 +7571,25 @@ mod rebuild_applied_count_tests {
     /// count (12) mismatched, rebuilt, seeded the lagging count again, and the
     /// gate never opened under steady arrival. The exact in-snapshot count
     /// seeds 12, so the next throttled pass settles and opens the gate.
+    /// (Counts are offset by 500 over a legacy base of 0, so the 500-event
+    /// interval is met and the test isolates the settle behaviour.)
     #[test]
     fn a_watermarked_rebuild_seeds_exactly_and_the_next_pass_opens_the_gate() {
         let checked = Instant::now();
         let mut cache = ExecOrchState {
             state: Some(WorkflowState::new(1, 2)),
-            applied_count: 9,
+            applied_count: 509,
             last_event_id: WATERMARK,
             snapshot_version: WATERMARK,
             last_count_check: Some(checked),
             ..Default::default()
         };
-        let mut total = Some(10);
+        let mut total = Some(510);
         assert!(count_mismatch(total, cache.applied_count, 0));
-        install_event_scan_rebuild(&mut cache, &mut total, rebuilt(12, WATERMARK));
+        install_event_scan_rebuild(&mut cache, &mut total, rebuilt(512, WATERMARK));
         assert_eq!(
-            cache.applied_count, 12,
-            "seeded from the fold, not the lagging 10"
+            cache.applied_count, 512,
+            "seeded from the fold, not the lagging 510"
         );
         assert_eq!(gate(&cache, total), Some("skipped_unsettled"));
 
@@ -7207,7 +7602,7 @@ mod rebuild_applied_count_tests {
             later,
             THROTTLE
         ));
-        let fresh = Some(12);
+        let fresh = Some(512);
         assert!(
             !count_mismatch(fresh, cache.applied_count, 0),
             "a fresh count equal to the fold must not trigger a redundant rebuild"
@@ -7216,9 +7611,9 @@ mod rebuild_applied_count_tests {
 
         // Steady arrival: two events landed after the rebuild and are applied
         // incrementally on that pass, still no mismatch.
-        assert!(!count_mismatch(Some(14), cache.applied_count, 2));
+        assert!(!count_mismatch(Some(514), cache.applied_count, 2));
         // Only a genuine unaccounted event mismatches.
-        assert!(count_mismatch(Some(13), cache.applied_count, 0));
+        assert!(count_mismatch(Some(513), cache.applied_count, 0));
     }
 
     fn fn_body<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
@@ -7311,11 +7706,17 @@ mod rebuild_applied_count_tests {
             "let folded_count = snapshot_folded_count(snap.version, core.len(), through_head);"
         ));
         assert!(uncached.contains("folded_count: all_events.len() as i64,"));
-        assert_eq!(uncached.matches("folded_count").count(), 4);
+        assert_eq!(uncached.matches("folded_count").count(), 5);
+        // …and its interval base: the snapshot's clamped count, or 0 from scratch.
+        assert!(uncached
+            .contains("snapshot_base_count(snap.version, snap.applied_count, folded_count);"));
+        assert_eq!(uncached.matches("snapshot_applied_count: 0,").count(), 1);
+        assert_eq!(uncached.matches("snapshot_applied_count").count(), 3);
 
         let walk = fn_body(src, "async fn rebuild_state_chain_walk(", "\n}\n");
         assert!(walk.contains("folded_count: events.len() as i64,"));
         assert_eq!(walk.matches("folded_count:").count(), 1);
+        assert!(walk.contains("snapshot_applied_count: 0,"));
     }
 }
 
