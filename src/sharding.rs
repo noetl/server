@@ -119,14 +119,20 @@ impl Default for ShardConfig {
 impl ShardConfig {
     /// Construct a [`ShardConfig`] with validation.
     ///
-    /// Returns an error if `shard_index >= shard_count` (config
-    /// bug — replica configured for a shard that doesn't exist
-    /// in the cluster).  Caller (`AppState::new`) should panic
-    /// at startup rather than continue with a silently-wrong
+    /// Returns an error if `shard_count` is `0`, if it is not
+    /// [`partition_compatible`] (not a positive divisor of
+    /// [`PARTITION_COUNT`], which would make this server disagree with
+    /// the EHDB-side ownership mapping), or if `shard_index >=
+    /// shard_count` (config bug — replica configured for a shard that
+    /// doesn't exist in the cluster).  Caller (`AppState::new`) should
+    /// panic at startup rather than continue with a silently-wrong
     /// routing assignment.
     pub fn new(shard_index: u32, shard_count: u32) -> Result<Self, ShardConfigError> {
         if shard_count == 0 {
             return Err(ShardConfigError::ZeroShardCount);
+        }
+        if !partition_compatible(shard_count) {
+            return Err(ShardConfigError::IncompatibleShardCount { shard_count });
         }
         if shard_index >= shard_count {
             return Err(ShardConfigError::IndexOutOfRange {
@@ -170,25 +176,18 @@ pub enum ShardConfigError {
     #[error("NOETL_SHARD_COUNT must be >= 1; got 0")]
     ZeroShardCount,
     #[error(
+        "NOETL_SHARD_COUNT {shard_count} is not a positive divisor of the \
+         partition count 4096; it must be a power of two up to 4096 \
+         (1, 2, 4, ..., 4096)"
+    )]
+    IncompatibleShardCount { shard_count: u32 },
+    #[error(
         "NOETL_SHARD_INDEX {shard_index} >= NOETL_SHARD_COUNT {shard_count}; \
          shard_index must be in 0..shard_count"
     )]
     IndexOutOfRange { shard_index: u32, shard_count: u32 },
 }
 
-/// Compute the shard index for an `execution_id`.
-///
-/// `hash(execution_id) % shard_count` using
-/// [`twox_hash::XxHash64`] with [`SHARD_HASH_SEED`].  See module
-/// docs for the rationale on the hash function choice and why
-/// hashing first (vs raw `execution_id % shard_count`) is
-/// required.
-///
-/// **Stability guarantee**: as long as the `twox-hash` crate
-/// major version doesn't change and [`SHARD_HASH_SEED`] stays
-/// at its current value (`0`), the output for a given
-/// `(execution_id, shard_count)` is fixed forever.  Both
-/// constraints are tested.
 /// Fixed partition count (noetl/ai-meta#332).
 ///
 /// # Why a partition table at all
@@ -214,9 +213,9 @@ pub enum ShardConfigError {
 /// The two-level mapping is bit-identical to the old one **iff `shard_count`
 /// divides `PARTITION_COUNT`**, because `(h % P) % n == h % n` exactly when
 /// `n | P`. 4096 makes every power of two up to 4096 a legal shard count, which
-/// covers every count anyone would run, and
-/// [`assert_partition_compatible`] refuses the ones it does not cover rather
-/// than silently splitting the mapping in two.
+/// covers every count anyone would run. [`partition_compatible`] is the check,
+/// and [`ShardConfig::new`] applies it, so startup refuses an incompatible
+/// `NOETL_SHARD_COUNT` rather than silently splitting the mapping in two.
 pub const PARTITION_COUNT: u32 = 4096;
 
 /// The partition an execution belongs to — **independent of `shard_count`**.
@@ -245,14 +244,31 @@ pub fn shard_for_partition(partition: u32, shard_count: u32) -> u32 {
 /// Is `shard_count` one this mapping can serve without diverging from the
 /// EHDB-side implementations?
 ///
-/// ⚠ True exactly when `shard_count` divides [`PARTITION_COUNT`]. A count that
-/// does not divide it would make this server assign ownership differently from
-/// the command bus — a split-brain about who owns an execution, which is
-/// strictly worse than not scaling.
+/// ⚠ True exactly when `shard_count` is a positive divisor of
+/// [`PARTITION_COUNT`] (`0` is not). A count that does not divide it would make
+/// this server assign ownership differently from the command bus — a
+/// split-brain about who owns an execution, which is strictly worse than not
+/// scaling. [`ShardConfig::new`] refuses such counts at startup.
 pub fn partition_compatible(shard_count: u32) -> bool {
-    shard_count <= 1 || PARTITION_COUNT.is_multiple_of(shard_count)
+    shard_count != 0 && PARTITION_COUNT.is_multiple_of(shard_count)
 }
 
+/// Compute the shard index for an `execution_id`.
+///
+/// `(hash(execution_id) % PARTITION_COUNT) % shard_count`, i.e.
+/// `shard_for_partition(partition_for(execution_id), shard_count)`, using
+/// [`twox_hash::XxHash64`] with [`SHARD_HASH_SEED`].  See module
+/// docs for the rationale on the hash function choice and why
+/// hashing first (vs raw `execution_id % shard_count`) is
+/// required.  For a [`partition_compatible`] `shard_count` this equals
+/// `hash(execution_id) % shard_count`, the EHDB-side formula.
+/// `shard_count <= 1` returns `0`.
+///
+/// **Stability guarantee**: as long as the `twox-hash` crate
+/// major version doesn't change, [`SHARD_HASH_SEED`] stays
+/// at its current value (`0`) and [`PARTITION_COUNT`] stays `4096`,
+/// the output for a given `(execution_id, shard_count)` is fixed
+/// forever.  These constraints are tested.
 pub fn shard_for(execution_id: i64, shard_count: u32) -> u32 {
     if shard_count <= 1 {
         // Degenerate case: only one shard exists.  Don't bother
@@ -599,6 +615,52 @@ mod tests {
         let cfg = ShardConfig::new(3, 4).expect("valid");
         assert_eq!(cfg.shard_index, 3);
         assert_eq!(cfg.shard_count, 4);
+    }
+
+    #[test]
+    fn new_rejects_counts_that_do_not_divide_the_partition_count() {
+        for bad in [3u32, 5, 6, 7, 12, 100, 1000, 4095, 4097, 8192, u32::MAX] {
+            assert_eq!(
+                ShardConfig::new(0, bad).unwrap_err(),
+                ShardConfigError::IncompatibleShardCount { shard_count: bad },
+                "NOETL_SHARD_COUNT={bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn new_accepts_every_power_of_two_up_to_the_partition_count() {
+        let mut accepted = 0;
+        for exp in 0..=12 {
+            let n = 1u32 << exp;
+            assert!(ShardConfig::new(0, n).is_ok(), "index 0 of {n}");
+            assert!(ShardConfig::new(n - 1, n).is_ok(), "index {} of {n}", n - 1);
+            accepted += 1;
+        }
+        assert_eq!(accepted, 13);
+        assert_eq!(1u32 << 12, PARTITION_COUNT);
+    }
+
+    #[test]
+    fn new_checks_count_compatibility_before_index_range() {
+        // Index 5 is out of range for 3 shards, but the count itself is the
+        // more fundamental error and is reported first.
+        assert_eq!(
+            ShardConfig::new(5, 3).unwrap_err(),
+            ShardConfigError::IncompatibleShardCount { shard_count: 3 }
+        );
+    }
+
+    #[test]
+    fn incompatible_count_error_names_the_env_var_and_partition_count() {
+        let msg = ShardConfig::new(0, 3).unwrap_err().to_string();
+        assert!(msg.contains("NOETL_SHARD_COUNT"), "{msg}");
+        assert!(msg.contains("4096"), "{msg}");
+    }
+
+    #[test]
+    fn partition_compatible_rejects_zero() {
+        assert!(!partition_compatible(0));
     }
 
     #[test]
