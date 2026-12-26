@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -590,7 +590,7 @@ pub(crate) async fn execute_one(
     .await;
 
     // Generate initial commands for the start step
-    let commands_generated = generate_initial_commands(
+    let initial = generate_initial_commands(
         state,
         execution_id,
         catalog_id,
@@ -603,7 +603,7 @@ pub(crate) async fn execute_one(
 
     info!(
         "Execution started: execution_id={}, commands_generated={}",
-        execution_id, commands_generated
+        execution_id, initial.commands_generated
     );
 
     crate::metrics::record_execute_outcome(entry, "new");
@@ -616,10 +616,43 @@ pub(crate) async fn execute_one(
     // ⚠ Fail-soft: this runs on the execute path, which must not fail because a registry
     // write did.
     crate::runtime_registry::mirror_execution_started(execution_id);
+
+    // noetl/server#668: an empty `start` loop issues no command, so no worker
+    // completion will ever trigger the drive. Trigger it from the synthetic
+    // `step.exit` instead.
+    //
+    // ⚠ AFTER `mirror_execution_started`: a start-only playbook completes inside
+    // this call, and its deregistration must not run before the registration.
+    //
+    // Publish-only: the rows are not materialized yet, so `events_project` fires
+    // the trigger once they are (read-your-writes).
+    if let Some(exit_event_id) = initial.drive_from_event_id {
+        if !crate::handlers::event_write::should_publish(state, catalog_id).await {
+            if let Err(e) =
+                crate::handlers::events::trigger_orchestrator(state, execution_id, exit_event_id)
+                    .await
+            {
+                // The execution has started and its events are durable, so this is
+                // not a request failure. `trigger_orchestrator` registers the
+                // in-memory `orch_cache` slot on entry, so the reconcile poller can
+                // retry a transient, non-terminal failure on the owning replica.
+                // Best-effort: the slot does not survive a restart, and the poller
+                // gives up after its no-progress cap.
+                warn!(
+                    execution_id,
+                    exit_event_id,
+                    error = %e,
+                    "empty start loop: orchestrator trigger failed; the reconcile poller \
+                     may retry it on the owning replica if the failure is transient"
+                );
+            }
+        }
+    }
+
     Ok(ExecuteOutcome {
         execution_id,
         status: "started",
-        commands_generated,
+        commands_generated: initial.commands_generated,
         remote: None,
     })
 }
@@ -1842,6 +1875,92 @@ pub(crate) async fn dispatch_orchestrate_command(
     Ok(())
 }
 
+/// What [`generate_initial_commands`] dispatched.
+struct InitialDispatch {
+    commands_generated: i32,
+    /// The event to drive the orchestrator from when no command was issued, so
+    /// no worker completion will trigger it (an empty `start` loop,
+    /// noetl/server#668). `None` whenever a command was issued.
+    drive_from_event_id: Option<i64>,
+}
+
+/// Resolve the `start` step's `loop.in` to its items.
+///
+/// Requires a JSON array.  Unlike orchestrator.rs (which coerces numbers to
+/// ranges and strings to splits), the initial-dispatch boundary enforces strict
+/// array typing so callers pass an explicit list.  An empty array is valid;
+/// `null` is not an empty array.
+fn resolve_start_loop_items(
+    loop_cfg: &crate::playbook::types::Loop,
+    context: &HashMap<String, serde_json::Value>,
+) -> AppResult<Vec<serde_json::Value>> {
+    // Default template options on purpose (noetl/server#623): `in:` is a
+    // string in the grammar, so `in: "[1,2,3]"` must keep parsing as a list
+    // when NOETL_TEMPLATE_STRICT_TYPES is on (`render_to_value` always types).
+    let renderer = crate::template::TemplateRenderer::new();
+    let raw_value = renderer.render_to_value(loop_cfg.in_expr.as_deref().unwrap_or(""), context)?;
+
+    let type_name = match raw_value {
+        serde_json::Value::Array(items) => return Ok(items),
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Object(_) => "object",
+    };
+    Err(AppError::Validation(format!(
+        "start step loop.in must resolve to a JSON array, got: {}",
+        type_name
+    )))
+}
+
+/// The `step.enter` + `step.exit` pair for a `start` loop over an empty
+/// collection (noetl/server#668), in causal order.
+///
+/// The exit's `meta` is what `handlers::internal::is_project_drive_trigger`
+/// recognises under publish-only ingest; keep the two in step.
+fn build_empty_start_loop_events(
+    enter_event_id: i64,
+    exit_event_id: i64,
+    execution_id: i64,
+    catalog_id: i64,
+    playbook_started_event_id: i64,
+    iterator_var: &str,
+) -> [crate::handlers::event_write::EventRow; 2] {
+    let now = chrono::Utc::now();
+    let row = |event_id: i64, event_type: &str, status: &str| {
+        crate::handlers::event_write::EventRow::new(
+            event_id,
+            execution_id,
+            catalog_id,
+            event_type,
+            status,
+            now,
+        )
+        .with_node("start")
+        .with_parent_event_id(playbook_started_event_id)
+    };
+    [
+        row(enter_event_id, "step.enter", "ENTERED")
+            .with_result(serde_json::json!({
+                "status": "ENTERED",
+                "context": {
+                    "iterations_expected": 0,
+                    "iterator_var": iterator_var,
+                },
+            }))
+            .with_meta(serde_json::json!({"emitted_by": "execute_handler"})),
+        // `chk_event_result_shape` wants an object with a string `status`, so not
+        // a bare `[]`; `apply_event` derives the step's `[]` result by itself.
+        row(exit_event_id, "step.exit", "COMPLETED")
+            .with_result(serde_json::json!({"status": "COMPLETED"}))
+            .with_meta(serde_json::json!({
+                "emitted_by": "execute_handler",
+                "reason": "empty_loop",
+            })),
+    ]
+}
+
 /// Generate initial commands for the start step.
 ///
 /// If the start step declares a `loop:` block, this function fans out
@@ -1858,7 +1977,7 @@ async fn generate_initial_commands(
     playbook: &crate::playbook::types::Playbook,
     payload: &HashMap<String, serde_json::Value>,
     routing: &CommandRouting,
-) -> AppResult<i32> {
+) -> AppResult<InitialDispatch> {
     // Find start step
     let start_step = playbook
         .get_step("start")
@@ -1902,36 +2021,41 @@ async fn generate_initial_commands(
     // `step.enter` event with `iterations_expected` so the state
     // machine knows how many command.completed events to wait for.
     if let Some(loop_cfg) = start_step.r#loop.as_ref() {
-        // Render the loop expression to a raw JSON value and require a
-        // JSON array.  Unlike orchestrator.rs (which coerces numbers to
-        // ranges and strings to splits), the initial-dispatch boundary
-        // enforces strict array typing so callers pass an explicit list.
-        // Default template options on purpose (noetl/server#623): `in:` is a
-        // string in the grammar, so `in: "[1,2,3]"` must keep parsing as a list
-        // when NOETL_TEMPLATE_STRICT_TYPES is on (`render_to_value` always types).
-        let renderer = crate::template::TemplateRenderer::new();
-        let raw_value =
-            renderer.render_to_value(loop_cfg.in_expr.as_deref().unwrap_or(""), &context)?;
-
-        let items: Vec<serde_json::Value> = match raw_value {
-            serde_json::Value::Array(arr) => arr,
-            other => {
-                let type_name = match &other {
-                    serde_json::Value::Null => "null",
-                    serde_json::Value::Bool(_) => "bool",
-                    serde_json::Value::Number(_) => "number",
-                    serde_json::Value::String(_) => "string",
-                    serde_json::Value::Object(_) => "object",
-                    serde_json::Value::Array(_) => unreachable!(),
-                };
-                return Err(AppError::Validation(format!(
-                    "start step loop.in must resolve to a JSON array, got: {}",
-                    type_name
-                )));
-            }
-        };
+        let items = resolve_start_loop_items(loop_cfg, &context)?;
 
         let total = items.len();
+
+        // noetl/server#668: nothing to dispatch in either mode. Enter and exit
+        // the step in ONE `emit_events` call, so the INSERT is atomic and the
+        // chain links playbook_started -> step.enter -> step.exit.
+        if total == 0 {
+            info!(
+                execution_id,
+                iterator = %loop_cfg.iterator,
+                "start step loop resolved to an empty collection; short-circuiting"
+            );
+            let enter_event_id = state.snowflake.generate()?;
+            let exit_event_id = state.snowflake.generate()?;
+            let rows = build_empty_start_loop_events(
+                enter_event_id,
+                exit_event_id,
+                execution_id,
+                catalog_id,
+                parent_event_id,
+                &loop_cfg.iterator,
+            );
+            crate::handlers::event_write::emit_events(
+                state,
+                state.pools.pool_for(execution_id),
+                &rows,
+            )
+            .await?;
+            return Ok(InitialDispatch {
+                commands_generated: 0,
+                drive_from_event_id: Some(exit_event_id),
+            });
+        }
+
         let is_parallel = loop_cfg
             .spec
             .as_ref()
@@ -2020,7 +2144,10 @@ async fn generate_initial_commands(
             .await?;
         }
 
-        return Ok(total as i32);
+        return Ok(InitialDispatch {
+            commands_generated: total as i32,
+            drive_from_event_id: None,
+        });
     }
 
     // RFC #115 Phase 5 observability: classify how the start command was sized
@@ -2064,7 +2191,10 @@ async fn generate_initial_commands(
     )
     .await?;
 
-    Ok(1)
+    Ok(InitialDispatch {
+        commands_generated: 1,
+        drive_from_event_id: None,
+    })
 }
 
 /// Insert a row into `noetl.command` mirroring the `command.issued`
@@ -2403,8 +2533,9 @@ mod tests {
     }
     use super::*;
     use crate::engine::commands::{CommandBuilder, IteratorMetadata};
-    use crate::playbook::types::{Loop, Step, ToolDefinition, ToolKind, ToolSpec};
-    use crate::template::TemplateRenderer;
+    use crate::playbook::types::{
+        Loop, LoopMode, LoopSpec, Step, ToolDefinition, ToolKind, ToolSpec,
+    };
 
     // -----------------------------------------------------------------------
     // Helper: build a minimal Step for tests (no loop by default).
@@ -2454,28 +2585,7 @@ mod tests {
         let parent_event_id = 0_i64;
 
         if let Some(loop_cfg) = step.r#loop.as_ref() {
-            let renderer = TemplateRenderer::new();
-            let raw_value = renderer
-                .render_to_value(loop_cfg.in_expr.as_deref().unwrap_or(""), context)
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-
-            let items: Vec<serde_json::Value> = match raw_value {
-                serde_json::Value::Array(arr) => arr,
-                other => {
-                    let type_name = match &other {
-                        serde_json::Value::Null => "null",
-                        serde_json::Value::Bool(_) => "bool",
-                        serde_json::Value::Number(_) => "number",
-                        serde_json::Value::String(_) => "string",
-                        serde_json::Value::Object(_) => "object",
-                        serde_json::Value::Array(_) => unreachable!(),
-                    };
-                    return Err(AppError::Validation(format!(
-                        "start step loop.in must resolve to a JSON array, got: {}",
-                        type_name
-                    )));
-                }
-            };
+            let items = resolve_start_loop_items(loop_cfg, context)?;
 
             let total = items.len();
             let mut commands = Vec::with_capacity(total);
@@ -2597,6 +2707,110 @@ mod tests {
             }
             other => panic!("expected Validation error, got: {other:?}"),
         }
+    }
+
+    fn start_loop(in_expr: &str, mode: Option<LoopMode>) -> Loop {
+        Loop {
+            in_expr: Some(in_expr.to_string()),
+            cursor: None,
+            iterator: "item".to_string(),
+            spec: mode.map(|mode| LoopSpec {
+                mode,
+                max_in_flight: None,
+                frame: None,
+            }),
+        }
+    }
+
+    /// noetl/server#668: an empty array is a valid collection in every mode.
+    #[test]
+    fn empty_start_loop_resolves_to_no_items_in_every_mode() {
+        let context = HashMap::from([("items".to_string(), serde_json::json!([]))]);
+        for mode in [None, Some(LoopMode::Sequential), Some(LoopMode::Parallel)] {
+            let cfg = start_loop("{{ items }}", mode.clone());
+            let items = resolve_start_loop_items(&cfg, &context).expect("[] is valid");
+            assert!(items.is_empty(), "mode {mode:?}");
+        }
+    }
+
+    /// noetl/server#668: only `[]` is empty. `null` and friends stay an error.
+    #[test]
+    fn non_array_start_loop_is_rejected_not_treated_as_empty() {
+        for (value, type_name) in [
+            (serde_json::json!(null), "null"),
+            (serde_json::json!(false), "bool"),
+            (serde_json::json!(0), "number"),
+            (serde_json::json!("abc"), "string"),
+            (serde_json::json!({}), "object"),
+        ] {
+            let context = HashMap::from([("items".to_string(), value)]);
+            match resolve_start_loop_items(&start_loop("{{ items }}", None), &context) {
+                Err(AppError::Validation(msg)) => assert_eq!(
+                    msg,
+                    format!("start step loop.in must resolve to a JSON array, got: {type_name}")
+                ),
+                other => panic!("{type_name}: expected Validation error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn empty_start_loop_events_enter_then_exit() {
+        let [enter, exit] = build_empty_start_loop_events(11, 12, 1, 2, 10, "item");
+
+        for row in [&enter, &exit] {
+            assert_eq!(row.execution_id, 1);
+            assert_eq!(row.catalog_id, 2);
+            assert_eq!(row.node_id.as_deref(), Some("start"));
+            assert_eq!(row.node_name.as_deref(), Some("start"));
+            assert_eq!(row.parent_event_id, Some(10));
+            // Left for `emit_events` to chain from the execution's head.
+            assert_eq!(row.prev_event_id, None);
+        }
+
+        assert_eq!(enter.event_id, 11);
+        assert_eq!(enter.event_type, "step.enter");
+        assert_eq!(enter.status, "ENTERED");
+        assert_eq!(
+            enter.result,
+            Some(serde_json::json!({
+                "status": "ENTERED",
+                "context": { "iterations_expected": 0, "iterator_var": "item" },
+            }))
+        );
+        assert_eq!(
+            enter.meta,
+            Some(serde_json::json!({"emitted_by": "execute_handler"}))
+        );
+
+        assert_eq!(exit.event_id, 12);
+        assert_eq!(exit.event_type, "step.exit");
+        assert_eq!(exit.status, "COMPLETED");
+        // `chk_event_result_shape`: an object with a string `status`, not `[]`.
+        assert_eq!(
+            exit.result,
+            Some(serde_json::json!({"status": "COMPLETED"}))
+        );
+        assert_eq!(
+            exit.meta,
+            Some(serde_json::json!({
+                "emitted_by": "execute_handler",
+                "reason": "empty_loop",
+            }))
+        );
+    }
+
+    /// The emitter and the publish-only trigger agree on the marker: the exit
+    /// row, through the stream shape, is a drive trigger and the enter is not.
+    #[test]
+    fn empty_start_loop_exit_is_a_project_drive_trigger() {
+        let [enter, exit] = build_empty_start_loop_events(11, 12, 1, 2, 10, "item");
+        let triggers = |row: &crate::handlers::event_write::EventRow| {
+            let envelope = serde_json::from_value(row.to_stream_json()).expect("envelope");
+            crate::handlers::internal::is_project_drive_trigger(&envelope)
+        };
+        assert!(!triggers(&enter));
+        assert!(triggers(&exit));
     }
 
     #[test]
