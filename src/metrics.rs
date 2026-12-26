@@ -4742,7 +4742,15 @@ pub fn ehdb_eventlog_mirror_total() -> &'static IntCounterVec {
             Opts::new(
                 "noetl_ehdb_eventlog_mirror_total",
                 "Authoritative events the SERVER mirrored into the EHDB event-log tier, by \
-                 outcome (noetl/ai-meta#258).",
+                 terminal outcome (noetl/ai-meta#258). A relay 2xx is NOT proof of an append: \
+                 `mirrored`/`recovered` require a 2xx whose receipt is not negative; \
+                 `unverified` is a negative receipt after an ambiguous attempt (transport error, \
+                 408/429/5xx, or a resumed async retry lane: one retry, then unverified) or on \
+                 the first attempt of a repair re-send, not counted as `dropped` \
+                 (noetl/server#651). It is hinted to the repair sweep, except for a re-send \
+                 from a repair the sweep itself ran (that repair's after-check against \
+                 Postgres decides the pass); an operator-triggered repair still hints. Alerts \
+                 on `dropped` should also watch `unverified`.",
             ),
             &["outcome"],
         )
@@ -4768,7 +4776,27 @@ pub fn ehdb_eventlog_mirror_total() -> &'static IntCounterVec {
 /// attempt is counted on
 /// [`record_ehdb_eventlog_mirror_attempt`] instead and only the exhausted
 /// batch lands here, as `dropped`.
-pub const EHDB_EVENTLOG_MIRROR_OUTCOMES: [&str; 7] = [
+///
+/// `unverified` (noetl/server#651): the relay answered 2xx with a NEGATIVE
+/// receipt (`serve_state:"append_refused"`, a short/contradictory `appended`,
+/// or `outcome != "ok"`) on an attempt that followed an *ambiguous* one — a
+/// transport error, a timeout, a 408/429/5xx, or a resumed retry lane — or on
+/// the FIRST attempt of a repair/background re-send, which is ambiguous by
+/// definition. With async retry lanes on (the prod setup) a first-attempt
+/// refusal goes to a lane and the resumed delivery counts as ambiguous, so the
+/// sequence is refusal → one retry → refusal → `unverified`, not the full
+/// budget. Dashboards and alerts that watch `dropped` should also watch
+/// `unverified`: that is where the #651 cases show up in prod. On
+/// today's worker the recent-`event_id` dedupe reply also reads as
+/// `append_refused`, so after an ambiguous attempt the server cannot tell "shed"
+/// from "already present". It stops, hints the repair sweep (which settles the
+/// question against Postgres), and counts the batch here rather than retrying
+/// for ~63 s on the event-write path and recording a false `dropped`. A re-send
+/// from a repair `sweep_once` invoked is NOT hinted (that repair's after-check
+/// against Postgres decides the pass, and `sweep_once` deliberately does not
+/// re-hint failed repairs); an operator-triggered repair's re-send still hints. Should read 0 once
+/// the worker reports refusals honestly; non-zero means a worker that predates that fix.
+pub const EHDB_EVENTLOG_MIRROR_OUTCOMES: [&str; 8] = [
     "mirrored",
     "recovered",
     "dropped",
@@ -4779,13 +4807,30 @@ pub const EHDB_EVENTLOG_MIRROR_OUTCOMES: [&str; 7] = [
     // cap. Terminal and NOT re-sent by the repair sweep; the event needs an
     // operator (or a smaller payload), not a retry.
     "oversize",
+    // noetl/server#651 — negative 2xx receipt after an ambiguous attempt; see
+    // above. Hinted to the repair sweep (except a sweep-originated repair
+    // re-send), NOT counted as dropped.
+    "unverified",
 ];
 
 /// Per-**attempt** failure labels, so a retry that eventually succeeds is still
 /// visible. Without this the fix would hide the very instability it works
 /// around: a pool flapping every ten minutes and a perfectly healthy one would
 /// both read `mirrored`.
-pub const EHDB_EVENTLOG_MIRROR_ATTEMPT_OUTCOMES: [&str; 2] = ["unavailable", "degraded"];
+///
+/// `append_refused` (noetl/server#651): the relay answered **2xx** but the
+/// receipt carried `serve_state:"append_refused"` (trusted only when
+/// `tier_query_source` is absent, null or `"service"`) — the worker's tier service
+/// shed the append (e.g. "tier service busy") and the worker's unbatched relay
+/// loop still counted it as appended. A 2xx is not proof of an append. Short,
+/// contradictory or `outcome != "ok"` 2xx receipts are counted under
+/// `degraded`. On a fresh live delivery both are retried through the normal
+/// budget. After an ambiguous attempt, or on a resumed async retry lane, the
+/// next negative receipt is terminal `unverified` (so on the async lane it is
+/// one retry, then `unverified`), and a repair re-send ends `unverified` on its
+/// first negative receipt; that terminal attempt is not counted here.
+pub const EHDB_EVENTLOG_MIRROR_ATTEMPT_OUTCOMES: [&str; 3] =
+    ["unavailable", "degraded", "append_refused"];
 
 /// Why a mirror send failed at the transport, as distinct from the coarse
 /// `unavailable` outcome (noetl/ai-meta#343).
@@ -4837,7 +4882,14 @@ pub fn ehdb_eventlog_mirror_attempt_total() -> &'static IntCounterVec {
             Opts::new(
                 "noetl_ehdb_eventlog_mirror_attempt_total",
                 "Individual failed mirror delivery attempts by outcome; a batch that \
-                 succeeds on a retry increments this and then `mirror_total{outcome=\"recovered\"}`.",
+                 succeeds on a retry increments this and then `mirror_total{outcome=\"recovered\"}`. \
+                 A relay 2xx is not proof of an append: `append_refused` counts 2xx receipts \
+                 carrying serve_state=append_refused (only when tier_query_source is \
+                 absent, null or service), and `degraded` also counts short, \
+                 contradictory or outcome!=ok 2xx receipts (noetl/server#651). After an \
+                 ambiguous attempt or on a resumed async retry lane (one retry, then \
+                 unverified), the terminal negative receipt is counted only as \
+                 `mirror_total{outcome=\"unverified\"}`.",
             ),
             &["outcome"],
         )
@@ -5003,12 +5055,87 @@ pub fn set_ehdb_mirror_repair_pending(n: u64) {
     ehdb_mirror_repair_pending().set(n as i64);
 }
 
+/// Counter: sweep candidates whose pre-repair check found at least one
+/// **repairable** missing event (noetl/server#651).
+///
+/// ⚠ Observations per sweep pass, not unique incidents. A gap the repair does
+/// not close is observed again on the next pass and counted again; that is
+/// deliberate (a persistent gap keeps the rate non-zero) and the help text says
+/// so. Ids already known to be unmirrorable (oversize, noetl/ehdb#444) are
+/// excluded — they were counted when refused and would otherwise repeat on
+/// every pass. Recorded ONLY by the background sweep; the operator repair
+/// endpoint records nothing here.
+pub fn ehdb_mirror_repair_gaps_detected_total() -> &'static IntCounter {
+    static M: OnceLock<IntCounter> = OnceLock::new();
+    M.get_or_init(|| {
+        let c = IntCounter::new(
+            "noetl_ehdb_mirror_repair_gaps_detected_total",
+            "Mirror-repair sweep candidates whose pre-repair check found >= 1 repairable \
+             missing event-log tier event (excludes known-unmirrorable ids). Observations per \
+             sweep pass, not unique incidents: a persistent gap is observed again on the next \
+             pass (noetl/server#651).",
+        )
+        .expect("static counter spec must be valid");
+        registry()
+            .register(Box::new(c.clone()))
+            .expect("counter registration must succeed");
+        c
+    })
+}
+
+/// Counter: repairable missing events found by the sweep's pre-repair checks
+/// (noetl/server#651). Same observation semantics as
+/// [`ehdb_mirror_repair_gaps_detected_total`]: summed per pass, so an event
+/// still missing on the next pass is counted again.
+pub fn ehdb_mirror_repair_missing_events_detected_total() -> &'static IntCounter {
+    static M: OnceLock<IntCounter> = OnceLock::new();
+    M.get_or_init(|| {
+        let c = IntCounter::new(
+            "noetl_ehdb_mirror_repair_missing_events_detected_total",
+            "Repairable missing event-log tier events found by the mirror-repair sweep's \
+             pre-repair checks (excludes known-unmirrorable ids). Observations per sweep pass, \
+             not unique incidents: an event still missing is counted again on the next pass \
+             (noetl/server#651).",
+        )
+        .expect("static counter spec must be valid");
+        registry()
+            .register(Box::new(c.clone()))
+            .expect("counter registration must succeed");
+        c
+    })
+}
+
+/// What one sweep candidate adds to the two gap counters, as
+/// `(gaps, missing_events)`. **Pure**, so the counting rule is testable without
+/// Postgres: a candidate with no repairable missing event contributes nothing.
+pub fn ehdb_mirror_repair_gap_increments(repairable_missing_before: usize) -> (u64, u64) {
+    if repairable_missing_before == 0 {
+        (0, 0)
+    } else {
+        (1, repairable_missing_before as u64)
+    }
+}
+
+/// Record one sweep candidate's pre-repair gap observation. Call from the
+/// background sweep ONLY (see [`ehdb_mirror_repair_gaps_detected_total`]).
+pub fn record_ehdb_mirror_repair_gap_observation(repairable_missing_before: usize) {
+    let (gaps, events) = ehdb_mirror_repair_gap_increments(repairable_missing_before);
+    if gaps > 0 {
+        ehdb_mirror_repair_gaps_detected_total().inc_by(gaps);
+        ehdb_mirror_repair_missing_events_detected_total().inc_by(events);
+    }
+}
+
 /// Pin every repair outcome at 0 so a healthy sweep is readable.
 pub fn pin_ehdb_mirror_repair_outcomes() {
     for o in EHDB_MIRROR_REPAIR_OUTCOMES {
         ehdb_mirror_repair_total().with_label_values(&[o]).inc_by(0);
     }
     ehdb_mirror_repair_pending().set(0);
+    // noetl/server#651 — registered (and so rendered at 0) before the first
+    // pass, so "no gaps observed" and "this build cannot observe gaps" differ.
+    ehdb_mirror_repair_gaps_detected_total().inc_by(0);
+    ehdb_mirror_repair_missing_events_detected_total().inc_by(0);
 }
 
 pub fn record_ehdb_eventlog_mirror(outcome: &str, events: usize) {
@@ -5373,7 +5500,9 @@ pub fn ehdb_projection_mirror_total() -> &'static IntCounterVec {
             Opts::new(
                 "noetl_ehdb_projection_mirror_total",
                 "Authoritative orchestrator snapshots the SERVER mirrored into the EHDB \
-                 projection tier, by outcome (noetl/ai-meta#265).",
+                 projection tier, by outcome (noetl/ai-meta#265). A relay 2xx is not proof of \
+                 an append: a 2xx with a negative receipt (serve_state=append_refused, short or \
+                 contradictory appended, outcome!=ok) counts as `degraded` (noetl/server#651).",
             ),
             &["outcome"],
         )

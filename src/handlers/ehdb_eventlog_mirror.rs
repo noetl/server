@@ -97,6 +97,102 @@
 //! then dropped. The consequence of a dropped append is a `missing_event` on the
 //! comparator — loud, attributable, and exactly what the comparator is for.
 //!
+//! # A 2xx is not proof of an append (noetl/server#651)
+//!
+//! The worker relay's unbatched (one-record) append loop counted a tier-service
+//! refusal ("tier service busy") as appended and answered
+//! `200 {"outcome":"ok","appended":1,"serve_state":"append_refused"}`. This
+//! module used to treat any 2xx as delivered without reading the body, so the
+//! refused event was counted `mirrored`, never retried, never hinted, and found
+//! only by the sweep's next scan. `classify_ack` now reads the receipt:
+//!
+//! * `serve_state == "append_refused"` (on the tier-service path, i.e.
+//!   `tier_query_source` absent or `"service"`; on the worker's pod-local path
+//!   `serve_state` is process-global and is ignored) → a negative receipt,
+//!   counted per attempt as `attempt_total{outcome="append_refused"}` and, on
+//!   the live path, retried: inline/sync delivery (and the queue drain when
+//!   `NOETL_EHDB_EVENTLOG_MIRROR_RETRY_LANES=0`) uses up to the full budget
+//!   (exhaustion → `dropped` + repair hint, as for any failure); with async
+//!   retry lanes (the default, 4) the first refusal moves the batch to a lane,
+//!   whose resumed attempt is ambiguous, so a second refusal there ends it as
+//!   `unverified` + hint after one lane retry (see below);
+//! * a short, over-count or non-integer `appended`, or an `outcome` other than
+//!   `"ok"` → a degraded receipt, counted as `attempt_total{outcome="degraded"}`
+//!   and retried the same way;
+//! * anything else — missing fields, `{}`, an empty or non-JSON body, and the
+//!   other `serve_state` labels (`served_primary`, `not_primary`,
+//!   `no_durable_service`, `parity_diverged`, `unknown`) → delivered, so older
+//!   workers and relays keep working.
+//!
+//! ⚠ **After an ambiguous attempt a negative receipt is not retried.** On
+//! today's worker the recent-event-id dedupe reply answers a re-sent record
+//! with `{"deduplicated":true}`, which lacks `appended:true`, so the worker
+//! labels an already-present record `append_refused` too. (The store's own
+//! dedupe replies `appended:true` + `deduplicated:true` and is labelled
+//! correctly; only the recent-event-id dedupe reply is affected.) Once an
+//! earlier attempt in the same delivery may have reached the tier (a transport
+//! error or timeout, a 408/429/5xx, or a batch resumed on a retry lane),
+//! "refused" and "already there" are indistinguishable from here. Retrying to
+//! exhaustion would stall the sync event-write path ~63 s and record a false
+//! `dropped`, so the batch stops as `mirror_total{outcome="unverified"}`, the
+//! repair sweep is hinted (it settles the question against Postgres), and the
+//! event ids are logged.
+//!
+//! The repair/background path ([`MirrorPath::Background`], via
+//! `deliver_background`) is a re-send by definition, so it is ambiguous from
+//! its first attempt: the FIRST negative 2xx receipt ends it as `unverified`
+//! after exactly one request, never retried and never `dropped`. Otherwise
+//! `sweep_once`, which handles candidates serially, would spend the whole retry
+//! budget per stuck execution per pass on what may be dedupe replies. Transport
+//! failures and 408/429/5xx there are retried as before. Whether that
+//! `unverified` end hints the sweep depends on who asked for the repair
+//! ([`UnverifiedHint`]): a re-send from a repair `sweep_once` invoked is NOT
+//! hinted — the repair's after-check against Postgres decides that pass, and
+//! `sweep_once` deliberately does not re-hint failed repairs (a self-hint would
+//! re-queue the execution ahead of the scan every pass) — while an
+//! operator-triggered repair (`POST /api/ehdb/repair/executions/{id}`) still
+//! hints, since its execution may be outside the scan's lookback window. A
+//! background retry exhaustion (`dropped`) still hints whatever the origin, as
+//! before #651 (follow-up: the same self-hint reasoning applies there).
+//!
+//! ⚠ **Known risk — retry load under tier saturation (owner decision
+//! pending).** Before #651 a shed refusal ("tier service busy") was an instant
+//! 200 counted as delivered. On the inline/sync path (the queue off, or the
+//! `queue_full_inline` fallback — which fires exactly when the drain has slowed,
+//! i.e. when the tier is shedding) a refusal now costs up to the existing retry
+//! budget: the default 7 retries (8 attempts) with ~63 s of exponential
+//! backoff, plus up to `APPEND_TIMEOUT` (5 s) per request, blocking that event
+//! writer while adding load to a tier that is asking for less — or the queue
+//! drain itself when `NOETL_EHDB_EVENTLOG_MIRROR_RETRY_LANES=0`, where
+//! `deliver_or_lane` runs the full budget inline and one shed batch blocks
+//! every execution's mirror for up to ~63 s. The backoff has
+//! **no jitter**, so batches shed at the same moment retry in lockstep (+0.5 s,
+//! +1 s, +2 s, ...). The #651 change deliberately leaves the retry counts and
+//! backoff unchanged. Follow-up options, each an owner decision:
+//! (a) add jitter to the backoff; (b) a lower retry cap for `append_refused`
+//! than for transport failures (e.g. 2–3), since the hint and the sweep cover
+//! the rest; (c) no inline retry for a refusal at all — hint + sweep only. Until
+//! then, [`MAX_RETRIES_ENV`] / [`RETRY_BACKOFF_MS_ENV`] are the operational
+//! levers.
+//!
+//! The worker fix — decide `appended` from the serve result, not from transport
+//! success, and give a dedupe hit a real ack — is still required; this is a
+//! guard. `serve_state` is only the LAST record's label and is set to
+//! `append_refused` only in primary mode with a reachable service, so no label
+//! proves an append landed.
+//!
+//! # `NOETL_EHDB_TIER_MAX_INFLIGHT` is not a server setting
+//!
+//! noetl/server neither defines nor reads it. It is the worker tier service's
+//! append-concurrency semaphore (the worker owns the name, the default, the
+//! parse and the clamp to available parallelism, and its busy reply names it);
+//! ops configures it (the prod cmdbus writer manifest sets 4, and the worker may
+//! clamp that lower on a small cgroup). The server only controls the pressure it
+//! puts on the relay: the mirror's queue/retry lanes, `APPEND_TIMEOUT`, and
+//! the retry budget ([`MAX_RETRIES_ENV`], [`RETRY_BACKOFF_MS_ENV`]). Raising
+//! the worker value is a capacity knob that makes refusals rarer; it is not the
+//! #651 fix, which is that a refusal must never be counted as an append.
+//!
 //! Default-off behind `NOETL_EHDB_EVENTLOG_MIRROR_SOURCE=server`.
 
 use std::time::{Duration, Instant};
@@ -119,6 +215,10 @@ pub const MIRROR_SOURCE_ENV: &str = "NOETL_EHDB_EVENTLOG_MIRROR_SOURCE";
 ///
 /// Short on purpose. This sits inline on the event-write path, so the cost of a
 /// hung worker is bounded latency on event emission, not an unbounded stall.
+///
+/// This, the retry budget and the queue lanes are the only tier-load knobs the
+/// server owns. `NOETL_EHDB_TIER_MAX_INFLIGHT` belongs to the worker tier
+/// service and is configured by ops; see the module note (noetl/server#651).
 const APPEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many times a failed delivery is retried before the batch is declared
@@ -180,7 +280,8 @@ fn retry_backoff() -> Duration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttemptOutcome {
     Delivered,
-    /// Worth another attempt: transport failure, or a 5xx/429 from the relay.
+    /// Worth another attempt: transport failure, a 5xx/429 from the relay, or
+    /// (noetl/server#651) a 2xx whose receipt is negative — see [`classify_ack`].
     Retryable(&'static str),
     /// Retrying cannot help — the worker is not rolled, or is in `worker` mode.
     Fatal(&'static str),
@@ -193,6 +294,8 @@ pub(crate) enum AttemptOutcome {
 /// rollout spam five attempts per batch.
 pub(crate) fn classify_status(status: u16) -> AttemptOutcome {
     match status {
+        // Status only. `deliver_inner` reads a 2xx body and applies
+        // `classify_ack` before believing it (noetl/server#651).
         200..=299 => AttemptOutcome::Delivered,
         // 501 — rolled, but still in `worker` mode. 405 — not rolled at all.
         // Both are a rollout state, not an outage, and both are permanent
@@ -218,6 +321,96 @@ pub(crate) fn classify_reply(status: u16, body: &str) -> AttemptOutcome {
         return AttemptOutcome::Fatal("oversize");
     }
     classify_status(status)
+}
+
+/// What a relay's **2xx** receipt says about the append (noetl/server#651).
+///
+/// A 2xx means the relay answered, not that the tier appended. See the module
+/// note for why each verdict is what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AckVerdict {
+    /// No negative evidence in the receipt. Includes every legacy shape (no
+    /// `serve_state`, no `appended`, `{}`, empty or non-JSON body).
+    Delivered,
+    /// `serve_state == "append_refused"`: the tier service refused (shed) the
+    /// append and the relay still answered 2xx.
+    Refused,
+    /// A contradictory or negative receipt; the reason names which check it
+    /// failed (`short_count`, `over_count`, `invalid_count`, `outcome_not_ok`).
+    Degraded(&'static str),
+}
+
+/// The `serve_state` label the worker uses for a refused append.
+pub(crate) const SERVE_STATE_APPEND_REFUSED: &str = "append_refused";
+
+/// The worker relay's `tier_query_source` label for an append that went
+/// through the writer-fronted tier service (the only path whose `serve_state`
+/// is per-request; see [`classify_ack`]).
+pub(crate) const TIER_QUERY_SOURCE_SERVICE: &str = "service";
+
+/// Classify a 2xx relay body for a request that carried `requested` records.
+///
+/// Pure so the rules are table-testable. Rules, in order:
+///
+/// 1. a JSON object with `serve_state == "append_refused"` whose
+///    `tier_query_source` is absent (or `null`) or is `"service"`
+///    → [`AckVerdict::Refused`];
+/// 2. a JSON object whose `outcome` is present and is not the string `"ok"`
+///    → `Degraded("outcome_not_ok")`;
+/// 3. a JSON object whose `appended` is present: an unsigned integer below
+///    `requested` → `Degraded("short_count")`; above it → `Degraded("over_count")`;
+///    not an unsigned integer → `Degraded("invalid_count")`;
+/// 4. anything else → [`AckVerdict::Delivered`].
+///
+/// ⚠ Rule 1 is scoped to the tier-service path. The worker's `append_reply`
+/// always sets `tier_query_source` to its resolution label: `"service"` when
+/// the append went through the writer-fronted tier service (there
+/// `serve_state` is this request's own serve decision), `"local"` or
+/// `"downgraded_local"` on the pod-local store path, where `serve_state` is
+/// `eventlog::current_serve_state()` — the process's LAST recorded serve
+/// decision, not this request's. On that path an `append_refused` label says
+/// nothing about this append, and `appended` (which counts store outcomes
+/// there) is the accurate signal, so rules 2–3 still apply. An absent field is
+/// treated as the service path so a relay that omits it is not let off.
+///
+/// ⚠ Rule 4 is a compatibility promise, not leniency. Older workers send `{}`
+/// or omit `serve_state`/`appended`; `not_primary` is a normal successful
+/// shadow-mode append and `parity_diverged` means the record landed. Only
+/// explicit negative evidence turns a 2xx into a failure.
+///
+/// The relay's empty-records reply (`{"outcome":"ok","appended":0}`) would read
+/// as `short_count` against `requested >= 1`, but this server never sends an
+/// empty batch (`deliver_inner` returns before POSTing one).
+pub(crate) fn classify_ack(body: &str, requested: usize) -> AckVerdict {
+    let parsed = serde_json::from_str::<serde_json::Value>(body);
+    let Ok(serde_json::Value::Object(obj)) = parsed else {
+        return AckVerdict::Delivered;
+    };
+    // Only the tier-service path's `serve_state` describes THIS request; see
+    // the rule-1 note above.
+    let per_request_serve_state = match obj.get("tier_query_source") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(v) => v.as_str() == Some(TIER_QUERY_SOURCE_SERVICE),
+    };
+    if per_request_serve_state
+        && obj.get("serve_state").and_then(|v| v.as_str()) == Some(SERVE_STATE_APPEND_REFUSED)
+    {
+        return AckVerdict::Refused;
+    }
+    if let Some(outcome) = obj.get("outcome") {
+        if outcome.as_str() != Some("ok") {
+            return AckVerdict::Degraded("outcome_not_ok");
+        }
+    }
+    if let Some(appended) = obj.get("appended") {
+        return match appended.as_u64().map(|n| n.cmp(&(requested as u64))) {
+            Some(std::cmp::Ordering::Less) => AckVerdict::Degraded("short_count"),
+            Some(std::cmp::Ordering::Greater) => AckVerdict::Degraded("over_count"),
+            Some(std::cmp::Ordering::Equal) => AckVerdict::Delivered,
+            None => AckVerdict::Degraded("invalid_count"),
+        };
+    }
+    AckVerdict::Delivered
 }
 
 /// True when a relay reply's `errors` are all frame-cap refusals.
@@ -582,7 +775,12 @@ pub fn sink_mirror_enabled() -> bool {
 /// it always has. With it on the batch is handed to
 /// [`super::ehdb_eventlog_mirror_queue`] and this returns in microseconds; the
 /// delivery, its metrics and its failure posture are unchanged, they just happen
-/// on the drain task.
+/// on the drain task. One nuance (noetl/server#651): a negative 2xx receipt on
+/// a resumed async retry lane ends the batch as `unverified` after one lane
+/// retry, whereas inline delivery can exhaust its budget into `dropped`; the
+/// repair/background path starts out ambiguous and hints only for
+/// operator-triggered repairs. See the module section "A 2xx is not proof of an
+/// append".
 ///
 /// Never returns an error. See the module note on failure posture.
 pub async fn mirror_rows(state: &AppState, rows: &[EventRow]) {
@@ -590,8 +788,20 @@ pub async fn mirror_rows(state: &AppState, rows: &[EventRow]) {
 }
 
 /// The one mirror chokepoint; [`mirror_rows`] and [`mirror_rows_background`]
-/// differ only in whether the live queue may carry the batch.
+/// differ only in whether the live queue may carry the batch. An `unverified`
+/// end hints the repair sweep ([`UnverifiedHint::Emit`]).
 pub async fn mirror_rows_via(state: &AppState, rows: &[EventRow], path: MirrorPath) {
+    mirror_rows_inner(state, rows, path, UnverifiedHint::Emit).await
+}
+
+/// [`mirror_rows_via`] with an explicit [`UnverifiedHint`] policy. Only the
+/// background path consults it; the live path always hints.
+async fn mirror_rows_inner(
+    state: &AppState,
+    rows: &[EventRow],
+    path: MirrorPath,
+    hint: UnverifiedHint,
+) {
     if rows.is_empty() || !server_mirrors() {
         return;
     }
@@ -631,7 +841,19 @@ pub async fn mirror_rows_via(state: &AppState, rows: &[EventRow], path: MirrorPa
         // The queue settles the registration when the batch completes.
         super::ehdb_eventlog_mirror_queue::submit(batch).await;
     } else {
-        deliver(&batch).await;
+        match path {
+            MirrorPath::Live => {
+                deliver(&batch).await;
+            }
+            // noetl/server#651 — a background delivery is always a re-send, so
+            // a negative 2xx receipt may be the worker's recent-event-id dedupe
+            // reply: it ends `unverified` on the first one, never retried,
+            // and hints the sweep only when `hint` says so (not for a repair
+            // `sweep_once` itself invoked).
+            MirrorPath::Background => {
+                deliver_background(&batch, hint).await;
+            }
+        }
         settle_inflight(&batch);
     }
 }
@@ -649,10 +871,32 @@ pub enum MirrorPath {
     Background,
 }
 
+/// noetl/server#651 — whether a background re-send that ends `unverified`
+/// hints the repair sweep.
+///
+/// A repair that `sweep_once` itself invoked must not: its after-check against
+/// Postgres already decides that pass, `sweep_once` deliberately does not
+/// re-hint a failed repair, and a hint inserted after `candidates` has drained
+/// the set re-queues the execution ahead of the scan on every later pass (with
+/// `max_per_pass` such executions the scan backstop never runs). An
+/// operator-triggered repair keeps the hint: the execution may be outside the
+/// scan's lookback window, and the hint is its follow-up.
+///
+/// ⚠ Scoped to the `unverified` terminal. A background retry exhaustion
+/// (`dropped`) still hints whatever the origin, as it did before #651.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnverifiedHint {
+    /// Hint the repair sweep (live delivery, operator-triggered repairs).
+    Emit,
+    /// Do not hint (a repair invoked by `sweep_once`).
+    Suppress,
+}
+
 /// [`mirror_rows`] for a background caller — same payload, same delivery,
-/// never queued. See [`MirrorPath::Background`].
-pub async fn mirror_rows_background(state: &AppState, rows: &[EventRow]) {
-    mirror_rows_via(state, rows, MirrorPath::Background).await
+/// never queued. See [`MirrorPath::Background`]. `hint` decides whether an
+/// `unverified` end hints the repair sweep; see [`UnverifiedHint`].
+pub async fn mirror_rows_background(state: &AppState, rows: &[EventRow], hint: UnverifiedHint) {
+    mirror_rows_inner(state, rows, MirrorPath::Background, hint).await
 }
 
 /// POST one batch to the tier relay and meter the result.
@@ -724,12 +968,49 @@ pub(crate) enum DeliveryResult {
     /// Only returned by [`deliver_first_attempt`]: the first attempt failed in
     /// a retryable way and the batch still needs [`deliver_from`] at attempt 1.
     NeedsRetry,
+    /// noetl/server#651 — a negative 2xx receipt after an ambiguous attempt,
+    /// or the FIRST negative receipt on a background re-send
+    /// ([`deliver_background`]). The records may already be in the tier (the
+    /// worker's recent-event-id dedupe reply reads as `append_refused`), so the
+    /// batch is not retried: counted as `unverified` (not `dropped`) and
+    /// hinted to the repair sweep — except for a re-send from a repair that
+    /// `sweep_once` invoked ([`UnverifiedHint::Suppress`]), where the repair's
+    /// after-check against Postgres decides that pass. An operator-triggered
+    /// repair's re-send still hints.
+    Unverified,
 }
 
-/// POST one batch with the full retry budget. The inline path and the repair
-/// use this; the async drain uses [`deliver_first_attempt`] + a retry lane.
+/// POST one batch with the full retry budget. The inline path (and the queue
+/// drain when `NOETL_EHDB_EVENTLOG_MIRROR_RETRY_LANES=0`) uses this; the repair
+/// uses [`deliver_background`]; the async drain with retry lanes uses
+/// [`deliver_first_attempt`] + a retry lane.
 pub(crate) async fn deliver(batch: &MirrorBatch) -> DeliveryResult {
     deliver_from(batch, 0).await
+}
+
+/// [`deliver`] for [`MirrorPath::Background`] (the repair re-mirror).
+///
+/// noetl/server#651 — everything the repair path sends is a **re-send** of an
+/// event that may already be in the tier, so the delivery starts out
+/// *ambiguous*: the FIRST negative 2xx receipt (which on today's worker may be
+/// the recent-event-id dedupe reply for a record that is already there) ends
+/// it as `unverified` after exactly one request — never retried and never
+/// counted as `dropped`. Without this, `sweep_once` (which handles candidates
+/// serially) would spend the full retry budget (~63 s) per stuck execution per
+/// pass and end in a false `dropped`. The repair's own after-check against
+/// Postgres is authoritative there. Transport failures and 408/429/5xx are
+/// still retried through the normal budget, as before.
+///
+/// `hint` decides whether that `unverified` end hints the repair sweep: an
+/// operator-triggered repair passes [`UnverifiedHint::Emit`] and hints; a
+/// re-send from a repair that `sweep_once` invoked passes
+/// [`UnverifiedHint::Suppress`] and is NOT hinted — the after-check decides
+/// that pass, and `sweep_once` deliberately does not re-hint failed repairs.
+pub(crate) async fn deliver_background(
+    batch: &MirrorBatch,
+    hint: UnverifiedHint,
+) -> DeliveryResult {
+    deliver_inner(batch, 0, true, true, hint == UnverifiedHint::Emit).await
 }
 
 /// Make ONLY the first attempt. A retryable failure is returned as
@@ -737,15 +1018,37 @@ pub(crate) async fn deliver(batch: &MirrorBatch) -> DeliveryResult {
 /// async drain can move the batch to a per-execution retry lane and keep every
 /// other execution's mirror flowing (noetl/ehdb#444).
 pub(crate) async fn deliver_first_attempt(batch: &MirrorBatch) -> DeliveryResult {
-    deliver_inner(batch, 0, false).await
+    deliver_inner(batch, 0, false, false, true).await
 }
 
 /// Continue a delivery from `start_attempt` (0 = fresh) to its terminal result.
+///
+/// `start_attempt > 0` means an earlier attempt already failed retryably, and
+/// that attempt is treated as *ambiguous* (noetl/server#651): a negative 2xx
+/// receipt on the resumed delivery ends it as `unverified` rather than being
+/// retried. That is conservative — the earlier failure may itself have been a
+/// 2xx refusal — but it keeps the signature unchanged and errs toward the
+/// repair sweep rather than a ~63 s retry that may end in a false `dropped`.
 pub(crate) async fn deliver_from(batch: &MirrorBatch, start_attempt: u32) -> DeliveryResult {
-    deliver_inner(batch, start_attempt, true).await
+    deliver_inner(batch, start_attempt, true, false, true).await
 }
 
-async fn deliver_inner(batch: &MirrorBatch, start_attempt: u32, retry: bool) -> DeliveryResult {
+/// `resend` (noetl/server#651): the whole delivery is a re-send of records that
+/// may already be in the tier ([`MirrorPath::Background`]), so it starts out
+/// ambiguous and the first negative 2xx receipt is terminal `unverified`. The
+/// live path passes `false`.
+///
+/// `hint_unverified`: whether an `unverified` end hints the repair sweep. Only
+/// a re-send from a repair `sweep_once` invoked passes `false` (see
+/// [`UnverifiedHint`]); every other caller passes `true`. It does not affect
+/// counters or the `dropped` hint.
+async fn deliver_inner(
+    batch: &MirrorBatch,
+    start_attempt: u32,
+    retry: bool,
+    resend: bool,
+    hint_unverified: bool,
+) -> DeliveryResult {
     let execution_id = batch.execution_id;
     let count = batch.records.len();
     if count == 0 {
@@ -771,7 +1074,23 @@ async fn deliver_inner(batch: &MirrorBatch, start_attempt: u32, retry: bool) -> 
         backoff = backoff.saturating_mul(2);
     }
 
+    // noetl/server#651 — may an EARLIER attempt of this delivery have reached
+    // the tier? True after a transport error/timeout or a 408/429/5xx, and for
+    // a resumed retry lane (`start > 0`, whose first failure we cannot see),
+    // and from the start for a background re-send (`resend`), which is a
+    // re-send by definition. Once it is true, a negative 2xx receipt is no
+    // longer evidence the records are absent: the worker's recent-event-id
+    // dedupe reply for an already-present record also reads `append_refused`.
+    // See the module note.
+    let mut prior_ambiguous = resend || start > 0;
+
     for attempt in start..=retries {
+        // Whether THIS attempt, having failed retryably, may still have
+        // reached the tier. A 2xx with a negative receipt is an explicit
+        // answer, so it does not set this.
+        let mut ambiguous = false;
+        // This attempt got a 2xx whose receipt is negative (`classify_ack`).
+        let mut negative_receipt = false;
         let outcome = match relay_client()
             .post(&url)
             .json(&body)
@@ -793,15 +1112,60 @@ async fn deliver_inner(batch: &MirrorBatch, start_attempt: u32, retry: bool) -> 
                 let kind = send_error_kind(&e);
                 crate::metrics::record_ehdb_eventlog_mirror_send_error(kind);
                 last_detail = format!("{kind}: {}", error_chain(&e));
+                ambiguous = true;
                 AttemptOutcome::Retryable("unavailable")
             }
             Ok(r) => {
                 let status = r.status().as_u16();
                 if (200..=299).contains(&status) {
-                    AttemptOutcome::Delivered
+                    // noetl/server#651 — a 2xx is not proof of an append; read
+                    // the receipt.
+                    match r.text().await {
+                        Ok(receipt) => {
+                            // (attempt label, reason for the log)
+                            let negative = match classify_ack(&receipt, count) {
+                                AckVerdict::Delivered => None,
+                                AckVerdict::Refused => {
+                                    Some(("append_refused", SERVE_STATE_APPEND_REFUSED))
+                                }
+                                AckVerdict::Degraded(why) => Some(("degraded", why)),
+                            };
+                            match negative {
+                                None => AttemptOutcome::Delivered,
+                                Some((label, why)) => {
+                                    negative_receipt = true;
+                                    last_detail = format!(
+                                        "status {status} with a negative receipt ({why}): {}",
+                                        receipt.chars().take(400).collect::<String>()
+                                    );
+                                    AttemptOutcome::Retryable(label)
+                                }
+                            }
+                        }
+                        // ⚠ A 2xx whose body could not be read (e.g. reset
+                        // mid-body) stays Delivered, as before #651. The relay
+                        // decided success before it started writing; treating
+                        // the lost body as a failure would re-send a batch that
+                        // most likely landed, and a wrong guess here is still
+                        // caught by the repair sweep's scan. Logged so it is
+                        // not silent.
+                        Err(e) => {
+                            warn!(
+                                target: "noetl_server::ehdb_eventlog_mirror",
+                                execution_id, events = count, status,
+                                error = %error_chain(&e),
+                                "event-log tier relay answered 2xx but its receipt could not be \
+                                 read — counted as delivered"
+                            );
+                            AttemptOutcome::Delivered
+                        }
+                    }
                 } else {
                     let detail = r.text().await.unwrap_or_default();
                     let decided = classify_reply(status, &detail);
+                    // 408/429/5xx: the relay may have applied the request
+                    // before failing to confirm it.
+                    ambiguous = matches!(decided, AttemptOutcome::Retryable(_));
                     last_detail = format!(
                         "status {status}: {}",
                         detail.chars().take(400).collect::<String>()
@@ -810,6 +1174,42 @@ async fn deliver_inner(batch: &MirrorBatch, start_attempt: u32, retry: bool) -> 
                 }
             }
         };
+
+        if negative_receipt && prior_ambiguous {
+            // noetl/server#651 — a negative receipt AFTER an ambiguous attempt
+            // (or on a background re-send, which is ambiguous from the start).
+            // The records may well be in the tier already (the worker's
+            // recent-event-id dedupe reply reads `append_refused`), so retrying
+            // to exhaustion would stall the event-write path (or the serial
+            // repair sweep) ~63 s and record a false `dropped`.
+            // Stop, hand it to the repair sweep — which compares against
+            // Postgres and either closes the gap or reports `already_complete`
+            // — and count it under its own terminal label.
+            //
+            // ⚠ Not hinted for a re-send from a repair `sweep_once` invoked
+            // (`hint_unverified == false`): that repair's after-check decides
+            // this pass, and a hint inserted now would re-queue the execution
+            // ahead of the scan on every later pass. See `UnverifiedHint`.
+            crate::metrics::record_ehdb_eventlog_mirror("unverified", count);
+            if hint_unverified {
+                crate::handlers::ehdb_mirror_repair_sweep::hint(execution_id);
+            }
+            warn!(
+                target: "noetl_server::ehdb_eventlog_mirror",
+                execution_id,
+                events = count,
+                attempts = attempt + 1,
+                resend,
+                repair_hinted = hint_unverified,
+                event_ids = ?batch_event_ids(&batch.records),
+                detail = %last_detail,
+                "event-log tier relay returned a negative 2xx receipt after an ambiguous attempt \
+                 or on a background re-send — the events may or may not be in the tier; not \
+                 retried (repair_hinted says whether the repair sweep was hinted; \
+                 noetl/server#651)"
+            );
+            return DeliveryResult::Unverified;
+        }
 
         match outcome {
             AttemptOutcome::Delivered => {
@@ -890,6 +1290,7 @@ async fn deliver_inner(batch: &MirrorBatch, start_attempt: u32, retry: bool) -> 
                 // A failed attempt that will be retried is counted separately, so
                 // the terminal counter keeps meaning "one per batch".
                 crate::metrics::record_ehdb_eventlog_mirror_attempt(label, count);
+                prior_ambiguous |= ambiguous;
                 if !retry {
                     return DeliveryResult::NeedsRetry;
                 }
@@ -2619,5 +3020,761 @@ mod tests {
             "a kind nobody defined is present — this check cannot distinguish \
              pinned from unpinned"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // noetl/server#651 — a 2xx is not proof of an append.
+    // ---------------------------------------------------------------------
+
+    /// The worker relay's reply for a singleton the tier service shed, verbatim
+    /// in shape: HTTP 200, `outcome:"ok"`, `appended:1` — and the refusal only
+    /// in `serve_state`.
+    const REFUSED_200: &str = r#"{"action":"ehdb.tier.append","outcome":"ok","tier_query_source":"service","appended":1,"serve_state":"append_refused"}"#;
+    /// The same reply for an append that landed.
+    const HEALTHY_200: &str = r#"{"action":"ehdb.tier.append","outcome":"ok","tier_query_source":"service","appended":1,"serve_state":"served_primary"}"#;
+
+    #[test]
+    fn classify_ack_flags_only_explicit_negative_receipts() {
+        use AckVerdict::{Degraded, Delivered, Refused};
+
+        // The #651 reply; a bare refusal; and a refusal that wins even when the
+        // count claims success.
+        let refused_bare = r#"{"serve_state":"append_refused"}"#;
+        let refused_3 = r#"{"outcome":"ok","appended":3,"serve_state":"append_refused"}"#;
+        assert_eq!(classify_ack(REFUSED_200, 1), Refused);
+        assert_eq!(classify_ack(refused_bare, 1), Refused);
+        assert_eq!(classify_ack(refused_3, 3), Refused);
+
+        // Healthy current receipts (every non-refusal serve label) and legacy
+        // receipts with fields missing entirely: all must stay successful. A
+        // non-string serve_state is not a refusal label.
+        for body in [
+            HEALTHY_200,
+            r#"{"outcome":"ok","appended":1,"serve_state":"not_primary"}"#,
+            r#"{"outcome":"ok","appended":1,"serve_state":"no_durable_service"}"#,
+            r#"{"outcome":"ok","appended":1,"serve_state":"parity_diverged"}"#,
+            r#"{"outcome":"ok","appended":1,"serve_state":"unknown"}"#,
+            r#"{"outcome":"ok","appended":1}"#,
+            r#"{"outcome":"ok"}"#,
+            r#"{"appended":1}"#,
+            r#"{"serve_state":"served_primary"}"#,
+            r#"{"serve_state":7}"#,
+            "{}",
+            "",
+            "not json",
+            "[1,2]",
+            "\"ok\"",
+            "null",
+        ] {
+            assert_eq!(classify_ack(body, 1), Delivered, "{body:?}");
+        }
+        let full_2 = r#"{"outcome":"ok","appended":2,"serve_state":"served_primary"}"#;
+        assert_eq!(classify_ack(full_2, 2), Delivered);
+
+        // Short, over and invalid counts; outcome present and not "ok".
+        let short = Degraded("short_count");
+        let over = Degraded("over_count");
+        let invalid = Degraded("invalid_count");
+        let not_ok = Degraded("outcome_not_ok");
+        for (body, requested, want) in [
+            (r#"{"outcome":"ok","appended":0}"#, 1, short),
+            (r#"{"outcome":"ok","appended":1}"#, 2, short),
+            (r#"{"outcome":"ok","appended":3}"#, 2, over),
+            (r#"{"outcome":"ok","appended":-1}"#, 1, invalid),
+            (r#"{"outcome":"ok","appended":1.0}"#, 1, invalid),
+            (r#"{"outcome":"ok","appended":"1"}"#, 1, invalid),
+            (r#"{"outcome":"ok","appended":null}"#, 1, invalid),
+            (r#"{"outcome":"degraded","appended":1}"#, 1, not_ok),
+            (r#"{"outcome":"unavailable"}"#, 1, not_ok),
+            (r#"{"outcome":null}"#, 1, not_ok),
+            (r#"{"outcome":1}"#, 1, not_ok),
+        ] {
+            assert_eq!(classify_ack(body, requested), want, "{body:?}");
+        }
+    }
+
+    /// One step of a scripted relay.
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// Answer with this status and body.
+        Reply(u16, &'static str),
+        /// Read the request, then close the socket without answering — an
+        /// ambiguous transport failure (the request may have been applied).
+        Hangup,
+        /// Answer with this status and a `Content-Length` longer than the body
+        /// actually written, then close: the status arrives, the body read
+        /// fails.
+        Truncated(u16),
+    }
+
+    /// A relay that answers request `n` with `script[n]`, repeating the last
+    /// step once the script runs out.
+    async fn scripted_relay(script: Vec<Step>) -> (String, Arc<AtomicUsize>) {
+        assert!(!script.is_empty());
+        let script = Arc::new(script);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let h = h.clone();
+                let script = script.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 65536];
+                    let _ = sock.read(&mut buf).await;
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    match script[n.min(script.len() - 1)] {
+                        Step::Hangup => drop(sock),
+                        Step::Truncated(code) => {
+                            let resp = format!(
+                                "HTTP/1.1 {code} X\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{{\"outcome\""
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.flush().await;
+                            drop(sock);
+                        }
+                        Step::Reply(code, body) => {
+                            let resp = format!(
+                                "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// A 200 with this body.
+    fn ok(body: &'static str) -> Step {
+        Step::Reply(200, body)
+    }
+
+    fn set_fast_retries(n: &str) {
+        std::env::set_var(MAX_RETRIES_ENV, n);
+        std::env::set_var(RETRY_BACKOFF_MS_ENV, "1");
+    }
+    fn clear_retry_env() {
+        std::env::remove_var(MAX_RETRIES_ENV);
+        std::env::remove_var(RETRY_BACKOFF_MS_ENV);
+    }
+
+    /// ⭐ **The #651 defect.** A 200 `append_refused` must not be `mirrored`:
+    /// it is retried, the retry lands, and the batch is `recovered`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_2xx_append_refused_is_retried_not_counted_as_mirrored() {
+        set_fast_retries("7");
+        let script = vec![ok(REFUSED_200), ok(HEALTHY_200)];
+        let (base, hits) = scripted_relay(script).await;
+        let exec = 651_001;
+        let before_refused = attempt_count("append_refused");
+        let before_mirrored = outcome_count("mirrored");
+        let before_recovered = outcome_count("recovered");
+        let before_dropped = outcome_count("dropped");
+        let before_unverified = outcome_count("unverified");
+
+        let r = deliver(&batch_for(&base, exec, &[651_101])).await;
+
+        assert_eq!(r, DeliveryResult::Delivered { attempts: 2 });
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "refused once, then landed");
+        assert_eq!(attempt_count("append_refused") - before_refused, 1);
+        assert_eq!(outcome_count("recovered") - before_recovered, 1);
+        assert_eq!(
+            outcome_count("mirrored") - before_mirrored,
+            0,
+            "a refused append was counted as mirrored — the #651 defect"
+        );
+        assert_eq!(outcome_count("dropped") - before_dropped, 0);
+        assert_eq!(outcome_count("unverified") - before_unverified, 0);
+        clear_retry_env();
+    }
+
+    /// Refused on every attempt, with no ambiguous attempt in between: this is
+    /// a real loss and must end as `dropped` + a repair hint.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_persistently_refused_batch_is_dropped_and_hinted() {
+        set_fast_retries("2");
+        let (base, hits) = scripted_relay(vec![ok(REFUSED_200)]).await;
+        let exec = 651_002;
+        let before_refused = attempt_count("append_refused");
+        let before_dropped = outcome_count("dropped");
+        let before_unverified = outcome_count("unverified");
+        let before_mirrored = outcome_count("mirrored");
+
+        let r = deliver(&batch_for(&base, exec, &[651_201])).await;
+
+        assert_eq!(r, DeliveryResult::Dropped);
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "max_retries=2 → 3 attempts");
+        assert_eq!(attempt_count("append_refused") - before_refused, 2);
+        assert_eq!(outcome_count("dropped") - before_dropped, 1);
+        assert_eq!(outcome_count("unverified") - before_unverified, 0);
+        assert_eq!(outcome_count("mirrored") - before_mirrored, 0);
+        assert!(
+            crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec),
+            "a dropped batch must be hinted to the repair sweep"
+        );
+        clear_retry_env();
+    }
+
+    /// `max_retries=0` (the rollback) still refuses to call a refusal mirrored.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn zero_retries_counts_a_2xx_refusal_as_dropped() {
+        set_fast_retries("0");
+        let (base, hits) = scripted_relay(vec![ok(REFUSED_200)]).await;
+        let before_dropped = outcome_count("dropped");
+        let before_mirrored = outcome_count("mirrored");
+        let r = deliver(&batch_for(&base, 651_003, &[651_301])).await;
+        assert_eq!(r, DeliveryResult::Dropped);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome_count("dropped") - before_dropped, 1);
+        assert_eq!(outcome_count("mirrored") - before_mirrored, 0);
+        clear_retry_env();
+    }
+
+    /// ⭐ A 502 may have been applied; the follow-up `append_refused` may be
+    /// the worker's dedupe reply for a record that is already there. Stop as
+    /// `unverified`, hint the sweep, and do NOT record a drop.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refusal_after_a_5xx_is_unverified_not_dropped() {
+        set_fast_retries("7");
+        let script = vec![Step::Reply(502, "{}"), ok(REFUSED_200)];
+        let (base, hits) = scripted_relay(script).await;
+        let exec = 651_004;
+        let before_degraded = attempt_count("degraded");
+        let before_refused = attempt_count("append_refused");
+        let before_unverified = outcome_count("unverified");
+        let before_dropped = outcome_count("dropped");
+        let before_mirrored = outcome_count("mirrored");
+
+        let r = deliver(&batch_for(&base, exec, &[651_401])).await;
+
+        assert_eq!(r, DeliveryResult::Unverified);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "stops at the refusal — no ~63 s retry run on the event-write path"
+        );
+        assert_eq!(attempt_count("degraded") - before_degraded, 1, "the 502");
+        assert_eq!(
+            attempt_count("append_refused") - before_refused,
+            0,
+            "the terminal attempt is counted on the terminal label only"
+        );
+        assert_eq!(outcome_count("unverified") - before_unverified, 1);
+        assert_eq!(outcome_count("dropped") - before_dropped, 0, "not a drop");
+        assert_eq!(outcome_count("mirrored") - before_mirrored, 0);
+        assert!(
+            crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec),
+            "an unverified batch must be handed to the repair sweep"
+        );
+        clear_retry_env();
+    }
+
+    /// Same rule after a transport failure (connection closed mid-exchange).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refusal_after_a_transport_failure_is_unverified() {
+        set_fast_retries("7");
+        let script = vec![Step::Hangup, ok(REFUSED_200)];
+        let (base, hits) = scripted_relay(script).await;
+        let exec = 651_005;
+        let before_unavailable = attempt_count("unavailable");
+        let before_unverified = outcome_count("unverified");
+        let before_dropped = outcome_count("dropped");
+
+        let r = deliver(&batch_for(&base, exec, &[651_501])).await;
+
+        assert_eq!(r, DeliveryResult::Unverified);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(attempt_count("unavailable") - before_unavailable, 1);
+        assert_eq!(outcome_count("unverified") - before_unverified, 1);
+        assert_eq!(outcome_count("dropped") - before_dropped, 0);
+        assert!(crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec));
+        clear_retry_env();
+    }
+
+    /// Explicit refusals do not make a delivery ambiguous: refused, refused,
+    /// then healthy is a plain recovery.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn consecutive_2xx_refusals_stay_retryable() {
+        set_fast_retries("7");
+        let script = vec![ok(REFUSED_200), ok(REFUSED_200), ok(HEALTHY_200)];
+        let (base, hits) = scripted_relay(script).await;
+        let before_unverified = outcome_count("unverified");
+        let r = deliver(&batch_for(&base, 651_006, &[651_601])).await;
+        assert_eq!(r, DeliveryResult::Delivered { attempts: 3 });
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(outcome_count("unverified") - before_unverified, 0);
+        clear_retry_env();
+    }
+
+    /// The async lane: a first-attempt refusal hands back `NeedsRetry`; the
+    /// resumed delivery treats its unseen first failure as ambiguous, so a
+    /// second refusal there ends `unverified`, not in a retry run.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_async_lane_hands_back_a_refusal_and_resumes_conservatively() {
+        set_fast_retries("7");
+        let (base, hits) = scripted_relay(vec![ok(REFUSED_200)]).await;
+        let exec = 651_007;
+        let before_refused = attempt_count("append_refused");
+        let before_mirrored = outcome_count("mirrored");
+
+        let r = deliver_first_attempt(&batch_for(&base, exec, &[651_701])).await;
+        assert_eq!(r, DeliveryResult::NeedsRetry);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(attempt_count("append_refused") - before_refused, 1);
+        assert_eq!(outcome_count("mirrored") - before_mirrored, 0);
+
+        let before_unverified = outcome_count("unverified");
+        let before_dropped = outcome_count("dropped");
+        let r = deliver_from(&batch_for(&base, exec, &[651_701]), 1).await;
+        assert_eq!(r, DeliveryResult::Unverified);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome_count("unverified") - before_unverified, 1);
+        assert_eq!(outcome_count("dropped") - before_dropped, 0);
+        assert!(crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec));
+
+        // A healthy receipt on the resumed lane is still `recovered`.
+        let (base, _) = scripted_relay(vec![ok(HEALTHY_200)]).await;
+        let before = outcome_count("recovered");
+        let r = deliver_from(&batch_for(&base, exec, &[651_702]), 1).await;
+        assert_eq!(r, DeliveryResult::Delivered { attempts: 2 });
+        assert_eq!(outcome_count("recovered") - before, 1);
+        clear_retry_env();
+    }
+
+    /// A short `appended` count is retried (the whole batch — the receipt does
+    /// not say which record failed; `event_id` dedupe makes that safe).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_short_appended_count_is_retried() {
+        set_fast_retries("7");
+        let script = vec![
+            ok(r#"{"outcome":"ok","appended":1}"#),
+            ok(r#"{"outcome":"ok","appended":2}"#),
+        ];
+        let (base, hits) = scripted_relay(script).await;
+        let before_degraded = attempt_count("degraded");
+        let before_recovered = outcome_count("recovered");
+        let before_mirrored = outcome_count("mirrored");
+        let r = deliver(&batch_for(&base, 651_008, &[651_801, 651_802])).await;
+        assert_eq!(r, DeliveryResult::Delivered { attempts: 2 });
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            attempt_count("degraded") - before_degraded,
+            2,
+            "one degraded attempt x 2 events"
+        );
+        assert_eq!(outcome_count("recovered") - before_recovered, 2);
+        assert_eq!(outcome_count("mirrored") - before_mirrored, 0);
+        clear_retry_env();
+    }
+
+    /// Legacy and non-refusal receipts are still delivered on the first try.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn legacy_2xx_receipts_are_still_delivered_first_time() {
+        set_fast_retries("7");
+        for body in [
+            "",
+            "{}",
+            "not json",
+            r#"{"outcome":"ok","appended":1}"#,
+            r#"{"outcome":"ok","appended":1,"serve_state":"not_primary"}"#,
+            r#"{"outcome":"ok","appended":1,"serve_state":"parity_diverged"}"#,
+            HEALTHY_200,
+        ] {
+            let (base, hits) = scripted_relay(vec![ok(body)]).await;
+            let before = outcome_count("mirrored");
+            let r = deliver(&batch_for(&base, 651_009, &[651_901])).await;
+            assert_eq!(r, DeliveryResult::Delivered { attempts: 1 }, "{body:?}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{body:?}");
+            assert_eq!(outcome_count("mirrored") - before, 1, "{body:?}");
+        }
+        clear_retry_env();
+    }
+
+    /// The new labels render at 0 before they ever fire.
+    #[test]
+    fn the_651_labels_are_pinned() {
+        use crate::metrics::{
+            EHDB_EVENTLOG_MIRROR_ATTEMPT_OUTCOMES, EHDB_EVENTLOG_MIRROR_OUTCOMES,
+        };
+        assert!(EHDB_EVENTLOG_MIRROR_OUTCOMES.contains(&"unverified"));
+        assert!(EHDB_EVENTLOG_MIRROR_ATTEMPT_OUTCOMES.contains(&"append_refused"));
+        crate::metrics::init_ehdb_eventlog_mirror_series();
+        let text = crate::metrics::gather_text().expect("metrics render");
+        for needle in [
+            "noetl_ehdb_eventlog_mirror_total{outcome=\"unverified\"}",
+            "noetl_ehdb_eventlog_mirror_attempt_total{outcome=\"append_refused\"}",
+        ] {
+            assert!(text.contains(needle), "{needle} is not pinned");
+        }
+    }
+
+    /// Source guard: the unverified path hints the sweep and never records a
+    /// drop, and the 2xx branch reads the receipt rather than trusting the
+    /// status.
+    #[test]
+    fn the_unverified_path_hints_and_does_not_drop() {
+        let src = include_str!("ehdb_eventlog_mirror.rs");
+        let code = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("async fn deliver_inner")
+            .expect("deliver_inner not found — extraction broke");
+        let body = &code[start..];
+        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+        assert!(
+            body.contains("classify_ack(&receipt, count)"),
+            "deliver_inner no longer classifies the 2xx receipt"
+        );
+        let at = body
+            .find(r#"record_ehdb_eventlog_mirror("unverified", count)"#)
+            .expect("the unverified terminal site moved");
+        let len = body[at..]
+            .find("return DeliveryResult::Unverified")
+            .expect("the unverified branch must return Unverified");
+        let window = &body[at..at + len];
+        let hinted = window
+            .find("ehdb_mirror_repair_sweep::hint(execution_id)")
+            .expect("the unverified branch must still hint the repair sweep");
+        // noetl/server#651 round 2 — the hint is gated on the caller's policy
+        // (a repair `sweep_once` invoked must not re-hint itself), and only
+        // the hint is gated: the counter above it is unconditional.
+        let gate = window
+            .find("if hint_unverified {")
+            .expect("the unverified hint must be gated on hint_unverified");
+        assert!(gate < hinted, "the gate must wrap the hint call");
+        assert!(
+            window.contains("repair_hinted = hint_unverified"),
+            "the unverified log must say whether the sweep was hinted"
+        );
+        assert!(
+            !window.contains("\"dropped\""),
+            "an unverified batch must not be counted as dropped"
+        );
+    }
+
+    // ---- noetl/server#651 review round 1 ------------------------------------
+
+    /// ⭐ P2 #1 — a background (repair) delivery is a re-send, so the FIRST
+    /// negative 2xx receipt ends it `unverified` after exactly one request: no
+    /// ~63 s serial retry run in `sweep_once`, and no false `dropped`. The live
+    /// path against the same relay still retries to exhaustion.
+    ///
+    /// Round 2 — driven with the SWEEP's policy ([`UnverifiedHint::Suppress`]):
+    /// the re-send is NOT hinted, or `sweep_once` would re-queue the execution
+    /// it is repairing ahead of the scan on every later pass.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_background_resend_stops_unverified_on_the_first_refusal() {
+        set_fast_retries("7");
+        let (base, hits) = scripted_relay(vec![ok(REFUSED_200)]).await;
+        let exec = 651_010;
+        // So the not-hinted assertion below cannot pass by accident (or fail
+        // because of an earlier test's hint).
+        crate::handlers::ehdb_mirror_repair_sweep::clear_hints();
+        let before_refused = attempt_count("append_refused");
+        let before_unverified = outcome_count("unverified");
+        let before_dropped = outcome_count("dropped");
+        let before_mirrored = outcome_count("mirrored");
+
+        let r = deliver_background(
+            &batch_for(&base, exec, &[6_511_001]),
+            UnverifiedHint::Suppress,
+        )
+        .await;
+
+        assert_eq!(r, DeliveryResult::Unverified);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a repair re-send must not retry a negative receipt"
+        );
+        assert_eq!(
+            attempt_count("append_refused") - before_refused,
+            0,
+            "the terminal attempt is counted on the terminal label only"
+        );
+        assert_eq!(outcome_count("unverified") - before_unverified, 1);
+        assert_eq!(outcome_count("dropped") - before_dropped, 0, "not a drop");
+        assert_eq!(outcome_count("mirrored") - before_mirrored, 0);
+        assert!(
+            !crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec),
+            "a re-send from a sweep-invoked repair must not re-hint the execution it is \
+             repairing"
+        );
+
+        // The live path against the same always-refusing relay still retries
+        // the full budget and ends `dropped` — its behaviour is unchanged.
+        let (base, hits) = scripted_relay(vec![ok(REFUSED_200)]).await;
+        let before_dropped = outcome_count("dropped");
+        let before_unverified = outcome_count("unverified");
+        let r = deliver(&batch_for(&base, 651_011, &[6_511_101])).await;
+        assert_eq!(r, DeliveryResult::Dropped);
+        assert_eq!(hits.load(Ordering::SeqCst), 8, "max_retries=7 → 8 attempts");
+        assert_eq!(outcome_count("dropped") - before_dropped, 1);
+        assert_eq!(outcome_count("unverified") - before_unverified, 0);
+        clear_retry_env();
+    }
+
+    /// Round 2 — the same refusal on an OPERATOR-triggered repair's re-send
+    /// ([`UnverifiedHint::Emit`]) is also one
+    /// request and `unverified`, but IS hinted: the operator may have repaired
+    /// an execution outside the scan's lookback, and the hint is its follow-up.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_operator_repair_resend_stops_unverified_and_hints() {
+        set_fast_retries("7");
+        let (base, hits) = scripted_relay(vec![ok(REFUSED_200)]).await;
+        let exec = 651_019;
+        crate::handlers::ehdb_mirror_repair_sweep::clear_hints();
+        let before_unverified = outcome_count("unverified");
+        let before_dropped = outcome_count("dropped");
+
+        let r =
+            deliver_background(&batch_for(&base, exec, &[6_511_901]), UnverifiedHint::Emit).await;
+
+        assert_eq!(r, DeliveryResult::Unverified);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a repair re-send must not retry a negative receipt"
+        );
+        assert_eq!(outcome_count("unverified") - before_unverified, 1);
+        assert_eq!(outcome_count("dropped") - before_dropped, 0, "not a drop");
+        assert!(
+            crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec),
+            "an operator-triggered repair that ends unverified must hint the sweep"
+        );
+
+        clear_retry_env();
+    }
+
+    /// A background re-send still retries transport failures and 5xx, and a
+    /// healthy receipt after them is a recovery; a healthy first receipt is a
+    /// plain `mirrored`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_background_resend_still_retries_transport_and_5xx() {
+        set_fast_retries("7");
+        let script = vec![Step::Hangup, Step::Reply(502, "{}"), ok(HEALTHY_200)];
+        let (base, hits) = scripted_relay(script).await;
+        let before_recovered = outcome_count("recovered");
+        let r = deliver_background(
+            &batch_for(&base, 651_012, &[6_511_201]),
+            UnverifiedHint::Suppress,
+        )
+        .await;
+        assert_eq!(r, DeliveryResult::Delivered { attempts: 3 });
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(outcome_count("recovered") - before_recovered, 1);
+
+        let (base, hits) = scripted_relay(vec![ok(HEALTHY_200)]).await;
+        let before_mirrored = outcome_count("mirrored");
+        let r = deliver_background(
+            &batch_for(&base, 651_013, &[6_511_301]),
+            UnverifiedHint::Suppress,
+        )
+        .await;
+        assert_eq!(r, DeliveryResult::Delivered { attempts: 1 });
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome_count("mirrored") - before_mirrored, 1);
+        clear_retry_env();
+    }
+
+    /// The repair path is wired to the re-send delivery, the live path is not,
+    /// and the caller's [`UnverifiedHint`] reaches `deliver_inner` (round 2).
+    #[test]
+    fn mirror_rows_via_routes_background_to_the_resend_delivery() {
+        let src = include_str!("ehdb_eventlog_mirror.rs");
+        let code = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+        fn body_of<'a>(code: &'a str, sig: &str) -> &'a str {
+            let start = code.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+            let body = &code[start..];
+            &body[..body.find("\n}\n").unwrap_or(body.len())]
+        }
+        let fn_body = |sig: &str| body_of(code, sig);
+
+        // The public entry points: `mirror_rows_via` always hints; the
+        // background entry point passes its caller's policy through.
+        assert!(
+            fn_body("pub async fn mirror_rows_via(")
+                .contains("mirror_rows_inner(state, rows, path, UnverifiedHint::Emit)"),
+            "mirror_rows_via must keep hinting for its callers"
+        );
+        assert!(
+            fn_body("pub async fn mirror_rows_background(")
+                .contains("mirror_rows_inner(state, rows, MirrorPath::Background, hint)"),
+            "mirror_rows_background must pass the caller's hint policy through"
+        );
+
+        let body = fn_body("async fn mirror_rows_inner(");
+        let bg = body
+            .find("MirrorPath::Background =>")
+            .expect("mirror_rows_inner must branch on MirrorPath::Background");
+        assert!(
+            body[bg..].contains("deliver_background(&batch, hint)"),
+            "a background re-mirror must use the re-send delivery with the caller's policy"
+        );
+        assert!(
+            fn_body("pub(crate) async fn deliver_background(")
+                .contains("deliver_inner(batch, 0, true, true, hint == UnverifiedHint::Emit)"),
+            "deliver_background must pass resend = true and the caller's hint policy"
+        );
+        // Every other delivery hints.
+        let first = fn_body("pub(crate) async fn deliver_first_attempt(");
+        assert!(
+            first.contains("deliver_inner(batch, 0, false, false, true)"),
+            "the async drain's first attempt must hint"
+        );
+        let from = fn_body("pub(crate) async fn deliver_from(");
+        assert!(
+            from.contains("deliver_inner(batch, start_attempt, true, false, true)"),
+            "a resumed live delivery must hint"
+        );
+    }
+
+    /// P3 #4 — a `Degraded` receipt (here `appended:0`) after a 5xx is just as
+    /// ambiguous as a refusal: `unverified`, not retried, not dropped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_degraded_receipt_after_a_5xx_is_unverified() {
+        set_fast_retries("7");
+        let script = vec![
+            Step::Reply(503, "{}"),
+            ok(r#"{"outcome":"ok","tier_query_source":"service","appended":0}"#),
+        ];
+        let (base, hits) = scripted_relay(script).await;
+        let exec = 651_014;
+        let before_unverified = outcome_count("unverified");
+        let before_dropped = outcome_count("dropped");
+        let r = deliver(&batch_for(&base, exec, &[6_511_401])).await;
+        assert_eq!(r, DeliveryResult::Unverified);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome_count("unverified") - before_unverified, 1);
+        assert_eq!(outcome_count("dropped") - before_dropped, 0);
+        assert!(crate::handlers::ehdb_mirror_repair_sweep::is_hinted(exec));
+        clear_retry_env();
+    }
+
+    /// P3 #4 — the ambiguity check runs before the exhaustion check: with
+    /// `retries=1`, a 502 then a refusal on the LAST attempt is `unverified`,
+    /// not `dropped`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refusal_on_the_last_attempt_after_a_5xx_is_unverified_not_dropped() {
+        set_fast_retries("1");
+        let script = vec![Step::Reply(502, "{}"), ok(REFUSED_200)];
+        let (base, hits) = scripted_relay(script).await;
+        let before_unverified = outcome_count("unverified");
+        let before_dropped = outcome_count("dropped");
+        let r = deliver(&batch_for(&base, 651_015, &[6_511_501])).await;
+        assert_eq!(r, DeliveryResult::Unverified);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome_count("unverified") - before_unverified, 1);
+        assert_eq!(outcome_count("dropped") - before_dropped, 0);
+        clear_retry_env();
+    }
+
+    /// P3 #4 — 408 and 429 are retryable statuses the relay may have applied,
+    /// so they make the delivery ambiguous exactly like a 5xx.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_408_or_429_counts_as_ambiguous() {
+        set_fast_retries("7");
+        for (i, code) in [408u16, 429].into_iter().enumerate() {
+            let script = vec![Step::Reply(code, "{}"), ok(REFUSED_200)];
+            let (base, hits) = scripted_relay(script).await;
+            let before_unverified = outcome_count("unverified");
+            let before_dropped = outcome_count("dropped");
+            let exec = 651_016 + i as i64;
+            let r = deliver(&batch_for(&base, exec, &[6_511_601 + i as i64])).await;
+            assert_eq!(r, DeliveryResult::Unverified, "{code}");
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{code}");
+            assert_eq!(outcome_count("unverified") - before_unverified, 1, "{code}");
+            assert_eq!(outcome_count("dropped") - before_dropped, 0, "{code}");
+        }
+        clear_retry_env();
+    }
+
+    /// P3 #4 — a 2xx whose body cannot be read stays `Delivered` (the relay
+    /// decided success before writing it) and is not `unverified`. A deliberate
+    /// choice; see the comment on that branch in `deliver_inner`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_2xx_with_an_unreadable_body_stays_delivered() {
+        set_fast_retries("7");
+        let (base, hits) = scripted_relay(vec![Step::Truncated(200)]).await;
+        let before_mirrored = outcome_count("mirrored");
+        let before_unverified = outcome_count("unverified");
+        let before_dropped = outcome_count("dropped");
+        let r = deliver(&batch_for(&base, 651_018, &[6_511_801])).await;
+        assert_eq!(r, DeliveryResult::Delivered { attempts: 1 });
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome_count("mirrored") - before_mirrored, 1);
+        assert_eq!(outcome_count("unverified") - before_unverified, 0);
+        assert_eq!(outcome_count("dropped") - before_dropped, 0);
+        clear_retry_env();
+    }
+
+    /// P3 #6 — `append_refused` is per-request only on the tier-service path.
+    /// On the worker's pod-local path (`tier_query_source` `local` /
+    /// `downgraded_local`) `serve_state` is process-global, so it is ignored
+    /// and `appended` decides.
+    #[test]
+    fn classify_ack_trusts_append_refused_only_from_the_service_path() {
+        use AckVerdict::{Degraded, Delivered, Refused};
+        for (body, want) in [
+            // Service path (the worker's actual reply) and an absent/null field.
+            (REFUSED_200, Refused),
+            (
+                r#"{"outcome":"ok","appended":1,"serve_state":"append_refused"}"#,
+                Refused,
+            ),
+            (
+                r#"{"outcome":"ok","tier_query_source":null,"appended":1,"serve_state":"append_refused"}"#,
+                Refused,
+            ),
+            // Pod-local path: the label is the process's last decision.
+            (
+                r#"{"action":"ehdb.tier.append","outcome":"ok","tier_query_source":"local","appended":1,"serve_state":"append_refused"}"#,
+                Delivered,
+            ),
+            (
+                r#"{"action":"ehdb.tier.append","outcome":"ok","tier_query_source":"downgraded_local","appended":1,"serve_state":"append_refused"}"#,
+                Delivered,
+            ),
+            // ... but `appended` is still checked there.
+            (
+                r#"{"outcome":"ok","tier_query_source":"local","appended":0,"serve_state":"append_refused"}"#,
+                Degraded("short_count"),
+            ),
+            // An unknown or non-string source is not the service path either.
+            (
+                r#"{"outcome":"ok","tier_query_source":"misconfigured","appended":1,"serve_state":"append_refused"}"#,
+                Delivered,
+            ),
+            (
+                r#"{"outcome":"ok","tier_query_source":7,"appended":1,"serve_state":"append_refused"}"#,
+                Delivered,
+            ),
+        ] {
+            assert_eq!(classify_ack(body, 1), want, "{body:?}");
+        }
     }
 }

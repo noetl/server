@@ -40,6 +40,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::handlers::ehdb_tier_repair::{self, RepairOrigin};
 use crate::state::AppState;
 
 /// Arm the background repair sweep. Default **off**.
@@ -100,10 +101,15 @@ pub fn lookback_mins() -> i64 {
     env_u64(LOOKBACK_ENV, DEFAULT_LOOKBACK_MINS as u64) as i64
 }
 
-/// Record that an execution just lost a mirror batch.
+/// Record that an execution just lost (or may have lost) a mirror batch.
 ///
-/// Called from the mirror's terminal-drop path so the repair happens in seconds
-/// rather than waiting for the next scan to notice.
+/// Called from the mirror's live terminal-drop and `unverified` paths, from an
+/// operator-triggered repair's re-send that ends `unverified`, and
+/// (pre-existing) from a background re-send that ends `dropped`, so the repair
+/// happens in seconds rather than waiting for the next scan to notice. A
+/// re-send from a repair `sweep_once` itself invoked does not hint on
+/// `unverified` (noetl/server#651; see
+/// [`crate::handlers::ehdb_eventlog_mirror::UnverifiedHint`]).
 pub fn hint(execution_id: i64) {
     if let Ok(mut g) = HINTS.lock() {
         insert_hint(&mut g, execution_id);
@@ -208,9 +214,17 @@ pub async fn sweep_once(state: &AppState) -> (usize, usize) {
     let ids = candidates(state, limit).await;
     let mut repaired = 0usize;
     for id in &ids {
-        let (outcome, _report) =
-            crate::handlers::ehdb_tier_repair::repair_execution(state, *id).await;
+        // noetl/server#651 — `Sweep`: a re-send that ends `unverified` does not
+        // hint, so this repair cannot re-queue itself ahead of the scan (see
+        // the not-re-hinted note below; this repair's after-check decides).
+        let result = ehdb_tier_repair::repair_execution(state, *id, RepairOrigin::Sweep).await;
+        let outcome = result.outcome;
         crate::metrics::record_ehdb_mirror_repair(outcome);
+        // noetl/server#651 — the gap the pre-repair check found, before the
+        // repair touched it. Recorded HERE only, never by the operator
+        // endpoint, and `candidates` already de-duplicates hinted vs scanned
+        // ids within a pass, so each candidate is one observation per pass.
+        crate::metrics::record_ehdb_mirror_repair_gap_observation(result.missing_before);
         if outcome == "repaired" {
             repaired += 1;
         }
@@ -424,6 +438,81 @@ mod tests {
             "the sweep must never record parity outcomes — it would inflate the \
              counters it exists to repair (noetl/ai-meta#264)"
         );
+    }
+
+    /// noetl/server#651 — the sweep, and only the sweep, records the gap
+    /// counters, from the repairable `missing_before` the repair returns.
+    #[test]
+    fn the_sweep_records_the_gap_observation_and_the_endpoint_does_not() {
+        let code = code_only();
+        let start = code
+            .find("pub async fn sweep_once")
+            .expect("sweep_once moved — extraction broke");
+        let body = &code[start..];
+        let body = &body[..body.find("\n}\n").expect("sweep_once body ends")];
+        assert!(
+            body.contains("record_ehdb_mirror_repair_gap_observation(result.missing_before)"),
+            "sweep_once must record the pre-repair gap observation"
+        );
+
+        const REPAIR: &str = include_str!("ehdb_tier_repair.rs");
+        let repair_code = REPAIR
+            .split_once("\n#[cfg(test)]")
+            .map(|(above, _)| above)
+            .unwrap_or(REPAIR);
+        assert!(repair_code.len() > 2000, "repair slice too small");
+        assert!(
+            repair_code.contains("pub async fn repair_execution_endpoint"),
+            "the endpoint moved — the negative assertion below would be vacuous"
+        );
+        assert!(
+            !repair_code.contains("record_ehdb_mirror_repair_gap_observation")
+                && !repair_code.contains("ehdb_mirror_repair_gaps_detected_total")
+                && !repair_code.contains("ehdb_mirror_repair_missing_events_detected_total"),
+            "the repair/endpoint must not record the gap counters — an operator \
+             re-running a repair would inflate the sweep's observations"
+        );
+    }
+
+    /// The counting rule: nothing for a clean candidate, one gap and N events
+    /// for a candidate with N repairable missing events.
+    #[test]
+    fn gap_increments_follow_the_repairable_count() {
+        use crate::metrics::ehdb_mirror_repair_gap_increments as inc;
+        assert_eq!(inc(0), (0, 0), "no missing event, no observation");
+        assert_eq!(inc(1), (1, 1));
+        assert_eq!(inc(3), (1, 3), "one gap, three missing events");
+    }
+
+    /// Recording moves the counters by exactly the increments (deltas, since
+    /// the counters are process-global; only `sweep_once` records them and no
+    /// test drives it, so nothing races these reads).
+    #[test]
+    #[serial_test::serial]
+    fn recording_a_gap_observation_moves_both_counters() {
+        let gaps = || crate::metrics::ehdb_mirror_repair_gaps_detected_total().get();
+        let events = || crate::metrics::ehdb_mirror_repair_missing_events_detected_total().get();
+        let (g0, e0) = (gaps(), events());
+        crate::metrics::record_ehdb_mirror_repair_gap_observation(0);
+        assert_eq!((gaps() - g0, events() - e0), (0, 0));
+        crate::metrics::record_ehdb_mirror_repair_gap_observation(3);
+        assert_eq!((gaps() - g0, events() - e0), (1, 3));
+    }
+
+    /// Both counters render before the first pass.
+    #[test]
+    fn the_gap_counters_are_pinned() {
+        crate::metrics::pin_ehdb_mirror_repair_outcomes();
+        let text = crate::metrics::gather_text().expect("metrics render");
+        for name in [
+            "noetl_ehdb_mirror_repair_gaps_detected_total",
+            "noetl_ehdb_mirror_repair_missing_events_detected_total",
+        ] {
+            assert!(
+                text.lines().any(|l| l.starts_with(name)),
+                "{name} is not rendered before the first sweep pass"
+            );
+        }
     }
 
     /// Postgres is authoritative and is never written by the repair path.

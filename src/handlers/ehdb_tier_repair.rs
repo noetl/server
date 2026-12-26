@@ -128,16 +128,73 @@ pub async fn repair_execution_endpoint(
     State(state): State<AppState>,
     Path(execution_id): Path<i64>,
 ) -> impl IntoResponse {
-    let (_outcome, body) = repair_execution(&state, execution_id).await;
-    (StatusCode::OK, Json(body))
+    // ⚠ Records nothing. The gap counters (noetl/server#651) are the sweep's
+    // observations; an operator re-running a repair must not inflate them.
+    let result = repair_execution(&state, execution_id, RepairOrigin::Operator).await;
+    (StatusCode::OK, Json(result.body))
+}
+
+/// Who asked for a repair (noetl/server#651 review round 2).
+///
+/// Decides only whether a re-send that ends `unverified` (a negative 2xx
+/// receipt, which on a re-send may be the worker's dedupe reply) hints the
+/// repair sweep. Nothing else about the repair differs by origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairOrigin {
+    /// `POST /api/ehdb/repair/executions/{execution_id}`. Keeps the hint: the
+    /// operator may be repairing an execution outside the scan's lookback
+    /// window, and the hint is its follow-up.
+    Operator,
+    /// `sweep_once`. No hint: this repair's own after-check against Postgres
+    /// decides the pass, `sweep_once` deliberately does not re-hint a failed
+    /// repair, and a hint inserted after `candidates` drained the set would
+    /// re-queue the execution ahead of the scan on every later pass.
+    Sweep,
+}
+
+impl RepairOrigin {
+    /// The mirror's hint policy for this origin's re-send.
+    pub fn unverified_hint(self) -> crate::handlers::ehdb_eventlog_mirror::UnverifiedHint {
+        use crate::handlers::ehdb_eventlog_mirror::UnverifiedHint;
+        match self {
+            RepairOrigin::Operator => UnverifiedHint::Emit,
+            RepairOrigin::Sweep => UnverifiedHint::Suppress,
+        }
+    }
+}
+
+/// What one repair concluded.
+#[derive(Debug, Clone)]
+pub struct RepairResult {
+    /// The outcome label — the vocabulary of `noetl_ehdb_mirror_repair_total`.
+    pub outcome: &'static str,
+    /// The JSON report the endpoint returns.
+    pub body: serde_json::Value,
+    /// **Repairable** missing events the pre-repair check found: the
+    /// comparator's missing ids minus those already known to be unmirrorable
+    /// (oversize, noetl/ehdb#444). 0 when nothing was comparable, nothing was
+    /// missing, or everything missing was unmirrorable. Feeds the sweep's gap
+    /// counters (noetl/server#651); the endpoint ignores it.
+    pub missing_before: usize,
+}
+
+impl RepairResult {
+    fn new(outcome: &'static str, body: serde_json::Value, missing_before: usize) -> Self {
+        Self {
+            outcome,
+            body,
+            missing_before,
+        }
+    }
 }
 
 /// Repair one execution's tier coverage. **The one implementation**, shared by
 /// the endpoint and the background sweep (noetl/ai-meta#342).
 ///
-/// Returns `(outcome, report)`. The outcome string is the same vocabulary the
-/// endpoint reports, so the sweep's metrics and the endpoint's JSON cannot drift
-/// into describing different things.
+/// Returns a [`RepairResult`]: the outcome, the report, and the repairable
+/// `missing_before`. The outcome string is the same vocabulary the endpoint
+/// reports, so the sweep's metrics and the endpoint's JSON cannot drift into
+/// describing different things.
 ///
 /// ⚠ Extracted rather than duplicated. A second repair implementation would be a
 /// second thing to keep true, on the write path of a tier that serves reads.
@@ -194,14 +251,19 @@ async fn hydrate_rows(state: &AppState, execution_id: i64, rows: &mut [EventRow]
     changed
 }
 
+/// Repair one execution (see the shared-implementation note above
+/// `hydrate_rows`). `origin` ([`RepairOrigin`]) only decides whether a
+/// re-send that ends `unverified` hints the repair sweep: the operator endpoint
+/// passes [`RepairOrigin::Operator`], `sweep_once` [`RepairOrigin::Sweep`].
 pub async fn repair_execution(
     state: &AppState,
     execution_id: i64,
-) -> (&'static str, serde_json::Value) {
+    origin: RepairOrigin,
+) -> RepairResult {
     // Before. Inspect, never Record — see the module note on #264.
     let before = compare_execution(state, execution_id, ParityRecording::Inspect, None).await;
     let Some(report) = before.report.as_ref() else {
-        return (
+        return RepairResult::new(
             "not_comparable",
             json!({
                 "action": "ehdb.tier.repair",
@@ -209,6 +271,7 @@ pub async fn repair_execution(
                 "outcome": "not_comparable",
                 "detail": before.detail,
             }),
+            0,
         );
     };
 
@@ -219,8 +282,14 @@ pub async fn repair_execution(
     let (unmirrorable, missing) = split_unmirrorable(&report.missing_event_ids, |id| {
         crate::handlers::ehdb_eventlog_mirror::is_unmirrorable(id)
     });
+    // noetl/server#651 — the REPAIRABLE gap the pre-repair check found, for the
+    // sweep's gap counters: known-unmirrorable ids are excluded (they were
+    // counted when refused and would repeat every pass). Every return below
+    // reports this value; on the all-unmirrorable and already-complete returns
+    // `missing` is empty, so they contribute 0.
+    let repairable_missing_before = missing.len();
     if missing.is_empty() && !unmirrorable.is_empty() {
-        return (
+        return RepairResult::new(
             "unmirrorable",
             json!({
                 "action": "ehdb.tier.repair",
@@ -233,10 +302,11 @@ pub async fn repair_execution(
                 "detail": "every missing event was refused by the tier as over its request-frame \
                            cap; re-sending cannot succeed (noetl/ehdb#444)",
             }),
+            repairable_missing_before,
         );
     }
     if missing.is_empty() {
-        return (
+        return RepairResult::new(
             "already_complete",
             json!({
                 "action": "ehdb.tier.repair",
@@ -247,13 +317,15 @@ pub async fn repair_execution(
                 "authoritative_expected": report.authoritative_expected,
                 "ehdb_before": report.ehdb_count,
             }),
+            repairable_missing_before,
         );
     }
 
     let mut rows = match fetch_rows(state, execution_id, &missing).await {
         Ok(r) => r,
         Err(e) => {
-            return (
+            // The gap WAS observed before the read failed, so it is reported.
+            return RepairResult::new(
                 "authoritative_read_failed",
                 json!({
                     "action": "ehdb.tier.repair",
@@ -261,6 +333,7 @@ pub async fn repair_execution(
                     "outcome": "authoritative_read_failed",
                     "detail": e.to_string(),
                 }),
+                repairable_missing_before,
             );
         }
     };
@@ -293,8 +366,14 @@ pub async fn repair_execution(
     // (noetl/ehdb#444): a repair batch that retries must not hold every live
     // execution's mirror behind it, and the after-check below only means
     // something once delivery has actually happened. Same chokepoint, same
-    // payload as the live path — only the queueing differs.
-    crate::handlers::ehdb_eventlog_mirror::mirror_rows_background(state, &rows).await;
+    // payload as the live path — only the queueing differs. `origin` decides
+    // whether an `unverified` re-send hints the sweep (noetl/server#651).
+    crate::handlers::ehdb_eventlog_mirror::mirror_rows_background(
+        state,
+        &rows,
+        origin.unverified_hint(),
+    )
+    .await;
 
     // After. Inspect again, for the same reason.
     let after = compare_execution(state, execution_id, ParityRecording::Inspect, None).await;
@@ -315,7 +394,7 @@ pub async fn repair_execution(
         repair_outcome(missing_after)
     };
 
-    (
+    RepairResult::new(
         outcome,
         json!({
             "action": "ehdb.tier.repair",
@@ -337,6 +416,7 @@ pub async fn repair_execution(
             "unmirrorable": unmirrorable_after,
             "unmirrorable_count": unmirrorable_after.len(),
         }),
+        repairable_missing_before,
     )
 }
 
@@ -423,9 +503,79 @@ mod tests {
     #[test]
     fn it_mirrors_through_the_same_chokepoint_the_live_path_uses() {
         assert!(
-            src().contains("ehdb_eventlog_mirror::mirror_rows_background(state, &rows)"),
+            src().contains("ehdb_eventlog_mirror::mirror_rows_background("),
             "a second mirror implementation would be a second thing to keep true, \
              and a repaired record must be byte-identical to a first delivery"
+        );
+    }
+
+    /// noetl/server#651 round 2 — the repair hands its origin's hint policy to
+    /// the mirror, the operator endpoint is `Operator` (keeps the hint) and
+    /// only the sweep is `Sweep` (no self-hint).
+    #[test]
+    fn the_repair_origin_decides_the_unverified_hint() {
+        use crate::handlers::ehdb_eventlog_mirror::UnverifiedHint;
+        assert_eq!(
+            RepairOrigin::Operator.unverified_hint(),
+            UnverifiedHint::Emit
+        );
+        assert_eq!(
+            RepairOrigin::Sweep.unverified_hint(),
+            UnverifiedHint::Suppress
+        );
+
+        let code = src();
+        let start = code
+            .find("pub async fn repair_execution(")
+            .expect("repair_execution moved");
+        let body = &code[start..];
+        let body = &body[..body.find("\n}\n").expect("repair_execution body ends")];
+        assert!(
+            body.contains("origin: RepairOrigin,"),
+            "repair_execution must take the origin"
+        );
+        let m = body
+            .find("ehdb_eventlog_mirror::mirror_rows_background(")
+            .expect("the repair no longer re-mirrors");
+        let call = &body[m..m + body[m..].find(".await").expect("the re-mirror is awaited")];
+        assert!(
+            call.contains("origin.unverified_hint()"),
+            "the re-mirror must use the origin's hint policy, not a fixed one"
+        );
+
+        let ep = code
+            .find("pub async fn repair_execution_endpoint")
+            .expect("endpoint moved");
+        let ep_body = &code[ep..];
+        let ep_body = &ep_body[..ep_body.find("\n}\n").expect("endpoint body ends")];
+        assert!(
+            ep_body.contains("repair_execution(&state, execution_id, RepairOrigin::Operator)"),
+            "the operator endpoint must keep the unverified hint (RepairOrigin::Operator)"
+        );
+        assert!(
+            !ep_body.contains("RepairOrigin::Sweep"),
+            "the operator endpoint must not suppress the hint"
+        );
+
+        const SWEEP: &str = include_str!("ehdb_mirror_repair_sweep.rs");
+        // Cut at the test MODULE: this file also has #[cfg(test)] items above
+        // sweep_once (e.g. clear_hints), so the first #[cfg(test)] is too early.
+        let sweep = SWEEP
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .map(|(above, _)| above)
+            .unwrap_or(SWEEP);
+        let start = sweep
+            .find("pub async fn sweep_once")
+            .expect("sweep_once moved");
+        let sweep_body = &sweep[start..];
+        let sweep_body = &sweep_body[..sweep_body.find("\n}\n").expect("sweep_once body ends")];
+        assert!(
+            sweep_body.contains("repair_execution(state, *id, RepairOrigin::Sweep)"),
+            "sweep_once must not re-hint its own repairs (RepairOrigin::Sweep)"
+        );
+        assert!(
+            !sweep_body.contains("RepairOrigin::Operator"),
+            "sweep_once must not use the operator's hint policy"
         );
     }
 
@@ -457,6 +607,57 @@ mod tests {
         assert!(
             !code.contains("ehdb_eventlog_mirror_queue::"),
             "the repair must not submit to the live queue"
+        );
+    }
+
+    /// noetl/server#651 — `missing_before` on the result is the REPAIRABLE
+    /// count: known-unmirrorable ids are excluded, so an all-unmirrorable
+    /// execution contributes no gap observation.
+    #[test]
+    fn the_repairable_count_excludes_unmirrorable_ids() {
+        use crate::metrics::ehdb_mirror_repair_gap_increments as inc;
+        let (_, m) = split_unmirrorable(&[5, 6, 7], |id| id == 6);
+        assert_eq!(inc(m.len()), (1, 2), "two repairable of three missing");
+        let (u, m) = split_unmirrorable(&[6, 8], |_| true);
+        assert_eq!(u.len(), 2);
+        assert_eq!(inc(m.len()), (0, 0), "all-unmirrorable adds nothing");
+        let (_, m) = split_unmirrorable(&[], |_| false);
+        assert_eq!(inc(m.len()), (0, 0));
+    }
+
+    /// Every return reports the same repairable count (or 0 before it exists),
+    /// so the sweep cannot read a different `missing_before` depending on
+    /// which return it took.
+    #[test]
+    fn every_return_reports_the_repairable_count() {
+        let code = src();
+        let start = code
+            .find("pub async fn repair_execution(")
+            .expect("repair_execution moved");
+        let body = &code[start..];
+        let body = &body[..body.find("\n}\n").expect("repair_execution body ends")];
+        assert!(body.contains("let repairable_missing_before = missing.len();"));
+        let constructed = body.matches("RepairResult::new(").count();
+        assert_eq!(
+            constructed, 5,
+            "expected the five returns of repair_execution"
+        );
+        // One return (not_comparable) precedes the comparison and reports 0;
+        // the other four report the repairable count.
+        assert_eq!(
+            body.matches("repairable_missing_before,").count(),
+            4,
+            "a return after the split does not report the repairable count"
+        );
+        // The endpoint ignores it.
+        let ep = code
+            .find("pub async fn repair_execution_endpoint")
+            .expect("endpoint moved");
+        let ep_body = &code[ep..];
+        let ep_body = &ep_body[..ep_body.find("\n}\n").expect("endpoint body ends")];
+        assert!(
+            !ep_body.contains("record_"),
+            "the operator endpoint must record no metrics"
         );
     }
 
@@ -532,7 +733,7 @@ mod tests {
                  will hide a content gap that repair cannot clear",
             );
         let m = code
-            .find("mirror_rows_background(state, &rows)")
+            .find("mirror_rows_background(")
             .expect("the repair no longer re-mirrors");
         assert!(
             h < m,
