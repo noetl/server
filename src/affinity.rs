@@ -503,11 +503,12 @@ mod tests {
 
     #[test]
     fn owns_partitions_with_shard_for() {
-        // Replica index 1 of 3 owns exactly the executions shard_for maps to 1.
-        let a = affinity(true, Some("http://peer-{shard}:8082"), 1, 3);
+        // Replica index 1 of 4 owns exactly the executions shard_for maps to 1.
+        // (The count must divide PARTITION_COUNT; ShardConfig::new rejects 3.)
+        let a = affinity(true, Some("http://peer-{shard}:8082"), 1, 4);
         for eid in 0..500_i64 {
             let owns = a.owns(eid);
-            assert_eq!(owns, crate::sharding::shard_for(eid, 3) == 1);
+            assert_eq!(owns, crate::sharding::shard_for(eid, 4) == 1);
         }
     }
 

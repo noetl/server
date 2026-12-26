@@ -290,7 +290,9 @@ pub struct AppConfig {
     /// sharding is disabled — every replica owns every
     /// execution_id and `ShardConfig::owns` short-circuits to
     /// `true`.  Set cluster-wide; every replica MUST agree on
-    /// this value or routing diverges.  See
+    /// this value or routing diverges.  Must be a power of two up to
+    /// 4096 (a divisor of `sharding::PARTITION_COUNT`); startup panics
+    /// otherwise.  See
     /// [sharding-design](https://github.com/noetl/server/wiki/sharding-design)
     /// for the layout.
     #[serde(default)]
