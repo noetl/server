@@ -435,6 +435,45 @@ pub async fn events_dead_letter(
     Ok(Json(EventsDeadLetterResponse { outcomes, durable }))
 }
 
+/// Does this materialized event fire the relocated orchestrator trigger?
+///
+/// A command completion or failure, plus exactly one `step.exit`: the synthetic
+/// one `handlers::execute` writes for an empty `start` loop, which has no command
+/// to complete (noetl/server#668). Every other `step.exit` is either followed by
+/// its worker's `command.completed` or was emitted by a drive already running.
+pub(crate) fn is_project_drive_trigger(e: &svc::EventEnvelope) -> bool {
+    match e.event_type.as_deref() {
+        Some("command.completed") | Some("command.failed") => true,
+        Some("step.exit") => {
+            let meta = |key: &str| {
+                e.meta
+                    .as_ref()
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_str())
+            };
+            e.node_name.as_deref() == Some("start")
+                && e.status.as_deref() == Some("COMPLETED")
+                && meta("emitted_by") == Some("execute_handler")
+                && meta("reason") == Some("empty_loop")
+        }
+        _ => false,
+    }
+}
+
+/// The highest triggering `event_id` per execution in a materialized batch.
+fn project_drive_triggers(events: &[svc::EventEnvelope]) -> std::collections::HashMap<i64, i64> {
+    let mut triggers: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    for e in events {
+        if let (true, Some(eid)) = (is_project_drive_trigger(e), e.execution_id) {
+            triggers
+                .entry(eid)
+                .and_modify(|m| *m = (*m).max(e.event_id))
+                .or_insert(e.event_id);
+        }
+    }
+    triggers
+}
+
 /// `POST /api/internal/events/project`
 ///
 /// Batch-INSERT events into `noetl.event`.  Idempotent via
@@ -519,20 +558,7 @@ pub async fn events_project(
     // idempotent (the orch-cache reconcile folds any events it didn't see), so
     // a redelivered batch re-triggering is a forward no-op.
     if state.config.event_ingest_publish_only {
-        let mut triggers: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-        for e in &request.events {
-            let is_trigger = matches!(
-                e.event_type.as_deref(),
-                Some("command.completed") | Some("command.failed")
-            );
-            if let (true, Some(eid)) = (is_trigger, e.execution_id) {
-                triggers
-                    .entry(eid)
-                    .and_modify(|m| *m = (*m).max(e.event_id))
-                    .or_insert(e.event_id);
-            }
-        }
-        for (execution_id, trigger_event_id) in triggers {
+        for (execution_id, trigger_event_id) in project_drive_triggers(&request.events) {
             if let Err(e) = crate::handlers::events::trigger_orchestrator(
                 &state,
                 execution_id,
@@ -932,5 +958,92 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    fn envelope(event_id: i64, event_type: &str) -> svc::EventEnvelope {
+        svc::EventEnvelope {
+            event_id,
+            execution_id: Some(1),
+            event_type: Some(event_type.to_string()),
+            node_name: Some("start".to_string()),
+            status: Some("COMPLETED".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// The synthetic exit of an empty `start` loop (noetl/server#668).
+    fn empty_start_exit(event_id: i64) -> svc::EventEnvelope {
+        svc::EventEnvelope {
+            meta: Some(serde_json::json!({
+                "emitted_by": "execute_handler",
+                "reason": "empty_loop",
+            })),
+            ..envelope(event_id, "step.exit")
+        }
+    }
+
+    #[test]
+    fn project_drive_trigger_accepts_completions_and_the_empty_start_exit() {
+        assert!(is_project_drive_trigger(&envelope(1, "command.completed")));
+        assert!(is_project_drive_trigger(&envelope(1, "command.failed")));
+        assert!(is_project_drive_trigger(&empty_start_exit(1)));
+    }
+
+    #[test]
+    fn project_drive_trigger_rejects_every_other_step_exit() {
+        for (case, meta) in [
+            ("unmarked", serde_json::Value::Null),
+            ("worker", serde_json::json!({"command_id": "1:start:2"})),
+            (
+                "orchestrator",
+                serde_json::json!({"emitted_by": "orchestrator", "reason": "empty_loop"}),
+            ),
+            (
+                "no reason",
+                serde_json::json!({"emitted_by": "execute_handler"}),
+            ),
+        ] {
+            let mut e = empty_start_exit(1);
+            e.meta = Some(meta);
+            assert!(!is_project_drive_trigger(&e), "{case} exit");
+        }
+
+        let mut no_meta = empty_start_exit(1);
+        no_meta.meta = None;
+        assert!(!is_project_drive_trigger(&no_meta));
+
+        let mut other_step = empty_start_exit(1);
+        other_step.node_name = Some("looped".to_string());
+        assert!(!is_project_drive_trigger(&other_step));
+
+        let mut not_completed = empty_start_exit(1);
+        not_completed.status = Some("FAILED".to_string());
+        assert!(!is_project_drive_trigger(&not_completed));
+
+        // The marker does not promote another event type.
+        let mut enter = empty_start_exit(1);
+        enter.event_type = Some("step.enter".to_string());
+        assert!(!is_project_drive_trigger(&enter));
+    }
+
+    #[test]
+    fn project_drive_triggers_keep_the_highest_id_per_execution() {
+        let mut other_execution = empty_start_exit(20);
+        other_execution.execution_id = Some(2);
+        let mut no_execution = empty_start_exit(50);
+        no_execution.execution_id = None;
+
+        let triggers = project_drive_triggers(&[
+            envelope(30, "command.completed"),
+            envelope(10, "command.failed"),
+            // Higher, but not a trigger.
+            envelope(40, "step.exit"),
+            other_execution,
+            no_execution,
+        ]);
+        assert_eq!(
+            triggers,
+            std::collections::HashMap::from([(1, 30), (2, 20)])
+        );
     }
 }

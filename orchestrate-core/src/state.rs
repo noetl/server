@@ -1809,6 +1809,34 @@ mod tests {
         assert!(!state.is_step_completed("looped"));
     }
 
+    /// noetl/server#668: the pair the execute handler writes for an empty `start`
+    /// loop. The exit carries no `command_id`, and its result is only the
+    /// `{status}` envelope; the step must still complete with an empty list.
+    #[test]
+    fn test_empty_start_loop_enter_exit_completes_with_empty_result() {
+        let mut state = WorkflowState::new(1, 1);
+
+        let mut enter = make_event("step.enter", Some("start"));
+        enter.event_id = 11;
+        enter.result = Some(serde_json::json!({
+            "status": "ENTERED",
+            "context": { "iterations_expected": 0, "iterator_var": "item" },
+        }));
+        state.apply_event(&enter);
+        assert!(!state.is_step_completed("start"));
+
+        let mut exit = make_event("step.exit", Some("start"));
+        exit.event_id = 12;
+        exit.result = Some(serde_json::json!({"status": "COMPLETED"}));
+        state.apply_event(&exit);
+
+        let info = state.steps.get("start").unwrap();
+        assert_eq!(info.state, StepState::Completed);
+        assert_eq!(info.iterations_expected, Some(0));
+        assert_eq!(info.result, Some(serde_json::json!([])));
+        assert_eq!(info.completed_event_id, Some(12));
+    }
+
     #[test]
     fn test_plain_step_unaffected_by_iterator_logic() {
         // A plain step (no iterations_expected) continues to
