@@ -411,57 +411,9 @@ pub(crate) async fn execute_one(
     // Generate execution_id via the application-side snowflake
     // generator (Phase F R1.5 of noetl/ai-meta#49).  ID is
     // available before any I/O so spans + metrics can use it
-    // immediately, retries stay idempotent, and the opt-in dedup
-    // window (below) can reserve it before any expensive work.
+    // immediately, retries stay idempotent, and planning and the
+    // opt-in dedup window (below) can use it before the first write.
     let execution_id = state.snowflake.generate()?;
-
-    // Opt-in exactly-once dedup window (noetl/ai-meta#90 Phase 7, RFC §10
-    // OQ1).  Checked *before* catalog resolution + parse so a duplicate is
-    // cheap — it never touches the catalog, never emits an event, never fans
-    // out a command.  Scope is the subscription (parent_execution_id); the
-    // claim is race-safe (INSERT … ON CONFLICT) so two replicas can't both
-    // create an execution for the same key.
-    if let Some(dedup) = request.dedup.as_ref() {
-        let scope = request.parent_execution_id.unwrap_or(0);
-        use crate::db::queries::subscription_dedup::{claim, DedupOutcome};
-        match claim(
-            state.pools.cluster(),
-            scope,
-            &dedup.key,
-            dedup.window_secs,
-            execution_id,
-        )
-        .await?
-        {
-            DedupOutcome::Duplicate {
-                existing_execution_id,
-            } => {
-                emit_deduplicated_event(
-                    state,
-                    scope,
-                    &dedup.key,
-                    existing_execution_id,
-                    execution_id,
-                )
-                .await;
-                crate::metrics::record_execute_outcome(entry, "duplicate");
-                info!(
-                    subscription_id = scope,
-                    existing_execution_id,
-                    suppressed_execution_id = execution_id,
-                    dedup_key = %dedup.key,
-                    "dedup window collapsed a duplicate delivery to the existing execution"
-                );
-                return Ok(ExecuteOutcome {
-                    execution_id: existing_execution_id,
-                    status: "duplicate",
-                    commands_generated: 0,
-                    remote: None,
-                });
-            }
-            DedupOutcome::Fresh => { /* reserved execution_id; proceed */ }
-        }
-    }
 
     // Resolve catalog entry — ONE read, carrying every column the rest of this
     // function needs (noetl/ai-meta#319 P2).
@@ -547,6 +499,56 @@ pub(crate) async fn execute_one(
         state.config.atomic_item_context,
         state.config.template_options,
     )?;
+
+    // Opt-in exactly-once dedup window (noetl/ai-meta#90 Phase 7, RFC §10
+    // OQ1).  Claimed only once the request is known to be startable: a claim
+    // taken before a 404/422 would answer the retry "duplicate" of an execution
+    // that never existed (noetl/server#667).  A duplicate therefore pays for
+    // the catalog read and the planning, but it still writes no pin or
+    // `playbook_started` and fans out no command.  Scope is the subscription
+    // (parent_execution_id); the claim is race-safe (INSERT … ON CONFLICT) so
+    // two replicas can't both create an execution for the same key.
+    if let Some(dedup) = request.dedup.as_ref() {
+        let scope = request.parent_execution_id.unwrap_or(0);
+        use crate::db::queries::subscription_dedup::{claim, DedupOutcome};
+        match claim(
+            state.pools.cluster(),
+            scope,
+            &dedup.key,
+            dedup.window_secs,
+            execution_id,
+        )
+        .await?
+        {
+            DedupOutcome::Duplicate {
+                existing_execution_id,
+            } => {
+                emit_deduplicated_event(
+                    state,
+                    scope,
+                    &dedup.key,
+                    existing_execution_id,
+                    execution_id,
+                )
+                .await;
+                crate::metrics::record_execute_outcome(entry, "duplicate");
+                info!(
+                    subscription_id = scope,
+                    existing_execution_id,
+                    suppressed_execution_id = execution_id,
+                    dedup_key = %dedup.key,
+                    "dedup window collapsed a duplicate delivery to the existing execution"
+                );
+                return Ok(ExecuteOutcome {
+                    execution_id: existing_execution_id,
+                    status: "duplicate",
+                    commands_generated: 0,
+                    remote: None,
+                });
+            }
+            DedupOutcome::Fresh => { /* reserved execution_id; proceed */ }
+        }
+    }
 
     // Execution pin (noetl/ai-meta#548), written BEFORE the first event so a
     // child — which can only be dispatched after `playbook_started` — always
@@ -1910,7 +1912,7 @@ struct InitialDispatch {
     drive_from_event_id: Option<i64>,
 }
 
-/// What starting the `start` step takes, fully rendered by
+/// What starting the `start` step takes, validated by
 /// [`plan_initial_dispatch`] and written by [`dispatch_initial_plan`].
 #[derive(Debug)]
 enum InitialPlan {
@@ -1920,19 +1922,71 @@ enum InitialPlan {
     },
     /// A `sequential` / `parallel` loop over `[]`: no command.
     EmptyLoop { iterator: String },
-    /// A `sequential` / `parallel` loop over `total` items. `commands` holds
-    /// what is dispatched now: every item (parallel) or only the first.
-    Loop {
-        iterator: String,
-        total: usize,
-        is_parallel: bool,
-        commands: Vec<crate::engine::commands::Command>,
-    },
+    /// A `sequential` / `parallel` loop over at least one item.
+    Loop(StartLoop),
     /// A `mode: cursor` loop: the frame-0 claim (noetl/server#667).
     Cursor {
         claim: crate::engine::commands::Command,
         limits: CursorFrameLimits,
     },
+}
+
+/// A non-empty `sequential` / `parallel` loop on `start`.
+///
+/// Holds what its commands are built from, never the commands: each one carries
+/// a full copy of the context, `loop.in` array included, so keeping all of a
+/// parallel loop's commands takes O(items²) memory. Build one, use it, drop it.
+#[derive(Debug)]
+struct StartLoop {
+    iterator: String,
+    items: Vec<serde_json::Value>,
+    is_parallel: bool,
+    context: HashMap<String, serde_json::Value>,
+}
+
+impl StartLoop {
+    /// How many iterations are dispatched now: every item (parallel) or only
+    /// the first (#76).
+    fn dispatch_count(&self) -> usize {
+        if self.is_parallel {
+            self.items.len()
+        } else {
+            1
+        }
+    }
+
+    /// Build the command of iteration `index`. The planner validates with this
+    /// and the dispatcher sends what it returns, so the two cannot disagree.
+    ///
+    /// `parent_event_id` is 0; see [`plan_initial_dispatch`].
+    fn build_command(
+        &self,
+        command_builder: &crate::engine::commands::CommandBuilder,
+        execution_id: i64,
+        catalog_id: i64,
+        start_step: &crate::playbook::types::Step,
+        index: usize,
+    ) -> AppResult<crate::engine::commands::Command> {
+        let iter_meta = crate::engine::commands::IteratorMetadata {
+            parent_execution_id: execution_id,
+            iterator_step: start_step.step.clone(),
+            item_var: self.iterator.clone(),
+            item: self.items[index].clone(),
+            index,
+            total: self.items.len(),
+        };
+        command_builder
+            .build_iteration_command(
+                0,
+                execution_id,
+                catalog_id,
+                0,
+                start_step,
+                &self.context,
+                iter_meta,
+            )
+            .map_err(initial_plan_error)
+    }
 }
 
 /// The frame limits of a cursor loop, resolved at entry.
@@ -2159,8 +2213,9 @@ fn build_empty_start_loop_events(
     ]
 }
 
-/// Decide and render everything the `start` step dispatches, without writing
-/// anything: no database, no events, no publish, no id generation.
+/// Decide what the `start` step dispatches and check that all of it renders,
+/// without writing anything: no database, no events, no publish, no id
+/// generation.
 ///
 /// Runs before the execution's first write, so every error here is a clean
 /// refusal ([`initial_plan_error`]) rather than an execution stuck RUNNING
@@ -2251,38 +2306,24 @@ fn plan_initial_dispatch(
             });
         }
 
-        let total = items.len();
         let is_parallel = loop_cfg.mode() == LoopMode::Parallel;
-        let dispatch_count = if is_parallel { total } else { 1 };
-        let mut commands = Vec::with_capacity(dispatch_count);
-        for (index, item) in items.into_iter().take(dispatch_count).enumerate() {
-            let iter_meta = crate::engine::commands::IteratorMetadata {
-                parent_execution_id: execution_id,
-                iterator_step: start_step.step.clone(),
-                item_var: loop_cfg.iterator.clone(),
-                item,
-                index,
-                total,
-            };
-            let command = command_builder
-                .build_iteration_command(
-                    0,
-                    execution_id,
-                    catalog_id,
-                    0,
-                    start_step,
-                    &context,
-                    iter_meta,
-                )
-                .map_err(initial_plan_error)?;
-            commands.push(command);
-        }
-        return Ok(InitialPlan::Loop {
+        let start_loop = StartLoop {
             iterator: loop_cfg.iterator.clone(),
-            total,
+            items,
             is_parallel,
-            commands,
-        });
+            context,
+        };
+        // Render every command about to be dispatched, keeping none of them.
+        for index in 0..start_loop.dispatch_count() {
+            start_loop.build_command(
+                &command_builder,
+                execution_id,
+                catalog_id,
+                start_step,
+                index,
+            )?;
+        }
+        return Ok(InitialPlan::Loop(start_loop));
     }
 
     let command = command_builder
@@ -2304,7 +2345,7 @@ async fn dispatch_initial_plan(
 ) -> AppResult<InitialDispatch> {
     let start_step = find_start_step(playbook)?;
 
-    let (commands, commands_generated) = match plan {
+    let commands_generated = match plan {
         InitialPlan::Single { command } => {
             // RFC #115 Phase 5 observability: classify how the start command was
             // sized (the narrowing itself happens inside build_command).  Zero
@@ -2317,7 +2358,20 @@ async fn dispatch_initial_plan(
                     "full_fallback"
                 });
             }
-            (vec![command], 1)
+            let cmd_render_ctx = command.context.clone().unwrap_or_default();
+            persist_engine_command(
+                state,
+                execution_id,
+                catalog_id,
+                started_event_id,
+                start_step,
+                &command,
+                &cmd_render_ctx,
+                playbook,
+                routing,
+            )
+            .await?;
+            1
         }
         InitialPlan::EmptyLoop { iterator } => {
             // noetl/server#668: enter and exit the step in ONE `emit_events`
@@ -2349,12 +2403,10 @@ async fn dispatch_initial_plan(
                 drive_from_event_id: Some(exit_event_id),
             });
         }
-        InitialPlan::Loop {
-            iterator,
-            total,
-            is_parallel,
-            commands,
-        } => {
+        InitialPlan::Loop(start_loop) => {
+            let total = start_loop.items.len();
+            let iterator = &start_loop.iterator;
+            let is_parallel = start_loop.is_parallel;
             info!(
                 execution_id,
                 total,
@@ -2393,7 +2445,38 @@ async fn dispatch_initial_plan(
             .with_parent_event_id(started_event_id);
             crate::handlers::event_write::emit_event(state, state.pools.pool_for(execution_id), ev)
                 .await?;
-            (commands, total as i32)
+
+            // One command in memory at a time; see [`StartLoop`].
+            let command_builder = crate::engine::commands::CommandBuilder::with_options(
+                state.config.atomic_item_context,
+                state.config.template_options,
+            );
+            for index in 0..start_loop.dispatch_count() {
+                let command = start_loop.build_command(
+                    &command_builder,
+                    execution_id,
+                    catalog_id,
+                    start_step,
+                    index,
+                )?;
+                // The command's own context, which carries the iter vars:
+                // without them, pipeline `input:`/`command:` templates
+                // referencing `{{ iter.<var> }}` fail with "undefined value".
+                let cmd_render_ctx = command.context.clone().unwrap_or_default();
+                persist_engine_command(
+                    state,
+                    execution_id,
+                    catalog_id,
+                    started_event_id,
+                    start_step,
+                    &command,
+                    &cmd_render_ctx,
+                    playbook,
+                    routing,
+                )
+                .await?;
+            }
+            total as i32
         }
         InitialPlan::Cursor { claim, limits } => {
             // noetl/server#667: one batch, so the claim is never there without
@@ -2429,28 +2512,6 @@ async fn dispatch_initial_plan(
             });
         }
     };
-
-    // Persist + publish via the shared helper so the same wire-format
-    // logic feeds both the /api/execute path (this function) and the
-    // orchestrator-triggered transitions in events.rs::trigger_orchestrator.
-    for command in &commands {
-        // The command's own context, which for an iteration carries the iter
-        // vars: without them, pipeline `input:`/`command:` templates
-        // referencing `{{ iter.<var> }}` fail with "undefined value".
-        let cmd_render_ctx = command.context.clone().unwrap_or_default();
-        persist_engine_command(
-            state,
-            execution_id,
-            catalog_id,
-            started_event_id,
-            start_step,
-            command,
-            &cmd_render_ctx,
-            playbook,
-            routing,
-        )
-        .await?;
-    }
 
     Ok(InitialDispatch {
         commands_generated,
@@ -2867,14 +2928,26 @@ mod tests {
         )
     }
 
-    /// The commands a start step without a cursor dispatches.
+    /// The commands a start step without a cursor dispatches, built from the
+    /// plan as the dispatcher builds them.
     fn planned_commands(
         start: Step,
         workload: serde_json::Value,
     ) -> AppResult<Vec<crate::engine::commands::Command>> {
-        match plan(start, workload)? {
+        let command_builder = crate::engine::commands::CommandBuilder::new();
+        match plan(start.clone(), workload)? {
             InitialPlan::Single { command } => Ok(vec![command]),
-            InitialPlan::Loop { commands, .. } => Ok(commands),
+            InitialPlan::Loop(start_loop) => (0..start_loop.dispatch_count())
+                .map(|index| {
+                    start_loop.build_command(
+                        &command_builder,
+                        PLAN_EXECUTION_ID,
+                        PLAN_CATALOG_ID,
+                        &start,
+                        index,
+                    )
+                })
+                .collect(),
             other => panic!("expected item commands, got {other:?}"),
         }
     }
@@ -2908,6 +2981,32 @@ mod tests {
                 "index must match enumeration order"
             );
             assert_eq!(iter.total, 3, "total must be the collection length");
+            assert_eq!(iter.item, serde_json::json!(expected_idx + 1));
+        }
+    }
+
+    /// The planner keeps no rendered command, but it must still have rendered
+    /// each one it lets through: a parallel loop is refused for any bad item. A
+    /// sequential one dispatches, and so checks, only the first.
+    #[test]
+    fn plan_renders_every_iteration_it_dispatches() {
+        let plan_with = |mode: LoopMode, items: serde_json::Value| {
+            let mut step = make_python_step("start", Some(start_loop("{{ items }}", Some(mode))));
+            if let ToolDefinition::Single(spec) = &mut step.tool {
+                spec.code = Some("{{ item | int }}".to_string());
+            }
+            plan(step, serde_json::json!({ "items": items }))
+        };
+        let last_is_bad = serde_json::json!([1, 2, "x"]);
+        let first_is_bad = serde_json::json!(["x", 1]);
+
+        assert!(plan_with(LoopMode::Sequential, last_is_bad.clone()).is_ok());
+        for refused in [
+            plan_with(LoopMode::Parallel, last_is_bad),
+            plan_with(LoopMode::Sequential, first_is_bad),
+        ] {
+            let msg = validation_message(refused);
+            assert!(msg.starts_with("Template render error"), "{msg}");
         }
     }
 
@@ -2917,18 +3016,11 @@ mod tests {
     fn plan_dispatches_only_the_first_item_of_a_sequential_loop() {
         for mode in [None, Some(LoopMode::Sequential)] {
             let step = make_python_step("start", Some(start_loop("{{ items }}", mode)));
-            match plan(step, serde_json::json!({"items": [1, 2, 3]})).unwrap() {
-                InitialPlan::Loop {
-                    total,
-                    is_parallel,
-                    commands,
-                    ..
-                } => {
-                    assert_eq!((total, is_parallel, commands.len()), (3, false, 1));
-                    assert_eq!(commands[0].iterator.as_ref().unwrap().total, 3);
-                }
-                other => panic!("expected Loop, got {other:?}"),
-            }
+            let workload = serde_json::json!({"items": [1, 2, 3]});
+            let commands = planned_commands(step, workload).unwrap();
+            assert_eq!(commands.len(), 1);
+            let iter = commands[0].iterator.as_ref().unwrap();
+            assert_eq!((iter.index, iter.total), (0, 3));
         }
     }
 

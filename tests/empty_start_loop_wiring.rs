@@ -65,7 +65,7 @@ fn the_empty_loop_is_written_in_one_batch_before_the_mode_split() {
 
     let body = function(EXECUTE, "async fn dispatch_initial_plan(");
     let arm = position(&body, "InitialPlan::EmptyLoop {");
-    let next_arm = position(&body, "InitialPlan::Loop {");
+    let next_arm = position(&body, "InitialPlan::Loop(");
     let branch = &body[arm..next_arm];
     assert!(branch.contains("build_empty_start_loop_events("));
     assert_eq!(

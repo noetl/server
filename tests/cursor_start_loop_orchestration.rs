@@ -75,7 +75,8 @@ impl Execution {
         );
 
         let state = WorkflowState::from_events(&exec.events).unwrap();
-        let context: HashMap<String, Value> = serde_json::from_value(state.build_context()).unwrap();
+        let context: HashMap<String, Value> =
+            serde_json::from_value(state.build_context()).unwrap();
         let start = exec.playbook.get_step("start").unwrap();
         let cursor = start.r#loop.as_ref().unwrap().cursor.as_ref().unwrap();
         let claim = CommandBuilder::new()
@@ -348,6 +349,55 @@ fn the_start_step_is_planned_before_anything_is_written() {
         "a start step that cannot be planned must be refused before the pin and \
          `playbook_started` exist, or it leaves an execution RUNNING forever"
     );
+}
+
+/// A claimed key answers the retry with "duplicate", so a request refused with
+/// a 4xx must not have claimed it: there is no execution to point at.
+#[test]
+fn a_refused_request_leaves_its_dedup_key_unclaimed() {
+    let body = function("pub(crate) async fn execute_one(");
+    assert_eq!(body.matches("claim(").count(), 1);
+    let claim = position(&body, "claim(");
+    for refusal in [
+        "resolve_catalog(",
+        "parse_playbook(",
+        "plan_initial_dispatch(",
+    ] {
+        let call = position(&body, refusal);
+        assert!(call < claim, "`{refusal}` can refuse after the claim");
+        let statement = &body[call..];
+        let statement = &statement[..position(statement, ";")];
+        assert!(
+            statement.ends_with('?'),
+            "`{refusal}` must return its error before the claim"
+        );
+    }
+    let pin = position(&body, "insert_pin(");
+    let started = position(&body, "emit_playbook_started_event(");
+    assert!(
+        claim < pin && claim < started,
+        "a duplicate must be collapsed before it writes a pin or an event"
+    );
+}
+
+/// Every command holds a copy of the whole `loop.in` array, so a parallel loop
+/// must never have more than one in memory.
+#[test]
+fn start_loop_commands_are_built_and_persisted_one_at_a_time() {
+    let body = function("async fn dispatch_initial_plan(");
+    let arm = &body[position(&body, "InitialPlan::Loop(")..];
+    let arm = &arm[..position(arm, "InitialPlan::Cursor {")];
+    let each = position(arm, "for index in 0..start_loop.dispatch_count()");
+    let build = position(arm, "start_loop.build_command(");
+    let persist = position(arm, "persist_engine_command(");
+    assert!(each < build && build < persist);
+
+    let planner = function("\nfn plan_initial_dispatch(");
+    for code in [planner.as_str(), arm] {
+        for keeps in ["Vec<", "Vec::", "vec![", ".push("] {
+            assert!(!code.contains(keeps), "commands kept with `{keeps}`");
+        }
+    }
 }
 
 #[test]
