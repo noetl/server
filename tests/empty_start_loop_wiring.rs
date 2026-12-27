@@ -57,12 +57,16 @@ fn the_direct_write_trigger_is_guarded_and_follows_the_registration() {
 
 #[test]
 fn the_empty_loop_is_written_in_one_batch_before_the_mode_split() {
-    let body = function(EXECUTE, "async fn generate_initial_commands(");
-    let empty = position(&body, "if total == 0 {");
-    let mode = position(&body, "let is_parallel = loop_cfg");
+    let plan = function(EXECUTE, "fn plan_initial_dispatch(");
+    let empty = position(&plan, "if items.is_empty() {");
+    let mode = position(&plan, "let is_parallel = loop_cfg");
     assert!(empty < mode, "both loop modes must take the empty branch");
+    assert!(plan[empty..mode].contains("InitialPlan::EmptyLoop {"));
 
-    let branch = &body[empty..mode];
+    let body = function(EXECUTE, "async fn dispatch_initial_plan(");
+    let arm = position(&body, "InitialPlan::EmptyLoop {");
+    let next_arm = position(&body, "InitialPlan::Loop(");
+    let branch = &body[arm..next_arm];
     assert!(branch.contains("build_empty_start_loop_events("));
     assert_eq!(
         branch.matches("event_write::emit_event").count(),

@@ -411,16 +411,103 @@ pub(crate) async fn execute_one(
     // Generate execution_id via the application-side snowflake
     // generator (Phase F R1.5 of noetl/ai-meta#49).  ID is
     // available before any I/O so spans + metrics can use it
-    // immediately, retries stay idempotent, and the opt-in dedup
-    // window (below) can reserve it before any expensive work.
+    // immediately, retries stay idempotent, and planning and the
+    // opt-in dedup window (below) can use it before the first write.
     let execution_id = state.snowflake.generate()?;
 
+    // Resolve catalog entry — ONE read, carrying every column the rest of this
+    // function needs (noetl/ai-meta#319 P2).
+    let catalog = resolve_catalog(state, &request).await?;
+    let catalog_id = catalog.catalog_id;
+    let path = catalog.path.clone();
+
+    info!(
+        "Starting execution for path={}, catalog_id={}",
+        path, catalog_id
+    );
+
+    // Seed the publish-gate's system-path memo from the path we just read, so
+    // `should_publish` does not spend a THIRD read of this same row deciding
+    // whether `system/` owns it.
+    //
+    // ⚠ Seeded with the CATALOG's path, not the request's spelling. The two can
+    // differ (case, a redirected alias), and it is the catalog's that identifies
+    // the row — memoising the request's would let a request spell its way past
+    // the system-pool gate. `resolve_catalog` returns the `path` COLUMN, which is
+    // the same value `is_system_execution`'s own query would have returned.
+    crate::handlers::event_write::memoize_system_path(catalog_id, &path);
+
+    // Get playbook from the row already in hand — no second query.
+    let playbook_yaml = playbook_yaml_from(&catalog)?;
+
+    // Parse playbook
+    let playbook = crate::playbook::parser::parse_playbook(&playbook_yaml)?;
+
+    // Build the effective workload by merging playbook YAML
+    // `workload:` defaults with the request's `payload:` overrides.
+    // The orchestrator persists this as the `workload` key on the
+    // `playbook_started` event; ExecutionState::handle_event reads
+    // it back on every subsequent orchestrator pass so downstream
+    // steps see the same workload the start step did.
+    //
+    // Without this merge, the playbook YAML's `workload:` defaults
+    // never reached anything past the start step: the playbook_started
+    // event captured only the request payload — so when state.workload
+    // is hydrated from that event, downstream steps' build_context
+    // returned an empty `{}` and Jinja templates referencing
+    // workload fields rendered to None.  See noetl/ai-meta#56.
+    // `plan_initial_dispatch` renders the start step from this same map.
+    let mut merged_workload = serde_json::Map::new();
+    if let Some(serde_json::Value::Object(map)) = &playbook.workload {
+        for (k, v) in map {
+            merged_workload.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &request.payload {
+        merged_workload.insert(k.clone(), v.clone());
+    }
+    let workload = serde_json::Value::Object(merged_workload);
+
+    // Resolve the per-execution routing once (noetl/ai-meta#90 Phase 2).
+    // A `trace` not supplied explicitly is inherited from the parent
+    // execution when this is a child run, so a W3C trace propagates down
+    // the whole playbook nesting (RFC §7.4) bounded by that nesting.
+    let trace = match (&request.trace, request.parent_execution_id) {
+        (Some(t), _) if !t.is_null() => Some(t.clone()),
+        (_, Some(parent)) => inherit_parent_trace(state, parent).await,
+        _ => None,
+    };
+    let routing = CommandRouting {
+        pool: request
+            .execution_pool
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| route_pool_for_path(&state.config.pool_routes, &path)),
+        trace,
+    };
+
+    // Plan the start step before anything about this execution is written
+    // (noetl/server#667). Whatever is wrong with it (no `start`, a bad
+    // `loop.in`, a template that does not render) is a 422 here; found after
+    // `playbook_started`, it would leave an execution RUNNING with no command.
+    let initial_plan = plan_initial_dispatch(
+        execution_id,
+        catalog_id,
+        &path,
+        &playbook,
+        &workload,
+        state.config.atomic_item_context,
+        state.config.template_options,
+    )?;
+
     // Opt-in exactly-once dedup window (noetl/ai-meta#90 Phase 7, RFC §10
-    // OQ1).  Checked *before* catalog resolution + parse so a duplicate is
-    // cheap — it never touches the catalog, never emits an event, never fans
-    // out a command.  Scope is the subscription (parent_execution_id); the
-    // claim is race-safe (INSERT … ON CONFLICT) so two replicas can't both
-    // create an execution for the same key.
+    // OQ1).  Claimed only once the request is known to be startable: a claim
+    // taken before a 404/422 would answer the retry "duplicate" of an execution
+    // that never existed (noetl/server#667).  A duplicate therefore pays for
+    // the catalog read and the planning, but it still writes no pin or
+    // `playbook_started` and fans out no command.  Scope is the subscription
+    // (parent_execution_id); the claim is race-safe (INSERT … ON CONFLICT) so
+    // two replicas can't both create an execution for the same key.
     if let Some(dedup) = request.dedup.as_ref() {
         let scope = request.parent_execution_id.unwrap_or(0);
         use crate::db::queries::subscription_dedup::{claim, DedupOutcome};
@@ -462,78 +549,6 @@ pub(crate) async fn execute_one(
             DedupOutcome::Fresh => { /* reserved execution_id; proceed */ }
         }
     }
-
-    // Resolve catalog entry — ONE read, carrying every column the rest of this
-    // function needs (noetl/ai-meta#319 P2).
-    let catalog = resolve_catalog(state, &request).await?;
-    let catalog_id = catalog.catalog_id;
-    let path = catalog.path.clone();
-
-    info!(
-        "Starting execution for path={}, catalog_id={}",
-        path, catalog_id
-    );
-
-    // Seed the publish-gate's system-path memo from the path we just read, so
-    // `should_publish` does not spend a THIRD read of this same row deciding
-    // whether `system/` owns it.
-    //
-    // ⚠ Seeded with the CATALOG's path, not the request's spelling. The two can
-    // differ (case, a redirected alias), and it is the catalog's that identifies
-    // the row — memoising the request's would let a request spell its way past
-    // the system-pool gate. `resolve_catalog` returns the `path` COLUMN, which is
-    // the same value `is_system_execution`'s own query would have returned.
-    crate::handlers::event_write::memoize_system_path(catalog_id, &path);
-
-    // Get playbook from the row already in hand — no second query.
-    let playbook_yaml = playbook_yaml_from(&catalog)?;
-
-    // Parse playbook
-    let playbook = crate::playbook::parser::parse_playbook(&playbook_yaml)?;
-
-    // Build the effective workload by merging playbook YAML
-    // `workload:` defaults with the request's `payload:` overrides.
-    // The orchestrator persists this as the `workload` key on the
-    // `playbook_started` event; ExecutionState::handle_event reads
-    // it back on every subsequent orchestrator pass so downstream
-    // steps see the same workload the start step did.
-    //
-    // Without this merge, the playbook YAML's `workload:` defaults
-    // never reached anything past the start step:
-    // generate_initial_commands does its own merge (below) for the
-    // start step's command context, but the playbook_started event
-    // captured only the request payload — so when state.workload is
-    // hydrated from that event, downstream steps' build_context
-    // returned an empty `{}` and Jinja templates referencing
-    // workload fields rendered to None.  See noetl/ai-meta#56.
-    let mut merged_workload = serde_json::Map::new();
-    if let Some(serde_json::Value::Object(map)) = &playbook.workload {
-        for (k, v) in map {
-            merged_workload.insert(k.clone(), v.clone());
-        }
-    }
-    for (k, v) in &request.payload {
-        merged_workload.insert(k.clone(), v.clone());
-    }
-    let workload = serde_json::Value::Object(merged_workload);
-
-    // Resolve the per-execution routing once (noetl/ai-meta#90 Phase 2).
-    // A `trace` not supplied explicitly is inherited from the parent
-    // execution when this is a child run, so a W3C trace propagates down
-    // the whole playbook nesting (RFC §7.4) bounded by that nesting.
-    let trace = match (&request.trace, request.parent_execution_id) {
-        (Some(t), _) if !t.is_null() => Some(t.clone()),
-        (_, Some(parent)) => inherit_parent_trace(state, parent).await,
-        _ => None,
-    };
-    let routing = CommandRouting {
-        pool: request
-            .execution_pool
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| route_pool_for_path(&state.config.pool_routes, &path)),
-        trace,
-    };
 
     // Execution pin (noetl/ai-meta#548), written BEFORE the first event so a
     // child — which can only be dispatched after `playbook_started` — always
@@ -589,15 +604,15 @@ pub(crate) async fn execute_one(
     )
     .await;
 
-    // Generate initial commands for the start step
-    let initial = generate_initial_commands(
+    // Write and publish what was planned for the start step
+    let initial = dispatch_initial_plan(
         state,
         execution_id,
         catalog_id,
         start_event_id,
         &playbook,
-        &request.payload,
         &routing,
+        initial_plan,
     )
     .await?;
 
@@ -1025,6 +1040,23 @@ pub(crate) fn playbook_yaml_from(entry: &ResolvedCatalog) -> AppResult<String> {
     }
 }
 
+/// The `playbook_started` context every later drive pass rebuilds its template
+/// context from. Shared with [`cursor_start_context`], so a cursor claim on
+/// `start` renders against what later passes will see.
+fn playbook_started_context(
+    execution_id: i64,
+    catalog_id: i64,
+    path: &str,
+    workload: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "catalog_id": catalog_id.to_string(),
+        "execution_id": execution_id.to_string(),
+        "path": path,
+        "workload": workload,
+    })
+}
+
 /// Emit playbook_started event.
 #[allow(clippy::too_many_arguments)]
 async fn emit_playbook_started_event(
@@ -1039,12 +1071,7 @@ async fn emit_playbook_started_event(
 ) -> AppResult<i64> {
     let event_id = state.snowflake.generate()?;
 
-    let mut context = serde_json::json!({
-        "catalog_id": catalog_id.to_string(),
-        "execution_id": execution_id.to_string(),
-        "path": path,
-        "workload": workload,
-    });
+    let mut context = playbook_started_context(execution_id, catalog_id, path, workload);
     // ⚠ Under `catalog_pin`, never `version`: `WorkflowState` re-exposes a
     // context `version` key into templates (orchestrate-core state.rs).
     if let (Some(pin), serde_json::Value::Object(m)) = (catalog_pin, &mut context) {
@@ -1235,7 +1262,7 @@ async fn maybe_offload_command_context(
 /// Persist one engine-generated command + its `command.issued`
 /// event + its NATS notification.
 ///
-/// Used both by `generate_initial_commands` (the `/api/execute`
+/// Used both by `dispatch_initial_plan` (the `/api/execute`
 /// path that publishes the first command) and by
 /// `trigger_orchestrator` in `events.rs` (the state-machine path
 /// that publishes follow-up commands after `command.completed`
@@ -1437,7 +1464,8 @@ pub(crate) async fn persist_engine_commands_batch(
     routing: &CommandRouting,
     // noetl/ai-meta#561 fused ingest: orchestration events (step.enter, …) to
     // write AHEAD of the `command.issued` rows in the same `emit_events` call.
-    // Empty unless `NOETL_EVENT_PUBLISH_BATCH`.
+    // From the orchestrator, empty unless `NOETL_EVENT_PUBLISH_BATCH`; a cursor
+    // loop on `start` always passes its `step.enter` (noetl/server#667).
     fused_events: Vec<crate::handlers::event_write::EventRow>,
 ) -> AppResult<i32> {
     if commands.is_empty() {
@@ -1875,13 +1903,118 @@ pub(crate) async fn dispatch_orchestrate_command(
     Ok(())
 }
 
-/// What [`generate_initial_commands`] dispatched.
+/// What [`dispatch_initial_plan`] dispatched.
 struct InitialDispatch {
     commands_generated: i32,
     /// The event to drive the orchestrator from when no command was issued, so
     /// no worker completion will trigger it (an empty `start` loop,
     /// noetl/server#668). `None` whenever a command was issued.
     drive_from_event_id: Option<i64>,
+}
+
+/// What starting the `start` step takes, validated by
+/// [`plan_initial_dispatch`] and written by [`dispatch_initial_plan`].
+#[derive(Debug)]
+enum InitialPlan {
+    /// No loop: one command.
+    Single {
+        command: crate::engine::commands::Command,
+    },
+    /// A `sequential` / `parallel` loop over `[]`: no command.
+    EmptyLoop { iterator: String },
+    /// A `sequential` / `parallel` loop over at least one item.
+    Loop(StartLoop),
+    /// A `mode: cursor` loop: the frame-0 claim (noetl/server#667).
+    Cursor {
+        claim: crate::engine::commands::Command,
+        limits: CursorFrameLimits,
+    },
+}
+
+/// A non-empty `sequential` / `parallel` loop on `start`.
+///
+/// Holds what its commands are built from, never the commands: each one carries
+/// a full copy of the context, `loop.in` array included, so keeping all of a
+/// parallel loop's commands takes O(items²) memory. Build one, use it, drop it.
+#[derive(Debug)]
+struct StartLoop {
+    iterator: String,
+    items: Vec<serde_json::Value>,
+    is_parallel: bool,
+    context: HashMap<String, serde_json::Value>,
+}
+
+impl StartLoop {
+    /// How many iterations are dispatched now: every item (parallel) or only
+    /// the first (#76).
+    fn dispatch_count(&self) -> usize {
+        if self.is_parallel {
+            self.items.len()
+        } else {
+            1
+        }
+    }
+
+    /// Build the command of iteration `index`. The planner validates with this
+    /// and the dispatcher sends what it returns, so the two cannot disagree.
+    ///
+    /// `parent_event_id` is 0; see [`plan_initial_dispatch`].
+    fn build_command(
+        &self,
+        command_builder: &crate::engine::commands::CommandBuilder,
+        execution_id: i64,
+        catalog_id: i64,
+        start_step: &crate::playbook::types::Step,
+        index: usize,
+    ) -> AppResult<crate::engine::commands::Command> {
+        let iter_meta = crate::engine::commands::IteratorMetadata {
+            parent_execution_id: execution_id,
+            iterator_step: start_step.step.clone(),
+            item_var: self.iterator.clone(),
+            item: self.items[index].clone(),
+            index,
+            total: self.items.len(),
+        };
+        command_builder
+            .build_iteration_command(
+                0,
+                execution_id,
+                catalog_id,
+                0,
+                start_step,
+                &self.context,
+                iter_meta,
+            )
+            .map_err(initial_plan_error)
+    }
+}
+
+/// The frame limits of a cursor loop, resolved at entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorFrameLimits {
+    max_rows: i64,
+    row_concurrency: i64,
+    /// Either limit is a template, so the resolved values must be recorded on
+    /// the `step.enter` for later passes.
+    is_templated: bool,
+}
+
+/// A planning failure is the caller's playbook or payload, so it is a 422.
+/// `AppError::from` would make a template error a 500.
+fn initial_plan_error(e: noetl_orchestrate_core::error::CoreError) -> AppError {
+    use noetl_orchestrate_core::error::CoreError;
+    match e {
+        CoreError::Template(msg) | CoreError::Validation(msg) => AppError::Validation(msg),
+    }
+}
+
+/// The step an execution begins at.
+fn find_start_step(
+    playbook: &crate::playbook::types::Playbook,
+) -> AppResult<&crate::playbook::types::Step> {
+    playbook
+        .get_step("start")
+        .ok_or_else(|| AppError::Validation("Start step 'start' not found".to_string()))
 }
 
 /// Resolve the `start` step's `loop.in` to its items.
@@ -1898,7 +2031,9 @@ fn resolve_start_loop_items(
     // string in the grammar, so `in: "[1,2,3]"` must keep parsing as a list
     // when NOETL_TEMPLATE_STRICT_TYPES is on (`render_to_value` always types).
     let renderer = crate::template::TemplateRenderer::new();
-    let raw_value = renderer.render_to_value(loop_cfg.in_expr.as_deref().unwrap_or(""), context)?;
+    let raw_value = renderer
+        .render_to_value(loop_cfg.in_expr.as_deref().unwrap_or(""), context)
+        .map_err(initial_plan_error)?;
 
     let type_name = match raw_value {
         serde_json::Value::Array(items) => return Ok(items),
@@ -1912,6 +2047,123 @@ fn resolve_start_loop_items(
         "start step loop.in must resolve to a JSON array, got: {}",
         type_name
     )))
+}
+
+/// The template context for a cursor claim on `start`: the one the
+/// orchestrator builds for every later claim, folded from the
+/// `playbook_started` event this execution is about to write.
+fn cursor_start_context(
+    execution_id: i64,
+    catalog_id: i64,
+    path: &str,
+    workload: &serde_json::Value,
+) -> AppResult<HashMap<String, serde_json::Value>> {
+    let started_context = playbook_started_context(execution_id, catalog_id, path, workload);
+    let started = noetl_orchestrate_core::event::Event {
+        event_id: 0,
+        execution_id,
+        catalog_id,
+        event_type: "playbook_started".to_string(),
+        node_name: None,
+        status: "STARTED".to_string(),
+        context: Some(started_context),
+        result: None,
+        meta: None,
+        timestamp: chrono::DateTime::UNIX_EPOCH,
+        parent_execution_id: None,
+        attempt: None,
+    };
+    let state = crate::engine::WorkflowState::from_events(&[started]);
+    match state.map(|s| s.build_context()) {
+        Some(serde_json::Value::Object(map)) => Ok(map.into_iter().collect()),
+        _ => Err(AppError::Internal(
+            "cursor start context is not an object".to_string(),
+        )),
+    }
+}
+
+/// Resolve the frame limits of a cursor loop on `start`.
+///
+/// Must agree with orchestrate-core's private `cursor_frame_limits`, which
+/// resolves them for a cursor loop entered mid-workflow (noetl/server#617):
+/// both default to 1 and are floored at 1, and a template renders with the
+/// `ctx` / `workload` shims.
+fn resolve_cursor_frame_limits(
+    renderer: &crate::template::TemplateRenderer,
+    loop_cfg: &crate::playbook::types::Loop,
+    context: &HashMap<String, serde_json::Value>,
+) -> AppResult<CursorFrameLimits> {
+    let frame = loop_cfg.spec.as_ref().and_then(|s| s.frame.as_ref());
+    let max_rows = frame.and_then(|f| f.max_rows.as_ref());
+    let row_concurrency = frame.and_then(|f| f.row_concurrency.as_ref());
+
+    let mut shimmed = context.clone();
+    let ctx_value = serde_json::to_value(context).unwrap_or_default();
+    shimmed
+        .entry("ctx".to_string())
+        .or_insert_with(|| ctx_value.clone());
+    shimmed
+        .entry("workload".to_string())
+        .or_insert_with(|| ctx_value);
+    let render = |template: &str| renderer.render(template, &shimmed);
+    let name_step = |e| match initial_plan_error(e) {
+        AppError::Validation(msg) => AppError::Validation(format!("loop step 'start': {msg}")),
+        other => other,
+    };
+
+    let resolved_max_rows = match max_rows {
+        Some(v) => v
+            .resolve("loop.spec.frame.max_rows", render)
+            .map_err(name_step)?,
+        None => 1,
+    };
+    let resolved_row_concurrency = match row_concurrency {
+        Some(v) => v
+            .resolve("loop.spec.frame.row_concurrency", render)
+            .map_err(name_step)?,
+        None => 1,
+    };
+    Ok(CursorFrameLimits {
+        max_rows: resolved_max_rows.max(1),
+        row_concurrency: i64::from(resolved_row_concurrency.max(1)),
+        is_templated: max_rows.is_some_and(|v| v.literal().is_none())
+            || row_concurrency.is_some_and(|v| v.literal().is_none()),
+    })
+}
+
+/// The `step.enter` of a cursor loop on `start` (noetl/server#667).
+///
+/// `__cursor_loop` is what makes the state fold treat the claim and body
+/// completions as frame progress. Never add `iterations_expected`: it would
+/// make the step an iterator, completed by counting commands. The limits are
+/// recorded only when templated, as the orchestrator does (noetl/server#617);
+/// recording literal ones would change the state digest.
+fn build_cursor_start_enter_event(
+    enter_event_id: i64,
+    execution_id: i64,
+    catalog_id: i64,
+    playbook_started_event_id: i64,
+    limits: CursorFrameLimits,
+) -> crate::handlers::event_write::EventRow {
+    let mut context = serde_json::json!({ "__cursor_loop": true });
+    if limits.is_templated {
+        context["__cursor_frame_limits"] = serde_json::json!({
+            "max_rows": limits.max_rows,
+            "row_concurrency": limits.row_concurrency,
+        });
+    }
+    crate::handlers::event_write::EventRow::new(
+        enter_event_id,
+        execution_id,
+        catalog_id,
+        "step.enter",
+        "ENTERED",
+        chrono::Utc::now(),
+    )
+    .with_node("start")
+    .with_parent_event_id(playbook_started_event_id)
+    .with_result(serde_json::json!({"status": "ENTERED", "context": context}))
+    .with_meta(serde_json::json!({"emitted_by": "execute_handler"}))
 }
 
 /// The `step.enter` + `step.exit` pair for a `start` loop over an empty
@@ -1961,77 +2213,173 @@ fn build_empty_start_loop_events(
     ]
 }
 
-/// Generate initial commands for the start step.
+/// Decide what the `start` step dispatches and check that all of it renders,
+/// without writing anything: no database, no events, no publish, no id
+/// generation.
 ///
-/// If the start step declares a `loop:` block, this function fans out
-/// one command per item in the resolved collection (mirroring the
-/// Phase D R3b fan-out that [`orchestrator.rs`] performs for
-/// mid-execution iterator steps).  When the start step has no loop,
-/// the pre-existing single-command path is preserved verbatim.
-#[allow(clippy::too_many_arguments)]
-async fn generate_initial_commands(
-    state: &AppState,
+/// Runs before the execution's first write, so every error here is a clean
+/// refusal ([`initial_plan_error`]) rather than an execution stuck RUNNING
+/// (noetl/server#667).
+///
+/// `workload` is the effective workload: the playbook's defaults with the
+/// request payload on top. The commands' `parent_event_id` is 0, because
+/// `playbook_started` has no id yet; [`dispatch_initial_plan`] passes the real
+/// one to the persist helpers, which never read it from the command.
+fn plan_initial_dispatch(
     execution_id: i64,
     catalog_id: i64,
-    parent_event_id: i64,
+    path: &str,
     playbook: &crate::playbook::types::Playbook,
-    payload: &HashMap<String, serde_json::Value>,
-    routing: &CommandRouting,
-) -> AppResult<InitialDispatch> {
-    // Find start step
-    let start_step = playbook
-        .get_step("start")
-        .ok_or_else(|| AppError::Validation("Start step 'start' not found".to_string()))?;
+    workload: &serde_json::Value,
+    atomic_item_context: bool,
+    template_options: noetl_orchestrate_core::template::TemplateOptions,
+) -> AppResult<InitialPlan> {
+    use crate::playbook::types::LoopMode;
 
-    // Build command context by merging playbook workload (defaults) with execution payload (overrides)
+    let start_step = find_start_step(playbook)?;
+
     // RFC noetl/ai-meta#115 Phase 5: narrow the initial command's worker-bound
     // context to its minimal slice when the atomic-item-context flag is on.
     // noetl/server#623: the start step's tool config is rendered with the
     // template options read once at startup (`NOETL_TEMPLATE_STRICT_TYPES`).
     let command_builder = crate::engine::commands::CommandBuilder::with_options(
-        state.config.atomic_item_context,
-        state.config.template_options,
+        atomic_item_context,
+        template_options,
     );
-    let mut context = HashMap::new();
 
-    // First, add playbook workload defaults
-    if let Some(serde_json::Value::Object(map)) = &playbook.workload {
-        for (k, v) in map {
-            context.insert(k.clone(), v.clone());
-        }
+    // `mode: cursor` claims its work and does not read `in:`, so it is settled
+    // before `in:` is resolved (noetl/server#667).
+    if let Some(loop_cfg) = start_step
+        .r#loop
+        .as_ref()
+        .filter(|l| l.mode() == LoopMode::Cursor)
+    {
+        // The parser refuses this too. Never fall through to the item loops:
+        // they would run the body once per `in:` item, or not at all.
+        let cursor = loop_cfg.cursor.as_ref().ok_or_else(|| {
+            AppError::Validation(
+                "loop step 'start': loop.spec.mode=cursor requires a loop.cursor block \
+                 with a claim query"
+                    .to_string(),
+            )
+        })?;
+        let context = cursor_start_context(execution_id, catalog_id, path, workload)?;
+        let renderer = crate::template::TemplateRenderer::with_options(template_options);
+        let limits = resolve_cursor_frame_limits(&renderer, loop_cfg, &context)?;
+        let claim = command_builder
+            .build_cursor_claim_command(
+                execution_id,
+                catalog_id,
+                start_step,
+                cursor,
+                &context,
+                0,
+                limits.max_rows,
+            )
+            .map_err(initial_plan_error)?;
+        return Ok(InitialPlan::Cursor { claim, limits });
     }
 
-    // Then, override with execution payload values (execution values take precedence)
-    for (k, v) in payload {
-        context.insert(k.clone(), v.clone());
-    }
-
-    // Also expose as 'workload' for {{ workload.session_token }} syntax
+    // Each workload key at the top level, and all of them under `workload` for
+    // {{ workload.session_token }} syntax.
+    let mut context: HashMap<String, serde_json::Value> = match workload {
+        serde_json::Value::Object(map) => map.clone().into_iter().collect(),
+        _ => HashMap::new(),
+    };
     context.insert(
         "workload".to_string(),
         serde_json::to_value(&context).unwrap_or_default(),
     );
 
     // Iterator fan-out at initial dispatch: mirror the R3b shape from
-    // orchestrator.rs.  If the start step has a `loop:` block, resolve
-    // the `in:` expression and emit commands.
+    // orchestrator.rs.
     //
     // #76: respects LoopMode — parallel dispatches all items at once,
-    // sequential (default) dispatches only iteration 0.  Also emits a
-    // `step.enter` event with `iterations_expected` so the state
-    // machine knows how many command.completed events to wait for.
+    // sequential (default) dispatches only iteration 0.
     if let Some(loop_cfg) = start_step.r#loop.as_ref() {
         let items = resolve_start_loop_items(loop_cfg, &context)?;
 
-        let total = items.len();
+        // noetl/server#668: nothing to dispatch in either mode.
+        if items.is_empty() {
+            return Ok(InitialPlan::EmptyLoop {
+                iterator: loop_cfg.iterator.clone(),
+            });
+        }
 
-        // noetl/server#668: nothing to dispatch in either mode. Enter and exit
-        // the step in ONE `emit_events` call, so the INSERT is atomic and the
-        // chain links playbook_started -> step.enter -> step.exit.
-        if total == 0 {
+        let is_parallel = loop_cfg.mode() == LoopMode::Parallel;
+        let start_loop = StartLoop {
+            iterator: loop_cfg.iterator.clone(),
+            items,
+            is_parallel,
+            context,
+        };
+        // Render every command about to be dispatched, keeping none of them.
+        for index in 0..start_loop.dispatch_count() {
+            start_loop.build_command(
+                &command_builder,
+                execution_id,
+                catalog_id,
+                start_step,
+                index,
+            )?;
+        }
+        return Ok(InitialPlan::Loop(start_loop));
+    }
+
+    let command = command_builder
+        .build_command(0, execution_id, catalog_id, 0, start_step, &context, None)
+        .map_err(initial_plan_error)?;
+    Ok(InitialPlan::Single { command })
+}
+
+/// Write and publish an [`InitialPlan`], under the execution's already-written
+/// `playbook_started` event.
+async fn dispatch_initial_plan(
+    state: &AppState,
+    execution_id: i64,
+    catalog_id: i64,
+    started_event_id: i64,
+    playbook: &crate::playbook::types::Playbook,
+    routing: &CommandRouting,
+    plan: InitialPlan,
+) -> AppResult<InitialDispatch> {
+    let start_step = find_start_step(playbook)?;
+
+    let commands_generated = match plan {
+        InitialPlan::Single { command } => {
+            // RFC #115 Phase 5 observability: classify how the start command was
+            // sized (the narrowing itself happens inside build_command).  Zero
+            // cost when off.
+            if state.config.atomic_item_context {
+                let binding = noetl_orchestrate_core::input_binding::analyze(start_step);
+                crate::metrics::record_atomic_item_context(if binding.bounded {
+                    "narrowed"
+                } else {
+                    "full_fallback"
+                });
+            }
+            let cmd_render_ctx = command.context.clone().unwrap_or_default();
+            persist_engine_command(
+                state,
+                execution_id,
+                catalog_id,
+                started_event_id,
+                start_step,
+                &command,
+                &cmd_render_ctx,
+                playbook,
+                routing,
+            )
+            .await?;
+            1
+        }
+        InitialPlan::EmptyLoop { iterator } => {
+            // noetl/server#668: enter and exit the step in ONE `emit_events`
+            // call, so the INSERT is atomic and the chain links
+            // playbook_started -> step.enter -> step.exit.
             info!(
                 execution_id,
-                iterator = %loop_cfg.iterator,
+                iterator = %iterator,
                 "start step loop resolved to an empty collection; short-circuiting"
             );
             let enter_event_id = state.snowflake.generate()?;
@@ -2041,8 +2389,8 @@ async fn generate_initial_commands(
                 exit_event_id,
                 execution_id,
                 catalog_id,
-                parent_event_id,
-                &loop_cfg.iterator,
+                started_event_id,
+                &iterator,
             );
             crate::handlers::event_write::emit_events(
                 state,
@@ -2055,150 +2403,124 @@ async fn generate_initial_commands(
                 drive_from_event_id: Some(exit_event_id),
             });
         }
-
-        let is_parallel = loop_cfg
-            .spec
-            .as_ref()
-            .map(|s| s.mode == crate::playbook::types::LoopMode::Parallel)
-            .unwrap_or(false);
-
-        info!(
-            execution_id,
-            total,
-            iterator = %loop_cfg.iterator,
-            mode = if is_parallel { "parallel" } else { "sequential" },
-            "Fanning out {} iterations for start step (iterator='{}', mode={})",
-            total,
-            loop_cfg.iterator,
-            if is_parallel { "parallel" } else { "sequential" },
-        );
-
-        // Emit step.enter with iterations_expected so the state
-        // machine knows how many iterations to wait for before
-        // marking the step Completed.  Without this, the first
-        // command.completed would flip the step to Completed and
-        // the remaining iterations would be orphaned.
-        let enter_event_id = state.snowflake.generate()?;
-        let enter_result = serde_json::json!({
-            "status": "ENTERED",
-            "context": {
-                "iterations_expected": total,
-                "iterator_var": loop_cfg.iterator,
-            },
-        });
-        // CQRS write-path chokepoint (#103 2d-3).
-        let ev = crate::handlers::event_write::EventRow::new(
-            enter_event_id,
-            execution_id,
-            catalog_id,
-            "step.enter",
-            "ENTERED",
-            chrono::Utc::now(),
-        )
-        .with_node(&start_step.step)
-        .with_result(enter_result.clone())
-        .with_meta(serde_json::json!({"emitted_by": "execute_handler"}))
-        .with_parent_event_id(parent_event_id);
-        crate::handlers::event_write::emit_event(state, state.pools.pool_for(execution_id), ev)
-            .await?;
-
-        // #76: parallel = all items; sequential = only iteration 0.
-        let dispatch_count = if is_parallel { total } else { 1 };
-        for (idx, item) in items.into_iter().take(dispatch_count).enumerate() {
-            let iter_meta = crate::engine::commands::IteratorMetadata {
-                parent_execution_id: execution_id,
-                iterator_step: start_step.step.clone(),
-                item_var: loop_cfg.iterator.clone(),
-                item,
-                index: idx,
+        InitialPlan::Loop(start_loop) => {
+            let total = start_loop.items.len();
+            let iterator = &start_loop.iterator;
+            let is_parallel = start_loop.is_parallel;
+            info!(
+                execution_id,
                 total,
-            };
-            let command = command_builder.build_iteration_command(
-                0,
+                iterator = %iterator,
+                mode = if is_parallel { "parallel" } else { "sequential" },
+                "Fanning out {} iterations for start step (iterator='{}', mode={})",
+                total,
+                iterator,
+                if is_parallel { "parallel" } else { "sequential" },
+            );
+
+            // Emit step.enter with iterations_expected so the state
+            // machine knows how many iterations to wait for before
+            // marking the step Completed.  Without this, the first
+            // command.completed would flip the step to Completed and
+            // the remaining iterations would be orphaned.
+            let enter_event_id = state.snowflake.generate()?;
+            // CQRS write-path chokepoint (#103 2d-3).
+            let ev = crate::handlers::event_write::EventRow::new(
+                enter_event_id,
                 execution_id,
                 catalog_id,
-                parent_event_id,
-                start_step,
-                &context,
-                iter_meta,
-            )?;
-            // Use the command's own enriched context (which includes
-            // flat iter vars + ctx/workload shims) rather than the raw
-            // orchestrator `context`.  The orchestrator dispatch path in
-            // events.rs does the same (line 1491).  Without this, the
-            // worker's render_context only carries the `ctx` wrapper and
-            // pipeline `input:`/`command:` templates referencing
-            // `{{ iter.<var> }}` fail with "undefined value".
-            let cmd_render_ctx = command.context.clone().unwrap_or_default();
-            persist_engine_command(
+                "step.enter",
+                "ENTERED",
+                chrono::Utc::now(),
+            )
+            .with_node(&start_step.step)
+            .with_result(serde_json::json!({
+                "status": "ENTERED",
+                "context": {
+                    "iterations_expected": total,
+                    "iterator_var": iterator,
+                },
+            }))
+            .with_meta(serde_json::json!({"emitted_by": "execute_handler"}))
+            .with_parent_event_id(started_event_id);
+            crate::handlers::event_write::emit_event(state, state.pools.pool_for(execution_id), ev)
+                .await?;
+
+            // One command in memory at a time; see [`StartLoop`].
+            let command_builder = crate::engine::commands::CommandBuilder::with_options(
+                state.config.atomic_item_context,
+                state.config.template_options,
+            );
+            for index in 0..start_loop.dispatch_count() {
+                let command = start_loop.build_command(
+                    &command_builder,
+                    execution_id,
+                    catalog_id,
+                    start_step,
+                    index,
+                )?;
+                // The command's own context, which carries the iter vars:
+                // without them, pipeline `input:`/`command:` templates
+                // referencing `{{ iter.<var> }}` fail with "undefined value".
+                let cmd_render_ctx = command.context.clone().unwrap_or_default();
+                persist_engine_command(
+                    state,
+                    execution_id,
+                    catalog_id,
+                    started_event_id,
+                    start_step,
+                    &command,
+                    &cmd_render_ctx,
+                    playbook,
+                    routing,
+                )
+                .await?;
+            }
+            total as i32
+        }
+        InitialPlan::Cursor { claim, limits } => {
+            // noetl/server#667: one batch, so the claim is never there without
+            // the marker that makes its completion mean "frame claimed". Chain:
+            // playbook_started -> step.enter -> command.issued.
+            info!(
+                execution_id,
+                max_rows = limits.max_rows,
+                row_concurrency = limits.row_concurrency,
+                "start step cursor loop entered; claiming frame 0"
+            );
+            let enter = build_cursor_start_enter_event(
+                state.snowflake.generate()?,
+                execution_id,
+                catalog_id,
+                started_event_id,
+                limits,
+            );
+            let commands_generated = persist_engine_commands_batch(
                 state,
                 execution_id,
                 catalog_id,
-                parent_event_id,
-                start_step,
-                &command,
-                &cmd_render_ctx,
+                started_event_id,
+                &[claim],
                 playbook,
                 routing,
+                vec![enter],
             )
             .await?;
+            return Ok(InitialDispatch {
+                commands_generated,
+                drive_from_event_id: None,
+            });
         }
-
-        return Ok(InitialDispatch {
-            commands_generated: total as i32,
-            drive_from_event_id: None,
-        });
-    }
-
-    // RFC #115 Phase 5 observability: classify how the start command was sized
-    // (the narrowing itself happens inside build_command).  Zero cost when off.
-    if state.config.atomic_item_context {
-        let narrowed = start_step.r#loop.is_none()
-            && noetl_orchestrate_core::input_binding::analyze(start_step).bounded;
-        crate::metrics::record_atomic_item_context(if narrowed {
-            "narrowed"
-        } else {
-            "full_fallback"
-        });
-    }
-
-    let command = command_builder.build_command(
-        0, // Will be replaced with actual event_id
-        execution_id,
-        catalog_id,
-        parent_event_id,
-        start_step,
-        &context,
-        None,
-    )?;
-
-    // Persist + publish via the shared helper so the same wire-format
-    // logic feeds both the /api/execute path (this function) and the
-    // orchestrator-triggered transitions in events.rs::trigger_orchestrator.
-    // Use the command's enriched context (with ctx/workload shims) so
-    // the worker sees the full render_context for template resolution.
-    let cmd_render_ctx = command.context.clone().unwrap_or_default();
-    persist_engine_command(
-        state,
-        execution_id,
-        catalog_id,
-        parent_event_id,
-        start_step,
-        &command,
-        &cmd_render_ctx,
-        playbook,
-        routing,
-    )
-    .await?;
+    };
 
     Ok(InitialDispatch {
-        commands_generated: 1,
+        commands_generated,
         drive_from_event_id: None,
     })
 }
 
 /// Insert a row into `noetl.command` mirroring the `command.issued`
-/// event row.  See [`generate_initial_commands`] for the rationale —
+/// event row.  See [`persist_engine_command`] for the rationale —
 /// the worker doesn't read from this table today but Python's server
 /// populates it and downstream tooling depends on it.
 #[allow(clippy::too_many_arguments)]
@@ -2532,9 +2854,9 @@ mod tests {
         );
     }
     use super::*;
-    use crate::engine::commands::{CommandBuilder, IteratorMetadata};
     use crate::playbook::types::{
-        Loop, LoopMode, LoopSpec, Step, ToolDefinition, ToolKind, ToolSpec,
+        CursorClaim, FrameSpec, Loop, LoopMode, LoopSpec, Metadata, NumberOrTemplate, Playbook,
+        Step, ToolDefinition, ToolKind, ToolSpec,
     };
 
     // -----------------------------------------------------------------------
@@ -2571,79 +2893,81 @@ mod tests {
         }
     }
 
-    /// Simulate the pure (non-async, non-DB) logic of
-    /// `generate_initial_commands` for the iterator fan-out path.
-    /// Returns `(commands, AppError)` depending on what the loop
-    /// expression resolves to.
-    fn run_initial_fanout(
-        step: &Step,
-        context: &HashMap<String, serde_json::Value>,
-    ) -> Result<Vec<crate::engine::commands::Command>, AppError> {
-        let command_builder = CommandBuilder::new();
-        let execution_id = 1_i64;
-        let catalog_id = 2_i64;
-        let parent_event_id = 0_i64;
-
-        if let Some(loop_cfg) = step.r#loop.as_ref() {
-            let items = resolve_start_loop_items(loop_cfg, context)?;
-
-            let total = items.len();
-            let mut commands = Vec::with_capacity(total);
-            for (idx, item) in items.into_iter().enumerate() {
-                let iter_meta = IteratorMetadata {
-                    parent_execution_id: execution_id,
-                    iterator_step: step.step.clone(),
-                    item_var: loop_cfg.iterator.clone(),
-                    item,
-                    index: idx,
-                    total,
-                };
-                let cmd = command_builder
-                    .build_iteration_command(
-                        0,
-                        execution_id,
-                        catalog_id,
-                        parent_event_id,
-                        step,
-                        context,
-                        iter_meta,
-                    )
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                commands.push(cmd);
-            }
-            return Ok(commands);
+    fn playbook_of(steps: Vec<Step>) -> Playbook {
+        Playbook {
+            api_version: "noetl.io/v2".to_string(),
+            kind: "Playbook".to_string(),
+            metadata: Metadata {
+                name: "t".to_string(),
+                path: Some("test/t".to_string()),
+                description: None,
+                labels: None,
+                extra: HashMap::new(),
+            },
+            workload: None,
+            vars: None,
+            keychain: None,
+            workbook: None,
+            workflow: steps,
         }
-
-        // No loop — single command.
-        let cmd = command_builder
-            .build_command(
-                0,
-                execution_id,
-                catalog_id,
-                parent_event_id,
-                step,
-                context,
-                None,
-            )
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        Ok(vec![cmd])
     }
 
-    /// Fan-out test: start step with loop produces one command per item.
+    const PLAN_EXECUTION_ID: i64 = 12345;
+    const PLAN_CATALOG_ID: i64 = 678;
+
+    /// Plan an execution of catalog path `team/t` that begins at `start`.
+    fn plan(start: Step, workload: serde_json::Value) -> AppResult<InitialPlan> {
+        plan_initial_dispatch(
+            PLAN_EXECUTION_ID,
+            PLAN_CATALOG_ID,
+            "team/t",
+            &playbook_of(vec![start]),
+            &workload,
+            false,
+            Default::default(),
+        )
+    }
+
+    /// The commands a start step without a cursor dispatches, built from the
+    /// plan as the dispatcher builds them.
+    fn planned_commands(
+        start: Step,
+        workload: serde_json::Value,
+    ) -> AppResult<Vec<crate::engine::commands::Command>> {
+        let command_builder = crate::engine::commands::CommandBuilder::new();
+        match plan(start.clone(), workload)? {
+            InitialPlan::Single { command } => Ok(vec![command]),
+            InitialPlan::Loop(start_loop) => (0..start_loop.dispatch_count())
+                .map(|index| {
+                    start_loop.build_command(
+                        &command_builder,
+                        PLAN_EXECUTION_ID,
+                        PLAN_CATALOG_ID,
+                        &start,
+                        index,
+                    )
+                })
+                .collect(),
+            other => panic!("expected item commands, got {other:?}"),
+        }
+    }
+
+    fn validation_message<T: std::fmt::Debug>(result: AppResult<T>) -> String {
+        match result {
+            Err(AppError::Validation(msg)) => msg,
+            other => panic!("expected Validation error, got {other:?}"),
+        }
+    }
+
+    /// Fan-out test: a parallel start loop produces one command per item.
     #[test]
-    fn test_generate_initial_commands_fans_out_when_start_has_loop() {
-        let loop_cfg = Loop {
-            in_expr: Some("{{ items }}".to_string()),
-            cursor: None,
-            iterator: "item".to_string(),
-            spec: None,
-        };
-        let step = make_python_step("start", Some(loop_cfg));
-
-        let mut context = HashMap::new();
-        context.insert("items".to_string(), serde_json::json!([1, 2, 3]));
-
-        let commands = run_initial_fanout(&step, &context).expect("should fan out");
+    fn plan_fans_out_when_start_has_a_parallel_loop() {
+        let step = make_python_step(
+            "start",
+            Some(start_loop("{{ items }}", Some(LoopMode::Parallel))),
+        );
+        let commands = planned_commands(step, serde_json::json!({"items": [1, 2, 3]}))
+            .expect("should fan out");
         assert_eq!(commands.len(), 3, "expected 3 commands for 3-element list");
 
         for (expected_idx, cmd) in commands.iter().enumerate() {
@@ -2657,16 +2981,56 @@ mod tests {
                 "index must match enumeration order"
             );
             assert_eq!(iter.total, 3, "total must be the collection length");
+            assert_eq!(iter.item, serde_json::json!(expected_idx + 1));
+        }
+    }
+
+    /// The planner keeps no rendered command, but it must still have rendered
+    /// each one it lets through: a parallel loop is refused for any bad item. A
+    /// sequential one dispatches, and so checks, only the first.
+    #[test]
+    fn plan_renders_every_iteration_it_dispatches() {
+        let plan_with = |mode: LoopMode, items: serde_json::Value| {
+            let mut step = make_python_step("start", Some(start_loop("{{ items }}", Some(mode))));
+            if let ToolDefinition::Single(spec) = &mut step.tool {
+                spec.code = Some("{{ item | int }}".to_string());
+            }
+            plan(step, serde_json::json!({ "items": items }))
+        };
+        let last_is_bad = serde_json::json!([1, 2, "x"]);
+        let first_is_bad = serde_json::json!(["x", 1]);
+
+        assert!(plan_with(LoopMode::Sequential, last_is_bad.clone()).is_ok());
+        for refused in [
+            plan_with(LoopMode::Parallel, last_is_bad),
+            plan_with(LoopMode::Sequential, first_is_bad),
+        ] {
+            let msg = validation_message(refused);
+            assert!(msg.starts_with("Template render error"), "{msg}");
+        }
+    }
+
+    /// #76: a sequential loop (the default) dispatches only the first item, and
+    /// still reports the full total.
+    #[test]
+    fn plan_dispatches_only_the_first_item_of_a_sequential_loop() {
+        for mode in [None, Some(LoopMode::Sequential)] {
+            let step = make_python_step("start", Some(start_loop("{{ items }}", mode)));
+            let workload = serde_json::json!({"items": [1, 2, 3]});
+            let commands = planned_commands(step, workload).unwrap();
+            assert_eq!(commands.len(), 1);
+            let iter = commands[0].iterator.as_ref().unwrap();
+            assert_eq!((iter.index, iter.total), (0, 3));
         }
     }
 
     /// Back-compat: start step without loop produces exactly one command, no iterator metadata.
     #[test]
-    fn test_generate_initial_commands_single_command_when_no_loop() {
+    fn plan_is_a_single_command_when_no_loop() {
         let step = make_python_step("start", None);
-        let context = HashMap::new();
 
-        let commands = run_initial_fanout(&step, &context).expect("should produce one command");
+        let commands =
+            planned_commands(step, serde_json::json!({})).expect("should produce one command");
         assert_eq!(
             commands.len(),
             1,
@@ -2678,34 +3042,324 @@ mod tests {
         );
     }
 
-    /// Non-array loop.in returns AppError::Validation with the documented message.
+    /// Non-array loop.in is refused by the planner, which runs before the
+    /// execution's first write, with the documented message.
     #[test]
-    fn test_generate_initial_commands_rejects_non_array_loop_in() {
-        let loop_cfg = Loop {
-            in_expr: Some("{{ count }}".to_string()),
-            cursor: None,
-            iterator: "item".to_string(),
-            spec: None,
+    fn plan_rejects_non_array_loop_in() {
+        for mode in [None, Some(LoopMode::Sequential), Some(LoopMode::Parallel)] {
+            let step = make_python_step("start", Some(start_loop("{{ count }}", mode)));
+            assert_eq!(
+                validation_message(plan(step, serde_json::json!({"count": 42}))),
+                "start step loop.in must resolve to a JSON array, got: number"
+            );
+        }
+    }
+
+    /// noetl/server#667: everything else that can be wrong with `start` is
+    /// refused there too, as a 422: a template error must not become a 500.
+    #[test]
+    fn plan_rejects_a_missing_start_and_unrenderable_templates() {
+        let no_start = plan(make_python_step("first", None), serde_json::json!({}));
+        assert_eq!(validation_message(no_start), "Start step 'start' not found");
+
+        let bad = "{{ ctx.* }}";
+        let mut bad_tool = make_python_step("start", None);
+        if let ToolDefinition::Single(spec) = &mut bad_tool.tool {
+            spec.code = Some(bad.to_string());
+        }
+        let mut bad_loop_tool = bad_tool.clone();
+        bad_loop_tool.r#loop = Some(start_loop("[1]", None));
+        let bad_in = make_python_step("start", Some(start_loop(bad, None)));
+        let bad_claim = make_python_step("start", Some(cursor_loop(bad, None)));
+        for step in [bad_tool, bad_loop_tool, bad_in, bad_claim] {
+            let msg = validation_message(plan(step, serde_json::json!({})));
+            assert!(msg.starts_with("Template "), "{msg}");
+        }
+    }
+
+    /// A `mode: cursor` start loop running `claim`.
+    fn cursor_loop(claim: &str, frame: Option<FrameSpec>) -> Loop {
+        Loop {
+            in_expr: None,
+            cursor: Some(CursorClaim {
+                kind: "postgres".to_string(),
+                auth: Some("pg_auth".to_string()),
+                claim: claim.to_string(),
+            }),
+            iterator: "row".to_string(),
+            spec: Some(LoopSpec {
+                mode: LoopMode::Cursor,
+                max_in_flight: None,
+                frame,
+            }),
+        }
+    }
+
+    fn number<T>(n: T) -> Option<NumberOrTemplate<T>> {
+        Some(NumberOrTemplate::Number(n))
+    }
+
+    fn template<T>(s: &str) -> Option<NumberOrTemplate<T>> {
+        Some(NumberOrTemplate::Template(s.to_string()))
+    }
+
+    fn planned_cursor(
+        loop_cfg: Loop,
+        workload: serde_json::Value,
+    ) -> (crate::engine::commands::Command, CursorFrameLimits) {
+        match plan(make_python_step("start", Some(loop_cfg)), workload) {
+            Ok(InitialPlan::Cursor { claim, limits }) => (claim, limits),
+            other => panic!("expected Cursor, got {other:?}"),
+        }
+    }
+
+    fn claim_sql(claim: &crate::engine::commands::Command) -> &str {
+        claim.tool.config.as_ref().unwrap()["command"]
+            .as_str()
+            .unwrap()
+    }
+
+    #[test]
+    fn plan_cursor_start_builds_the_frame_0_claim() {
+        let (claim, _) = planned_cursor(cursor_loop("select 1", None), serde_json::json!({}));
+        assert_eq!(claim.step_name, "start");
+        assert_eq!(claim.execution_id, PLAN_EXECUTION_ID);
+        assert_eq!(claim.catalog_id, PLAN_CATALOG_ID);
+        assert_eq!(claim.tool.kind, "postgres");
+        assert_eq!(
+            claim.tool.config,
+            Some(serde_json::json!({"command": "select 1", "auth": "pg_auth"}))
+        );
+        assert_eq!(
+            claim.metadata,
+            Some(serde_json::json!({
+                "cursor": {"phase": "claim", "step": "start", "frame": 0}
+            }))
+        );
+        assert!(claim.iterator.is_none());
+    }
+
+    #[test]
+    fn plan_cursor_start_resolves_the_frame_limits() {
+        let frame = |max_rows, row_concurrency| {
+            Some(FrameSpec {
+                max_rows,
+                row_concurrency,
+                ..Default::default()
+            })
         };
-        let step = make_python_step("start", Some(loop_cfg));
+        // (frame, max_rows, row_concurrency, is_templated)
+        for (frame, max_rows, row_concurrency, is_templated) in [
+            (None, 1, 1, false),
+            (frame(None, None), 1, 1, false),
+            (frame(number(7), number(3)), 7, 3, false),
+            (frame(number(0), number(0)), 1, 1, false),
+            (frame(number(-4), None), 1, 1, false),
+            (
+                frame(template("{{ workload.batch }}"), template("{{ ctx.conc }}")),
+                5,
+                2,
+                true,
+            ),
+            // One templated limit is enough to record both.
+            (frame(number(7), template("{{ conc }}")), 7, 2, true),
+            (frame(template("{{ batch }}"), None), 5, 1, true),
+            (frame(template("{{ zero }}"), None), 1, 1, true),
+        ] {
+            let label = format!("{frame:?}");
+            let (claim, limits) = planned_cursor(
+                cursor_loop("limit {{ __frame_max_rows }}", frame),
+                serde_json::json!({"batch": 5, "conc": "2", "zero": 0}),
+            );
+            assert_eq!(
+                limits,
+                CursorFrameLimits {
+                    max_rows,
+                    row_concurrency,
+                    is_templated
+                },
+                "{label}"
+            );
+            assert_eq!(claim_sql(&claim), format!("limit {max_rows}"), "{label}");
+        }
+    }
 
-        let mut context = HashMap::new();
-        context.insert("count".to_string(), serde_json::json!(42));
+    #[test]
+    fn plan_cursor_start_rejects_a_bad_frame_limit_template() {
+        for (template_text, expected) in [
+            (
+                "{{ workload.batch }}",
+                "loop step 'start': 'loop.spec.frame.max_rows' template \
+                 '{{ workload.batch }}' did not render to a valid 64-bit integer",
+            ),
+            ("{{ ctx.* }}", "loop step 'start': Template parse error"),
+        ] {
+            let frame = FrameSpec {
+                max_rows: template(template_text),
+                ..Default::default()
+            };
+            let step = make_python_step("start", Some(cursor_loop("select 1", Some(frame))));
+            let msg = validation_message(plan(step, serde_json::json!({"batch": "lots"})));
+            assert!(msg.starts_with(expected), "{msg}");
+            assert!(!msg.contains("lots"), "the rendered value leaked: {msg}");
+        }
+    }
 
-        let err =
-            run_initial_fanout(&step, &context).expect_err("scalar loop.in should return Err");
-        match err {
-            AppError::Validation(msg) => {
-                assert!(
-                    msg.contains("start step loop.in must resolve to a JSON array"),
-                    "unexpected validation message: {msg}"
-                );
-                assert!(
-                    msg.contains("number"),
-                    "message should name the actual type: {msg}"
-                );
-            }
-            other => panic!("expected Validation error, got: {other:?}"),
+    #[test]
+    fn plan_cursor_start_renders_execution_metadata_and_workload_into_the_claim() {
+        let (claim, _) = planned_cursor(
+            cursor_loop(
+                "{{ execution_id }}|{{ catalog_id }}|{{ path }}|{{ workload.tenant }}|\
+                 {{ tenant }}|{{ ctx.tenant }}",
+                None,
+            ),
+            serde_json::json!({"tenant": "acme"}),
+        );
+        assert_eq!(claim_sql(&claim), "12345|678|team/t|acme|acme|acme");
+        assert_eq!(
+            claim.context.as_ref().unwrap()["steps"],
+            serde_json::json!({})
+        );
+    }
+
+    /// The planner's frame-0 claim is the one the orchestrator issues for a
+    /// cursor step entered without a claim, from the same `playbook_started`.
+    /// Pins the server's copy of the limit rules and context to the core's.
+    #[test]
+    fn plan_cursor_start_claim_matches_the_orchestrators() {
+        let workload = serde_json::json!({"batch": 5, "tenant": "acme"});
+        for max_rows in [number(3), number(0), template("{{ batch }}")] {
+            let frame = FrameSpec {
+                max_rows,
+                ..Default::default()
+            };
+            let start = make_python_step(
+                "start",
+                Some(cursor_loop(
+                    "{{ execution_id }} {{ path }} {{ ctx.tenant }} {{ __frame_max_rows }}",
+                    Some(frame),
+                )),
+            );
+            let event = |event_id, event_type: &str| noetl_orchestrate_core::event::Event {
+                event_id,
+                execution_id: PLAN_EXECUTION_ID,
+                catalog_id: PLAN_CATALOG_ID,
+                event_type: event_type.to_string(),
+                node_name: None,
+                status: String::new(),
+                context: None,
+                result: None,
+                meta: None,
+                timestamp: chrono::DateTime::UNIX_EPOCH,
+                parent_execution_id: None,
+                attempt: None,
+            };
+            let mut started = event(1, "playbook_started");
+            started.context = Some(playbook_started_context(
+                PLAN_EXECUTION_ID,
+                PLAN_CATALOG_ID,
+                "team/t",
+                &workload,
+            ));
+            let mut enter = event(2, "step.enter");
+            enter.node_name = Some("start".to_string());
+            enter.result = Some(serde_json::json!({"context": {"__cursor_loop": true}}));
+
+            let driven = crate::engine::WorkflowOrchestrator::new()
+                .evaluate(
+                    &[started, enter],
+                    &playbook_of(vec![start.clone()]),
+                    Some("command.completed"),
+                )
+                .unwrap();
+            assert_eq!(driven.commands.len(), 1);
+
+            let claim = match plan(start, workload.clone()).unwrap() {
+                InitialPlan::Cursor { claim, .. } => claim,
+                other => panic!("expected Cursor, got {other:?}"),
+            };
+            assert_eq!(
+                serde_json::to_value(&claim).unwrap(),
+                serde_json::to_value(&driven.commands[0]).unwrap()
+            );
+        }
+    }
+
+    /// noetl/server#667: a cursor loop claims its work, so an `in:` left on it
+    /// neither short-circuits as empty nor fails.
+    #[test]
+    fn plan_cursor_start_ignores_in() {
+        let (expected, _) = planned_cursor(cursor_loop("select 1", None), serde_json::json!({}));
+        for in_expr in ["[]", "{{ null }}", "[1, 2]", "{{ ctx.* }}"] {
+            let mut loop_cfg = cursor_loop("select 1", None);
+            loop_cfg.in_expr = Some(in_expr.to_string());
+            let (claim, _) = planned_cursor(loop_cfg, serde_json::json!({}));
+            assert_eq!(
+                serde_json::to_value(&claim).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "in: {in_expr}"
+            );
+        }
+    }
+
+    /// Even with a usable `in:`, it must not fall through to the item loops.
+    #[test]
+    fn plan_cursor_start_without_a_cursor_block_is_rejected() {
+        for in_expr in [None, Some("[]"), Some("[1, 2]")] {
+            let mut loop_cfg = cursor_loop("select 1", None);
+            loop_cfg.cursor = None;
+            loop_cfg.in_expr = in_expr.map(str::to_string);
+            let step = make_python_step("start", Some(loop_cfg));
+            let msg = validation_message(plan(step, serde_json::json!({})));
+            assert!(msg.contains("requires a loop.cursor block"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn cursor_start_enter_event_shape() {
+        let enter = |is_templated| {
+            build_cursor_start_enter_event(
+                11,
+                1,
+                2,
+                10,
+                CursorFrameLimits {
+                    max_rows: 5,
+                    row_concurrency: 2,
+                    is_templated,
+                },
+            )
+        };
+        for (is_templated, context) in [
+            (false, serde_json::json!({"__cursor_loop": true})),
+            (
+                true,
+                serde_json::json!({
+                    "__cursor_loop": true,
+                    "__cursor_frame_limits": {"max_rows": 5, "row_concurrency": 2},
+                }),
+            ),
+        ] {
+            let row = enter(is_templated);
+            assert_eq!((row.event_id, row.execution_id, row.catalog_id), (11, 1, 2));
+            assert_eq!(row.event_type, "step.enter");
+            assert_eq!(row.status, "ENTERED");
+            assert_eq!(row.node_id.as_deref(), Some("start"));
+            assert_eq!(row.node_name.as_deref(), Some("start"));
+            assert_eq!(row.node_type, None);
+            assert_eq!(row.context, None);
+            assert_eq!(row.parent_event_id, Some(10));
+            // Left for `emit_events` to chain from the execution's head.
+            assert_eq!(row.prev_event_id, None);
+            // Exact, so `iterations_expected` cannot creep in.
+            assert_eq!(
+                row.result,
+                Some(serde_json::json!({"status": "ENTERED", "context": context}))
+            );
+            assert_eq!(
+                row.meta,
+                Some(serde_json::json!({"emitted_by": "execute_handler"}))
+            );
         }
     }
 
@@ -2724,12 +3378,13 @@ mod tests {
 
     /// noetl/server#668: an empty array is a valid collection in every mode.
     #[test]
-    fn empty_start_loop_resolves_to_no_items_in_every_mode() {
-        let context = HashMap::from([("items".to_string(), serde_json::json!([]))]);
+    fn empty_start_loop_plans_no_items_in_every_item_mode() {
         for mode in [None, Some(LoopMode::Sequential), Some(LoopMode::Parallel)] {
-            let cfg = start_loop("{{ items }}", mode.clone());
-            let items = resolve_start_loop_items(&cfg, &context).expect("[] is valid");
-            assert!(items.is_empty(), "mode {mode:?}");
+            let step = make_python_step("start", Some(start_loop("{{ items }}", mode.clone())));
+            match plan(step, serde_json::json!({"items": []})).expect("[] is valid") {
+                InitialPlan::EmptyLoop { iterator } => assert_eq!(iterator, "item"),
+                other => panic!("mode {mode:?}: expected EmptyLoop, got {other:?}"),
+            }
         }
     }
 
