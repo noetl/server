@@ -738,6 +738,27 @@ async fn handle_event_inner(
     }))
 }
 
+/// Does an ingested event trigger the orchestrator? A workflow step's command
+/// finishing, either way, or the `call.done` that resumes one parked on an
+/// async callback (an ordinary `call.done` is mid-flight and does not). Shared
+/// by the per-event and batch ingests; `payload` is what they store as
+/// `result.context`. The orchestrate meta-step is excluded: its own events must
+/// never re-issue it.
+fn fires_drive(
+    step: &str,
+    event_type: &str,
+    meta: Option<&serde_json::Value>,
+    payload: &serde_json::Value,
+) -> bool {
+    use noetl_orchestrate_core::state::{is_callback_resume_payload, WorkflowState};
+    step != WorkflowState::ORCHESTRATE_META_STEP
+        && match event_type {
+            "command.completed" | "command.failed" => true,
+            "call.done" => is_callback_resume_payload(meta, Some(payload)),
+            _ => false,
+        }
+}
+
 /// Everything [`handle_event_inner`] does AFTER the row is written: the
 /// "persisted" log, the parked-completion signal, the meta-step apply and the
 /// orchestrator trigger. Shared by the per-event path and `/api/events/seq`
@@ -830,8 +851,12 @@ async fn after_event_persisted(
                 Err(e) => warn!(execution_id, error = %e, "worker-driven: apply failed"),
             }
         }
-    } else if (request.event_type == "command.completed" || request.event_type == "command.failed")
-        && !crate::handlers::event_write::should_publish(state, row_catalog_id.unwrap_or(0)).await
+    } else if fires_drive(
+        &request.step,
+        &request.event_type,
+        request.meta.as_ref(),
+        &request.payload,
+    ) && !crate::handlers::event_write::should_publish(state, row_catalog_id.unwrap_or(0)).await
     {
         // CQRS write-path cutover (#103 2d-3): when the gate is on, this event was
         // PUBLISHED, not written — `noetl.event` doesn't have it yet, so triggering
@@ -1699,7 +1724,9 @@ pub async fn handle_batch_events(
         }
     }
 
-    // Trigger orchestrator for any command.completed in the batch,
+    // Trigger orchestrator for any command.completed / command.failed in the
+    // batch (noetl/server#669: a batched failure must be able to end the
+    // playbook, as a single one does),
     // including end (end is now a real dispatched step per
     // noetl/ai-meta#54 — its command.completed is the trigger that
     // makes check_completion emit playbook.completed).  Mirrors the
@@ -1710,7 +1737,8 @@ pub async fn handle_batch_events(
     // Gate-on (publish_batch): skip — the trigger relocates to the materializer's
     // write endpoint (events_project), which fires it after the row materializes.
     for (idx, item) in request.events.iter().enumerate() {
-        if item.event_type == "command.completed" && !publish_batch {
+        // A batch item carries no `meta`.
+        if fires_drive(&item.step, &item.event_type, None, &item.payload) && !publish_batch {
             let trigger_event_id = event_ids[idx];
             match trigger_orchestrator(&state, execution_id, trigger_event_id).await {
                 Ok(cmds) => {
@@ -2756,7 +2784,13 @@ async fn rebuild_state_uncached(
     keep_refs: bool,
 ) -> AppResult<RebuildResult> {
     use crate::services::orch_snapshot;
-    match orch_snapshot::load_latest(pool, result_store, execution_id).await? {
+    // noetl/server#669: a loop in a snapshot written before failures were
+    // tracked per iteration may hide one. Rebuild from the log instead, as
+    // for a snapshot that no longer deserialises.
+    let snapshot = orch_snapshot::load_latest(pool, result_store, execution_id)
+        .await?
+        .filter(|snap| !orch_snapshot::must_refold(snap.fold_version, &snap.state));
+    match snapshot {
         Some(snap) => {
             // Events after the snapshot: newer by id, OR (straggler) below the
             // version watermark but emitted within the margin of the snapshot.
@@ -4108,7 +4142,8 @@ pub(crate) async fn trigger_orchestrator_inner(
         // Immediate straggler: the event that fired this trigger is at/below the
         // watermark (a late insert below the high-water mark — interleaved snowflake
         // ids).  It is not in the `> watermark` load below, so apply it directly.
-        // `command.completed`/`failed` are the only types that trigger, so this
+        // Only a command's outcome triggers (`command.completed`/`failed`, or a
+        // callback's `call.done`), so this
         // catches the cursor-relevant stragglers (body completions) with no COUNT
         // and no rebuild.  Idempotent: cursor counters are gated by the
         // `cursor_issued`/`cursor_completed` id-sets.
@@ -7809,6 +7844,52 @@ mod event_seq_tests {
             ev("command.failed", "s", Some("2"), serde_json::json!({})),
         ];
         assert!(validate_event_seq(&failed).is_err());
+    }
+
+    /// noetl/server#669: both ingests drive on a failure as well as on a
+    /// completion, and never on the orchestrate meta-step.
+    #[test]
+    fn a_failure_fires_the_drive_on_both_ingests() {
+        let none = serde_json::Value::Null;
+        let fires = |step: &str, event_type: &str| fires_drive(step, event_type, None, &none);
+        assert!(fires("s", "command.completed"));
+        assert!(fires("s", "command.failed"));
+        for other in ["command.claimed", "command.started", "call.done"] {
+            assert!(!fires("s", other), "{other}");
+        }
+        let meta_step = noetl_orchestrate_core::state::WorkflowState::ORCHESTRATE_META_STEP;
+        assert!(!fires(meta_step, "command.completed"));
+        assert!(!fires(meta_step, "command.failed"));
+
+        // A callback's `call.done` drives, by its marker or by its payload.
+        let marker = serde_json::json!({ "resumed_by": "container_callback" });
+        let job = serde_json::json!({ "job_name": "j", "terminal_state": "failed" });
+        assert!(fires_drive("s", "call.done", Some(&marker), &none));
+        assert!(fires_drive("s", "call.done", None, &job));
+        assert!(!fires_drive(meta_step, "call.done", Some(&marker), &job));
+        assert!(!fires_drive("s", "command.started", Some(&marker), &job));
+        let ordinary = serde_json::json!({ "command_id": "1:s:2", "result": {} });
+        assert!(!fires_drive("s", "call.done", Some(&ordinary), &ordinary));
+
+        // The handlers need a database, so their use of it is read from source.
+        let src = include_str!("events.rs");
+        for (handler, call) in [
+            (
+                "pub async fn handle_batch_events(",
+                "fires_drive(&item.step, &item.event_type, None, &item.payload)",
+            ),
+            (
+                "async fn after_event_persisted(",
+                "fires_drive( &request.step, &request.event_type, request.meta.as_ref(), \
+                 &request.payload, )",
+            ),
+        ] {
+            let body = &src[src.find(handler).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            // Whitespace-insensitive: the call may span lines.
+            let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(body.contains(call), "{handler} must use `{call}`");
+        }
     }
 
     #[test]

@@ -26,6 +26,29 @@ use crate::error::{AppError, AppResult};
 
 const AGGREGATE_TYPE: &str = "orchestrator_workflow_state";
 
+/// The version of the state fold that produced a snapshot, stored beside it
+/// under [`FOLD_VERSION_KEY`]: in the row's `meta` and in the tier record.
+/// Never inside `WorkflowState`, whose canonical digest must not move.
+///
+/// Bump it when `WorkflowState::apply_event` starts to track something that an
+/// older snapshot cannot supply, and extend [`must_refold`] to say which old
+/// snapshots are then unusable.
+///
+/// - absent (0): before orchestrate-core 0.3.9; a loop's per-iteration
+///   failures and parked iterations are not recorded.
+/// - 1: they are (noetl/server#669).
+pub const FOLD_VERSION: i64 = 1;
+
+/// Where [`FOLD_VERSION`] is stored.
+pub const FOLD_VERSION_KEY: &str = "fold_version";
+
+/// The fold version recorded in a snapshot's metadata, 0 when there is none.
+pub fn fold_version_of(meta: &serde_json::Value) -> i64 {
+    meta.get(FOLD_VERSION_KEY)
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+}
+
 /// A snapshot loaded back from the store.
 pub struct LoadedSnapshot {
     pub state: WorkflowState,
@@ -53,6 +76,20 @@ pub struct LoadedSnapshot {
     /// it forward would invite a second comparison against a value that is by
     /// then trivially equal.
     pub checksum: Option<String>,
+    /// The [`FOLD_VERSION`] it was written with, 0 for one without a marker.
+    pub fold_version: i64,
+}
+
+/// The `meta` column of a snapshot row.
+fn snapshot_meta(
+    applied_count: i64,
+    routing_meta: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "applied_count": applied_count,
+        "routing_meta": routing_meta,
+        FOLD_VERSION_KEY: FOLD_VERSION,
+    })
 }
 
 /// Upsert the orchestrator state snapshot for an execution.
@@ -93,10 +130,7 @@ pub async fn save(
         let bytes = serde_json::to_vec(&snapshot).unwrap_or_default();
         hex::encode(Sha256::digest(&bytes))
     };
-    let meta = serde_json::json!({
-        "applied_count": applied_count,
-        "routing_meta": routing_meta,
-    });
+    let meta = snapshot_meta(applied_count, routing_meta);
 
     sqlx::query(
         r#"
@@ -253,6 +287,8 @@ pub async fn load_latest(
                     updated_at: chrono::Utc::now(),
                     routing_meta: None,
                     checksum: None,
+                    // Served only when a re-fold by THIS binary agreed.
+                    fold_version: FOLD_VERSION,
                 }))
             }
             Err(e) => {
@@ -311,6 +347,7 @@ pub async fn load_latest(
                         updated_at: served.updated_at,
                         routing_meta: served.routing_meta,
                         checksum: None,
+                        fold_version: served.fold_version,
                     }))
                 }
                 Err(e) => {
@@ -422,7 +459,20 @@ async fn load_incumbent(pool: &DbPool, execution_id: i64) -> AppResult<Option<Lo
         updated_at,
         routing_meta,
         checksum,
+        fold_version: fold_version_of(&meta),
     }))
+}
+
+/// Must a rebuild ignore this snapshot and fold the whole log instead
+/// (noetl/server#669)?
+///
+/// True for one written before [`FOLD_VERSION`] 1 that holds any loop step,
+/// even a completed one. That fold kept no failed command ids, let a sibling's
+/// `command.started` overwrite `Failed`, and counted a parked iteration as
+/// completed. An iteration may therefore have failed, or still be running, with
+/// no trace in the state.
+pub fn must_refold(fold_version: i64, state: &WorkflowState) -> bool {
+    fold_version < 1 && state.steps.values().any(|s| s.is_loop())
 }
 
 /// Diagnostic: run the recovery read BOTH ways and compare what control flow
@@ -484,6 +534,71 @@ pub async fn recovery_read_comparison(
 
 #[cfg(test)]
 mod tests {
+
+    /// noetl/server#669: which snapshots a rebuild must not fold onto.
+    #[test]
+    fn a_legacy_snapshot_with_a_loop_is_refolded() {
+        use super::{fold_version_of, must_refold, snapshot_meta, WorkflowState};
+        use noetl_orchestrate_core::state::{StepInfo, StepState};
+
+        // The two metas a load can see: before the marker, and written now.
+        let legacy = fold_version_of(&serde_json::json!({
+            "applied_count": 7, "routing_meta": null
+        }));
+        let current = fold_version_of(&snapshot_meta(7, None));
+        assert_eq!((legacy, current), (0, super::FOLD_VERSION));
+        // An unreadable `meta` column loads as null: treat it as unmarked.
+        assert_eq!(fold_version_of(&serde_json::Value::Null), 0);
+
+        let state_with = |edit: fn(&mut StepInfo)| {
+            let mut state = WorkflowState::new(1, 1);
+            let mut step = StepInfo::new("s");
+            step.iterations_expected = Some(3);
+            edit(&mut step);
+            state.steps.insert("s".to_string(), step);
+            state
+        };
+
+        // A failure hidden by a sibling's `command.started`, with no error
+        // string: nothing in the state shows it.
+        let loops = [
+            state_with(|s| s.state = StepState::CommandStarted),
+            state_with(|s| s.state = StepState::Failed),
+            // May have counted a parked iteration as completed.
+            state_with(|s| s.state = StepState::Completed),
+            state_with(|s| {
+                s.iterations_expected = None;
+                s.is_cursor = true;
+                s.state = StepState::CommandStarted;
+            }),
+            state_with(|s| {
+                s.iterations_expected = None;
+                s.is_cursor = true;
+                s.state = StepState::Completed;
+            }),
+        ];
+        for state in &loops {
+            assert!(state.steps["s"].error.is_none());
+            assert!(must_refold(legacy, state));
+            assert!(!must_refold(current, state));
+        }
+
+        // Plain steps are complete even in an old one.
+        for step_state in [StepState::Completed, StepState::Failed] {
+            let mut state = state_with(|s| s.iterations_expected = None);
+            state.steps.get_mut("s").unwrap().state = step_state;
+            assert!(!must_refold(legacy, &state));
+        }
+    }
+
+    /// The marker rides beside the state, never in it: the state's digest is
+    /// what the cross-store checks compare.
+    #[test]
+    fn the_fold_version_is_not_part_of_the_state() {
+        let state = super::WorkflowState::new(1, 1);
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get(super::FOLD_VERSION_KEY).is_none());
+    }
 
     /// noetl/server#652: a digest-matching record with no snapshot body serves
     /// nothing, so it must be `no_body`, never `served_tier`.

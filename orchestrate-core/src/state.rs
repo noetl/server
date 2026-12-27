@@ -197,6 +197,63 @@ pub struct StepInfo {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub iteration_command_ids: std::collections::BTreeSet<String>,
 
+    /// Command ids of loop iterations (or cursor claim/body sub-commands)
+    /// that reported `command.failed` (noetl/server#669).
+    ///
+    /// Non-empty means the step WILL fail, but `state` only becomes `Failed`
+    /// once every issued iteration has settled
+    /// ([`Self::loop_failure_settled`]). Until then the step stays running, so
+    /// its in-flight siblings drain before the terminal `playbook.failed`.
+    /// Always empty for non-loop steps, and omitted from the JSON when empty
+    /// so the canonical digest of a run without failures does not move.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub failed_iteration_command_ids: std::collections::BTreeSet<String>,
+
+    /// Command ids that reported `command.failed` while this step was not (yet)
+    /// known to be a loop (noetl/server#669). Two uses:
+    ///
+    /// - a plain step's `Failed` is not overwritten by a completion, or by a
+    ///   late `command.issued`, of the same command;
+    /// - a failure folded before the loop's `step.enter` is carried into
+    ///   [`Self::failed_iteration_command_ids`] when that event arrives. The
+    ///   ids stay here too, so a redelivered `step.enter` finds them again.
+    ///
+    /// Omitted from the JSON when empty, like the set above.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub failed_command_ids: std::collections::BTreeSet<String>,
+
+    /// Loop commands parked on an async callback (noetl/ai-meta#186): command
+    /// id -> the callback that resumed it, `None` while it still waits.
+    ///
+    /// A parked iteration has NOT settled: its `command.completed` only says
+    /// the external work was dispatched. The resolved entries are kept so that
+    /// neither a redelivered parked completion nor a redelivered callback
+    /// counts again. Empty for plain steps, which use `pending_callback`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parked_commands: std::collections::BTreeMap<String, Option<String>>,
+
+    /// Callbacks folded before the parked `command.completed` they end, keyed
+    /// like the values of [`Self::parked_commands`] (noetl/server#669).
+    ///
+    /// A fast Job, or event ids minted on two machines, can put the callback's
+    /// `call.done` first. Its outcome waits here and settles the command as
+    /// soon as that parks; dropping it would leave the command parked forever.
+    /// Only a real callback is recorded ([`is_callback_resume`]), never the
+    /// mid-flight `call.done` of an ordinary iteration, so a loop without
+    /// callbacks keeps its JSON and digest.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub early_callbacks: std::collections::BTreeMap<String, EarlyCallback>,
+
+    /// `event_id` of the `step.enter` that began the current pass, set only
+    /// when a completed or skipped loop is entered again (noetl/server#669).
+    ///
+    /// A rebuild replays the last 30 seconds before its snapshot, which can
+    /// include the previous pass. Its events are older than this one and are
+    /// ignored; counting them would settle the new pass early. `None` during a
+    /// first pass, whose JSON and digest therefore do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_entry_event_id: Option<i64>,
+
     /// Per-iteration result payloads collected in dispatch order.
     /// Used to assemble the aggregate result the next step sees in
     /// its render context.  Empty for non-looped steps.
@@ -307,6 +364,30 @@ pub struct CursorFrame {
     pub claim_ref: Option<String>,
 }
 
+/// The outcome of a callback that arrived before its command parked; see
+/// [`StepInfo::early_callbacks`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EarlyCallback {
+    /// The command it ends. `None` for the container callback, which only
+    /// knows the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    /// The error of a failed callback, `None` when it succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The callback's result, which becomes the iteration's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+}
+
+/// Prefix of the id recorded for a failure that carried no `command_id`.
+const SYNTHETIC_FAILURE_PREFIX: &str = "event:";
+
+/// The id a failure without a `command_id` is recorded under.
+fn synthetic_failure_id(event: &Event) -> String {
+    format!("{SYNTHETIC_FAILURE_PREFIX}{}", event.event_id)
+}
+
 impl StepInfo {
     /// Create a new step info in pending state.
     pub fn new(name: &str) -> Self {
@@ -323,6 +404,11 @@ impl StepInfo {
             uses_callback: false,
             iterations_expected: None,
             iteration_command_ids: std::collections::BTreeSet::new(),
+            failed_iteration_command_ids: std::collections::BTreeSet::new(),
+            failed_command_ids: std::collections::BTreeSet::new(),
+            parked_commands: std::collections::BTreeMap::new(),
+            early_callbacks: std::collections::BTreeMap::new(),
+            loop_entry_event_id: None,
             iteration_results: Vec::new(),
             iterations_dispatched: 0,
             counted_iteration_commands: std::collections::BTreeSet::new(),
@@ -339,10 +425,312 @@ impl StepInfo {
         self.iterations_expected.is_some()
     }
 
+    /// True for any loop step: iterator fan-out or `mode: cursor`.
+    pub fn is_loop(&self) -> bool {
+        self.is_cursor || self.is_iterator()
+    }
+
     /// Number of distinct iterations that have completed.  Always
     /// `0` for non-iterator steps.
     pub fn iterations_completed(&self) -> i32 {
         self.iteration_command_ids.len() as i32
+    }
+
+    /// True once any iteration of this loop step has failed.
+    pub fn has_iteration_failures(&self) -> bool {
+        !self.failed_iteration_command_ids.is_empty()
+    }
+
+    /// Number of distinct iterations that have failed.
+    pub fn iterations_failed(&self) -> usize {
+        self.failed_iteration_command_ids.len()
+    }
+
+    /// Number of distinct iterations that completed or failed. A command id
+    /// that reported both counts once.
+    pub fn iterations_settled(&self) -> usize {
+        self.iteration_command_ids
+            .union(&self.failed_iteration_command_ids)
+            .count()
+    }
+
+    /// True when an iteration has failed AND nothing issued is still in
+    /// flight, i.e. the step can become `Failed` (noetl/server#669).
+    ///
+    /// Iterator loops compare against what was *issued*, not
+    /// `iterations_expected`: a sequential loop stops at its first failure, so
+    /// its remaining iterations never run. The cap at `iterations_expected`
+    /// absorbs a `command.issued` counted twice after a snapshot restore
+    /// (`counted_iteration_commands` is not serialised).
+    pub fn loop_failure_settled(&self) -> bool {
+        if !self.has_iteration_failures() {
+            return false;
+        }
+        if self.is_cursor {
+            return self.cursor_commands_in_flight() == 0;
+        }
+        self.iterations_settled() >= self.iterations_issued()
+    }
+
+    /// Iterations issued so far, capped at `iterations_expected`.
+    fn iterations_issued(&self) -> usize {
+        let dispatched = self.iterations_dispatched.max(0);
+        let issued = self
+            .iterations_expected
+            .map_or(dispatched, |expected| dispatched.min(expected.max(0)));
+        issued as usize
+    }
+
+    /// Issued cursor commands that have neither completed nor failed.
+    ///
+    /// A failure without a `command_id` cannot be matched to the command it
+    /// belongs to, but it did end one, so each such failure accounts for one
+    /// issued command.
+    pub fn cursor_commands_in_flight(&self) -> usize {
+        let settled = self
+            .cursor_issued
+            .keys()
+            .filter(|cid| {
+                self.cursor_completed.contains(*cid)
+                    || self.failed_iteration_command_ids.contains(*cid)
+            })
+            .count();
+        let unmatched = self
+            .failed_iteration_command_ids
+            .iter()
+            .filter(|cid| cid.starts_with(SYNTHETIC_FAILURE_PREFIX))
+            .count();
+        let issued = self.cursor_issued.len();
+        issued.saturating_sub(settled + unmatched)
+    }
+
+    /// Does a SEQUENTIAL iterator loop have its one command in flight?
+    ///
+    /// Compares against what was issued, not `iterations_expected`: once a step
+    /// has failed the remaining iterations are never dispatched.
+    ///
+    /// A restored state can count a `command.issued` twice
+    /// (`counted_iteration_commands` is not serialised), which reads as an
+    /// iteration that never existed. The ids counted since the restore tell
+    /// the two apart: the newest issued id is always among them, and in a
+    /// sequential loop only that one can be in flight.
+    pub fn sequential_iteration_in_flight(&self) -> bool {
+        let counted = &self.counted_iteration_commands;
+        !self.has_iteration_failures()
+            && self.iterations_settled() < self.iterations_issued()
+            && (counted.is_empty()
+                || counted
+                    .iter()
+                    .any(|cid| !self.iteration_command_ids.contains(cid)))
+    }
+
+    /// Does this event belong to an earlier pass of a re-entered loop?
+    fn predates_loop_entry(&self, event: &Event) -> bool {
+        self.loop_entry_event_id
+            .is_some_and(|entry_id| event.event_id < entry_id)
+    }
+
+    /// Record a completed iteration and its `result`; a repeated command id
+    /// counts once. The step completes with its last expected iteration,
+    /// unless one failed.
+    fn complete_iteration(
+        &mut self,
+        cid: Option<String>,
+        result: Option<serde_json::Value>,
+        event: &Event,
+    ) {
+        if let Some(cid) = cid {
+            // First time we've seen this iteration? Append its result in
+            // arrival order.
+            if self.iteration_command_ids.insert(cid) {
+                if let Some(result) = result {
+                    self.iteration_results.push(result);
+                }
+            }
+        }
+        if self.has_iteration_failures() {
+            // noetl/server#669: failure wins. Never Completed; Failed once the
+            // last issued sibling reports.
+            self.settle_loop_failure(event.timestamp);
+        } else if self.iterations_completed() >= self.iterations_expected.unwrap_or(0) {
+            self.state = StepState::Completed;
+            self.completed_at = Some(event.timestamp);
+            self.completed_event_id = Some(event.event_id);
+            // Aggregate result = list of per-iteration results in arrival
+            // order (may not match dispatch index in parallel mode — see R3b
+            // follow-up).
+            self.result = Some(serde_json::Value::Array(self.iteration_results.clone()));
+        }
+        // Mid-iteration: leave `state` at whatever command.started /
+        // command.claimed last set it to so `is_step_completed` is false.
+    }
+
+    /// Correlate a completed cursor sub-command to its frame (claim done / one
+    /// more body row done). A command never issued, or already completed, is
+    /// ignored.
+    fn complete_cursor_command(&mut self, cid: &str) {
+        let Some((phase, frame)) = self.cursor_issued.get(cid).cloned() else {
+            return;
+        };
+        if self.cursor_completed.insert(cid.to_string()) {
+            let f = self.cursor_frames.entry(frame).or_default();
+            if phase == "claim" {
+                f.claim_completed = true;
+            } else if phase == "body" {
+                f.body_completed += 1;
+            }
+        }
+    }
+
+    /// Has this loop command completed or failed?
+    fn loop_command_settled(&self, cid: &str) -> bool {
+        self.iteration_command_ids.contains(cid)
+            || self.cursor_completed.contains(cid)
+            || self.failed_iteration_command_ids.contains(cid)
+    }
+
+    /// Park one loop command on its async callback (noetl/ai-meta#186), unless
+    /// it already settled or was already resumed (a redelivery). A callback
+    /// that got here first settles it at once.
+    fn park_loop_command(&mut self, cid: String, event: &Event) {
+        self.uses_callback = true;
+        if self.loop_command_settled(&cid) || self.parked_commands.contains_key(&cid) {
+            return;
+        }
+        let Some((callback, early)) = self.take_early_callback(&cid) else {
+            self.parked_commands.insert(cid, None);
+            return;
+        };
+        self.parked_commands.insert(cid.clone(), Some(callback));
+        self.settle_callback(cid, early.error, early.result, event);
+    }
+
+    /// The early callback that ends command `cid`: the one naming it, else any
+    /// one that names no command (see [`Self::receive_callback`]).
+    fn take_early_callback(&mut self, cid: &str) -> Option<(String, EarlyCallback)> {
+        let find = |command_id: Option<&str>| {
+            self.early_callbacks
+                .iter()
+                .find(|(_, early)| early.command_id.as_deref() == command_id)
+                .map(|(callback, _)| callback.clone())
+        };
+        let callback = find(Some(cid)).or_else(|| find(None))?;
+        self.early_callbacks.remove_entry(&callback)
+    }
+
+    /// Fold a loop step's `call.done`: if it is the callback of a parked
+    /// command, settle that command with the callback's outcome.
+    ///
+    /// The await-park resume names its command. The container callback does not
+    /// (its route only knows the step), so it ends any one command still
+    /// waiting: the loop needs the number of outstanding ones, not which Job
+    /// was whose. A callback delivered again is recognised by its Job name or
+    /// event id. One that finds no parked command is kept for the command that
+    /// has yet to park. An ordinary mid-flight `call.done` changes nothing.
+    fn receive_callback(&mut self, cid: Option<&str>, event: &Event) {
+        let callback = callback_context(event)
+            .and_then(|c| c.get("job_name"))
+            .and_then(|v| v.as_str())
+            .map_or_else(|| format!("event:{}", event.event_id), str::to_string);
+        if self.early_callbacks.contains_key(&callback)
+            || self
+                .parked_commands
+                .values()
+                .any(|by| by.as_ref() == Some(&callback))
+        {
+            return;
+        }
+
+        let waiting = match cid {
+            Some(cid) => match self.parked_commands.get(cid) {
+                Some(None) => Some(cid.to_string()),
+                Some(Some(_)) => return, // already resumed
+                None => None,
+            },
+            None => self
+                .parked_commands
+                .iter()
+                .find(|(cid, by)| by.is_none() && !self.failed_iteration_command_ids.contains(*cid))
+                .map(|(cid, _)| cid.clone()),
+        };
+        if let Some(cid) = waiting {
+            self.parked_commands.insert(cid.clone(), Some(callback));
+            self.settle_callback(cid, callback_error(event), event.result.clone(), event);
+            return;
+        }
+
+        if !is_callback_resume(event)
+            || self.state == StepState::Completed
+            || cid.is_some_and(|cid| self.loop_command_settled(cid))
+        {
+            return;
+        }
+        if cid.is_none() {
+            // Every command still waiting has failed meanwhile: this is the
+            // late callback of one of them, not an early one.
+            if let Some(by) = self.parked_commands.values_mut().find(|by| by.is_none()) {
+                *by = Some(callback);
+                return;
+            }
+        }
+        self.early_callbacks.insert(
+            callback,
+            EarlyCallback {
+                command_id: cid.map(str::to_string),
+                error: callback_error(event),
+                result: event.result.clone(),
+            },
+        );
+    }
+
+    /// Settle a parked loop command with its callback's outcome: failed when
+    /// there is an `error`, else completed with `result`. `event` is the one
+    /// being folded, the callback or the late parked completion.
+    fn settle_callback(
+        &mut self,
+        cid: String,
+        error: Option<String>,
+        result: Option<serde_json::Value>,
+        event: &Event,
+    ) {
+        if let Some(error) = error {
+            self.failed_iteration_command_ids.insert(cid);
+            // A loop keeps its first error, as in the `command.failed` arm.
+            if self.error.is_none() {
+                self.error = Some(error);
+            }
+            self.settle_loop_failure(event.timestamp);
+        } else if self.is_cursor {
+            self.complete_cursor_command(&cid);
+            self.settle_loop_failure(event.timestamp);
+        } else {
+            self.complete_iteration(Some(cid), result, event);
+        }
+    }
+
+    /// Mark the step `Failed` if its loop failure has settled; returns whether
+    /// it has. `completed_at` is stamped only on the transition, so replaying
+    /// an event does not move it.
+    fn settle_loop_failure(&mut self, at: DateTime<Utc>) -> bool {
+        if !self.loop_failure_settled() {
+            return false;
+        }
+        if self.state != StepState::Failed {
+            self.state = StepState::Failed;
+            self.completed_at = Some(at);
+        }
+        true
+    }
+
+    /// Apply a `command.claimed` / `command.started` transition, unless the
+    /// step already finished. These events can be folded after the step's
+    /// terminal one; letting them win would put a finished step back to
+    /// running with nothing left to finish it (noetl/server#669). A real
+    /// re-entry goes through `step.enter` / `command.issued`, which do reset.
+    fn mark_progress(&mut self, state: StepState) {
+        if !matches!(self.state, StepState::Completed | StepState::Failed) {
+            self.state = state;
+        }
     }
 }
 
@@ -439,6 +827,66 @@ pub fn is_parked_on_callback(event: &Event) -> bool {
         .or_else(|| marker(event.context.as_ref()))
         .or_else(|| marker(event.meta.as_ref()))
         .unwrap_or(false)
+}
+
+/// Is this `call.done` payload the resume of a command parked on an async
+/// callback, rather than the mid-flight `call.done` every ordinary command
+/// emits?
+///
+/// The server's resumes stamp `meta.resumed_by` (`await_park`,
+/// `container_callback`). A container callback written before that marker is
+/// recognised by its payload: the Job's name and terminal state.
+pub fn is_callback_resume_payload(
+    meta: Option<&serde_json::Value>,
+    context: Option<&serde_json::Value>,
+) -> bool {
+    fn has(v: Option<&serde_json::Value>, key: &str) -> bool {
+        v.and_then(|v| v.get(key)).is_some_and(|v| v.is_string())
+    }
+    has(meta, "resumed_by") || (has(context, "job_name") && has(context, "terminal_state"))
+}
+
+/// [`is_callback_resume_payload`] of a folded event.
+pub fn is_callback_resume(event: &Event) -> bool {
+    is_callback_resume_payload(event.meta.as_ref(), callback_context(event))
+}
+
+/// `result.context`, where a callback carries its outcome.
+fn callback_context(event: &Event) -> Option<&serde_json::Value> {
+    event.result.as_ref().and_then(|r| r.get("context"))
+}
+
+/// The error of a callback that reports a failure, `None` for a success.
+///
+/// `handlers/container_callback.rs` writes `FAILED` as both the event's and the
+/// result's status, and one of the `failed*` values as `terminal_state`.
+fn callback_error(event: &Event) -> Option<String> {
+    fn text(v: Option<&serde_json::Value>, key: &str) -> Option<String> {
+        v.and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+    fn failed(status: &str) -> bool {
+        status.eq_ignore_ascii_case("FAILED") || status.eq_ignore_ascii_case("ERROR")
+    }
+    let result = event.result.as_ref();
+    let context = callback_context(event);
+    let terminal_state = text(context, "terminal_state").filter(|s| s.starts_with("failed"));
+    let is_failure = failed(&event.status)
+        || text(result, "status").is_some_and(|s| failed(&s))
+        || terminal_state.is_some();
+    if !is_failure {
+        return None;
+    }
+    let error = text(result, "error").or_else(|| text(context, "error"));
+    Some(error.unwrap_or_else(|| {
+        let state = terminal_state.unwrap_or_else(|| "failed".to_string());
+        match text(context, "reason") {
+            Some(reason) => format!("callback {state}: {reason}"),
+            None => format!("callback {state}"),
+        }
+    }))
 }
 
 pub fn extract_command_id(event: &Event) -> Option<String> {
@@ -638,7 +1086,9 @@ impl WorkflowState {
                         .steps
                         .entry(name.clone())
                         .or_insert_with(|| StepInfo::new(name));
-                    step.state = StepState::Entered;
+                    if step.predates_loop_entry(event) {
+                        return;
+                    }
                     step.entered_at = Some(event.timestamp);
                     // R3b iterator fan-out: orchestrator stamps the
                     // iteration total onto the step.enter event so
@@ -670,7 +1120,34 @@ impl WorkflowState {
                                 .and_then(|c| c.get("iterations_expected"))
                                 .and_then(|v| v.as_i64())
                         });
+                    let was_loop = step.is_loop();
+                    // noetl/server#669: does this event re-enter a loop that
+                    // finished an earlier pass? `Skipped` counts too: a cycle
+                    // in between may have skipped the loop, which keeps the
+                    // counts of the pass before. Not on a redelivery: while the
+                    // loop runs it is neither, and once it has completed, its
+                    // own `step.enter` is older than the completing event.
+                    let redelivered = step
+                        .completed_event_id
+                        .is_some_and(|done| event.event_id <= done);
+                    let re_entered = was_loop
+                        && matches!(step.state, StepState::Completed | StepState::Skipped)
+                        && !redelivered;
                     if let Some(total) = total {
+                        // The earlier pass's counts would settle this one at
+                        // once, so start from zero, as the cursor branch below
+                        // does. `result` stays until the new pass replaces it
+                        // (loop variables read it).
+                        if re_entered && step.is_iterator() {
+                            step.loop_entry_event_id = Some(event.event_id);
+                            step.iteration_command_ids.clear();
+                            step.failed_iteration_command_ids.clear();
+                            step.iteration_results.clear();
+                            step.iterations_dispatched = 0;
+                            step.counted_iteration_commands.clear();
+                            step.parked_commands.clear();
+                            step.early_callbacks.clear();
+                        }
                         step.iterations_expected = Some(total as i32);
                     }
                     // noetl/ai-meta#100: mark cursor-loop steps from the
@@ -691,12 +1168,18 @@ impl WorkflowState {
                         .unwrap_or(false);
                     if cursor_marked {
                         step.is_cursor = true;
+                        if re_entered {
+                            step.loop_entry_event_id = Some(event.event_id);
+                        }
                         // Loop-back re-entry: a fresh step.enter resets frame
                         // tracking so the re-run's frame 0 doesn't merge with a
                         // prior drained run's frames.
                         step.cursor_issued.clear();
                         step.cursor_completed.clear();
                         step.cursor_frames.clear();
+                        step.failed_iteration_command_ids.clear();
+                        step.parked_commands.clear();
+                        step.early_callbacks.clear();
                         // noetl/server#617: the frame limits resolved at
                         // entry (same dual-shape read). Read only from the
                         // orchestrator-owned key, never from user-named
@@ -718,6 +1201,27 @@ impl WorkflowState {
                         step.cursor_frame_limits = limit("max_rows")
                             .zip(limit("row_concurrency"))
                             .map(|(rows, conc)| (rows.max(1), conc.max(1) as usize));
+                    }
+                    // noetl/server#669: an iteration's failure can be folded
+                    // before this event says the step is a loop. Carry it over,
+                    // or the loop would wait for it forever.
+                    if step.is_loop() {
+                        if !was_loop
+                            && step.state == StepState::Failed
+                            && step.failed_command_ids.is_empty()
+                        {
+                            // Failed before the ids were recorded.
+                            step.failed_command_ids.insert(synthetic_failure_id(event));
+                        }
+                        step.failed_iteration_command_ids
+                            .extend(step.failed_command_ids.iter().cloned());
+                    }
+                    // noetl/server#669: a worker's own per-iteration
+                    // `step.enter` must not reopen a settled loop failure, nor
+                    // any `step.enter` a failed plain step.
+                    let failed_plain = !step.is_loop() && step.state == StepState::Failed;
+                    if !step.settle_loop_failure(event.timestamp) && !failed_plain {
+                        step.state = StepState::Entered;
                     }
                 }
             }
@@ -743,6 +1247,10 @@ impl WorkflowState {
                         .steps
                         .entry(name.clone())
                         .or_insert_with(|| StepInfo::new(name));
+                    // A replayed skip must not end the pass entered after it.
+                    if step.predates_loop_entry(event) {
+                        return;
+                    }
                     step.state = StepState::Skipped;
                     step.entered_at = Some(event.timestamp);
                     step.completed_at = Some(event.timestamp);
@@ -767,7 +1275,9 @@ impl WorkflowState {
                         .steps
                         .entry(name.clone())
                         .or_insert_with(|| StepInfo::new(name));
-                    step.state = StepState::CommandIssued;
+                    if step.predates_loop_entry(event) {
+                        return;
+                    }
                     // #76: track dispatched iteration count for
                     // sequential-mode guard in orchestrator.rs.
                     // noetl/ai-meta#335 — dedup on `command_id`.
@@ -794,6 +1304,12 @@ impl WorkflowState {
                             None => step.iterations_dispatched += 1,
                         }
                     }
+                    // The issue of a command that already failed, folded late.
+                    let already_failed = !step.is_loop()
+                        && step.state == StepState::Failed
+                        && cid
+                            .as_ref()
+                            .is_some_and(|cid| step.failed_command_ids.contains(cid));
                     if let (Some((phase, frame)), Some(cid)) = (cursor_meta, cid) {
                         if step
                             .cursor_issued
@@ -806,6 +1322,13 @@ impl WorkflowState {
                             }
                         }
                     }
+                    // noetl/server#669: decided after the accounting above. A
+                    // command issued into a failed loop reopens the drain,
+                    // unless it is already settled (its outcome was folded
+                    // first, or this is a replay).
+                    if !step.settle_loop_failure(event.timestamp) && !already_failed {
+                        step.state = StepState::CommandIssued;
+                    }
                 }
             }
             "command.claimed" => {
@@ -814,7 +1337,10 @@ impl WorkflowState {
                         .steps
                         .entry(name.clone())
                         .or_insert_with(|| StepInfo::new(name));
-                    step.state = StepState::CommandClaimed;
+                    if step.predates_loop_entry(event) {
+                        return;
+                    }
+                    step.mark_progress(StepState::CommandClaimed);
                 }
             }
             "command.started" | "action_started" => {
@@ -823,7 +1349,10 @@ impl WorkflowState {
                         .steps
                         .entry(name.clone())
                         .or_insert_with(|| StepInfo::new(name));
-                    step.state = StepState::CommandStarted;
+                    if step.predates_loop_entry(event) {
+                        return;
+                    }
+                    step.mark_progress(StepState::CommandStarted);
                     if let Some(attempt) = event.attempt {
                         step.attempt = attempt;
                     }
@@ -857,22 +1386,22 @@ impl WorkflowState {
                         .steps
                         .entry(name.clone())
                         .or_insert_with(|| StepInfo::new(name));
+                    if step.predates_loop_entry(event) {
+                        return;
+                    }
 
                     if step.is_cursor && !is_drain {
                         if let Some(cid) = cid {
-                            if let Some((phase, frame)) = step.cursor_issued.get(&cid).cloned() {
-                                if step.cursor_completed.insert(cid) {
-                                    let f = step.cursor_frames.entry(frame).or_default();
-                                    if phase == "claim" {
-                                        f.claim_completed = true;
-                                    } else if phase == "body" {
-                                        f.body_completed += 1;
-                                    }
-                                }
+                            if is_parked_on_callback(event) {
+                                step.park_loop_command(cid, event);
+                            } else {
+                                step.complete_cursor_command(&cid);
                             }
                         }
                         // Cursor sub-command completion — record nothing toward
                         // step completion; the drive block re-claims / drains.
+                        // The last one in flight settles a failed loop (#669).
+                        step.settle_loop_failure(event.timestamp);
                         return;
                     }
 
@@ -889,31 +1418,23 @@ impl WorkflowState {
                     // `iterations_expected` distinct command_ids
                     // complete.  Non-iterator steps continue to
                     // complete on the first command.completed.
-                    if let Some(expected) = step.iterations_expected {
-                        let command_id = extract_command_id(event);
-                        if let Some(cid) = command_id {
-                            // First time we've seen this iteration?
-                            // Append its result in arrival order.
-                            if step.iteration_command_ids.insert(cid) {
-                                if let Some(result) = event.result.clone() {
-                                    step.iteration_results.push(result);
-                                }
+                    if step.is_iterator() {
+                        match cid {
+                            // Parked is not finished: it counts when its
+                            // callback's `call.done` arrives (below).
+                            Some(cid) if is_parked_on_callback(event) => {
+                                step.park_loop_command(cid, event);
                             }
+                            cid => step.complete_iteration(cid, event.result.clone(), event),
                         }
-                        if step.iterations_completed() >= expected {
-                            step.state = StepState::Completed;
-                            step.completed_at = Some(event.timestamp);
-                            step.completed_event_id = Some(event.event_id);
-                            // Aggregate result = list of per-iteration
-                            // results in arrival order (may not match
-                            // dispatch index in parallel mode — see
-                            // R3b follow-up).
-                            step.result =
-                                Some(serde_json::Value::Array(step.iteration_results.clone()));
-                        }
-                        // Mid-iteration: leave step.state at whatever
-                        // command.started / command.claimed last set
-                        // it to so `is_step_completed` returns false.
+                    } else if step.has_iteration_failures() {
+                        // A cursor drain racing a failure: failure wins (#669).
+                        step.settle_loop_failure(event.timestamp);
+                    } else if step.state == StepState::Failed
+                        && cid.is_some_and(|cid| step.failed_command_ids.contains(&cid))
+                    {
+                        // noetl/server#669: this very command already failed.
+                        // Failure wins, as it does for a loop iteration.
                     } else if is_parked_on_callback(event) {
                         // noetl/ai-meta#186 — the step is NOT finished.
                         //
@@ -986,12 +1507,15 @@ impl WorkflowState {
                         .steps
                         .entry(name.clone())
                         .or_insert_with(|| StepInfo::new(name));
+                    if step.predates_loop_entry(event) {
+                        return;
+                    }
                     // noetl/ai-meta#100: cursor sub-command call.done results
                     // must not overwrite the cursor step's result (the drive
                     // block sets it on drain).
                     if step.is_cursor {
-                        if let Some(cid) = cid {
-                            if let Some((phase, frame)) = step.cursor_issued.get(&cid).cloned() {
+                        if let Some(cid) = &cid {
+                            if let Some((phase, frame)) = step.cursor_issued.get(cid).cloned() {
                                 if phase == "claim" {
                                     let f = step.cursor_frames.entry(frame).or_default();
                                     if let Some(rows) = rows {
@@ -1002,16 +1526,21 @@ impl WorkflowState {
                                 }
                             }
                         }
+                        // The callback of a parked claim/body ends it.
+                        step.receive_callback(cid.as_deref(), event);
                         return;
                     }
                     // For iterator steps the iteration-aware branch
                     // in command.completed builds the per-iteration
-                    // result array; leave it alone here.  Plain steps
-                    // get their data attached.
-                    if step.iterations_expected.is_none() {
-                        if let Some(result) = event.result.clone() {
-                            step.result = Some(result);
-                        }
+                    // result array; leave it alone here, except that the
+                    // callback of a parked iteration is what settles it.
+                    if step.is_iterator() {
+                        step.receive_callback(cid.as_deref(), event);
+                        return;
+                    }
+                    // Plain steps get their data attached.
+                    if let Some(result) = event.result.clone() {
+                        step.result = Some(result);
                     }
 
                     // noetl/ai-meta#186 — the resume.
@@ -1042,8 +1571,24 @@ impl WorkflowState {
                         .steps
                         .entry(name.clone())
                         .or_insert_with(|| StepInfo::new(name));
-                    step.state = StepState::Failed;
-                    step.completed_at = Some(event.timestamp);
+                    if step.predates_loop_entry(event) {
+                        return;
+                    }
+                    let is_loop = step.is_loop();
+                    let failed_id = extract_command_id(event)
+                        .filter(|cid| !cid.is_empty())
+                        .unwrap_or_else(|| synthetic_failure_id(event));
+                    if is_loop {
+                        // noetl/server#669: one iteration failed. Record it,
+                        // and fail the step only when its issued siblings have
+                        // settled; until then it stays running and drains.
+                        step.failed_iteration_command_ids.insert(failed_id);
+                        step.settle_loop_failure(event.timestamp);
+                    } else {
+                        step.failed_command_ids.insert(failed_id);
+                        step.state = StepState::Failed;
+                        step.completed_at = Some(event.timestamp);
+                    }
                     // noetl/ai-meta#186 — a parked step whose external work
                     // FAILED must unpark too.  Leaving `pending_callback` set on
                     // a failure would keep the step out of every terminal path
@@ -1069,7 +1614,11 @@ impl WorkflowState {
                                     .and_then(|v| v.as_str())
                             });
                         if let Some(error) = err_value {
-                            step.error = Some(error.to_string());
+                            // A loop keeps its first error: the later ones
+                            // arrive while it drains.
+                            if !is_loop || step.error.is_none() {
+                                step.error = Some(error.to_string());
+                            }
                         }
                     }
                 }
@@ -3129,5 +3678,813 @@ mod digest_invariance_tests {
         v.as_object_mut().unwrap().remove("cursor_frame_limits");
         let step: StepInfo = serde_json::from_value(v).unwrap();
         assert_eq!(step.cursor_frame_limits, None);
+    }
+}
+
+/// noetl/server#669: a failed loop iteration drains its issued siblings, then
+/// fails the step once. The drive-level half is in `orchestrator.rs`.
+#[cfg(test)]
+mod loop_failure_tests {
+    use super::*;
+
+    /// An event of step `looped`; `id` is also its timestamp in seconds.
+    fn ev(id: i64, event_type: &str, cid: &str) -> Event {
+        Event {
+            event_id: id,
+            execution_id: 1,
+            catalog_id: 2,
+            event_type: event_type.to_string(),
+            node_name: Some("looped".to_string()),
+            status: String::new(),
+            context: None,
+            result: None,
+            meta: Some(serde_json::json!({ "command_id": cid })),
+            timestamp: at(id),
+            parent_execution_id: None,
+            attempt: None,
+        }
+    }
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    fn failed(id: i64, cid: &str, error: &str) -> Event {
+        let mut e = ev(id, "command.failed", cid);
+        e.result = Some(serde_json::json!({ "context": { "error": error } }));
+        e
+    }
+
+    fn enter(id: i64, context: serde_json::Value) -> Event {
+        let mut e = ev(id, "step.enter", "");
+        e.meta = None;
+        e.result = Some(serde_json::json!({ "status": "ENTERED", "context": context }));
+        e
+    }
+
+    /// A loop expecting `expected` iterations, with `issued` of them (`i0`, ...)
+    /// in flight. Uses event ids 1 to `issued + 1`.
+    fn loop_state(expected: i32, issued: i64) -> WorkflowState {
+        let mut state = WorkflowState::new(1, 2);
+        state.apply_event(&enter(
+            1,
+            serde_json::json!({ "iterations_expected": expected }),
+        ));
+        for i in 0..issued {
+            state.apply_event(&ev(2 + i, "command.issued", &format!("i{i}")));
+        }
+        state
+    }
+
+    /// The issue of a cursor sub-command of frame 0.
+    fn cursor_issue(id: i64, cid: &str, phase: &str) -> Event {
+        let mut e = ev(id, "command.issued", cid);
+        e.meta = Some(serde_json::json!({
+            "command_id": cid, "cursor": { "phase": phase, "frame": 0 }
+        }));
+        e
+    }
+
+    /// A cursor loop whose claim `c0` is done and whose bodies `b0` and `b1`
+    /// are in flight. Uses event ids 1 to 5.
+    fn cursor_state() -> WorkflowState {
+        let mut state = WorkflowState::new(1, 2);
+        state.apply_event(&enter(1, serde_json::json!({ "__cursor_loop": true })));
+        state.apply_event(&cursor_issue(2, "c0", "claim"));
+        state.apply_event(&ev(3, "command.completed", "c0"));
+        state.apply_event(&cursor_issue(4, "b0", "body"));
+        state.apply_event(&cursor_issue(5, "b1", "body"));
+        state
+    }
+
+    /// A `command.completed` that only says the command is parked.
+    fn parked(id: i64, cid: &str) -> Event {
+        let mut e = ev(id, "command.completed", cid);
+        e.result = Some(serde_json::json!({ "context": { "pending_callback": true } }));
+        e
+    }
+
+    fn looped(state: &WorkflowState) -> &StepInfo {
+        &state.steps["looped"]
+    }
+
+    #[test]
+    fn a_failed_iteration_drains_its_siblings_before_the_step_fails() {
+        let mut state = loop_state(3, 3);
+        state.apply_event(&failed(10, "i0", "boom"));
+        assert!(looped(&state).has_iteration_failures());
+        assert!(!looped(&state).loop_failure_settled());
+        assert!(state.has_running_steps() && !state.is_step_done("looped"));
+
+        // A sibling's progress must not hide the failure.
+        state.apply_event(&ev(11, "command.claimed", "i1"));
+        state.apply_event(&ev(12, "command.started", "i1"));
+        assert_eq!(looped(&state).iterations_failed(), 1);
+
+        state.apply_event(&ev(13, "command.completed", "i1"));
+        assert!(state.has_running_steps(), "i2 is still in flight");
+        assert_eq!(looped(&state).iterations_settled(), 2);
+
+        state.apply_event(&ev(14, "command.completed", "i2"));
+        let step = looped(&state);
+        assert_eq!(step.state, StepState::Failed);
+        assert_eq!(step.completed_at, Some(at(14)));
+        assert_eq!(step.error.as_deref(), Some("boom"));
+        assert!(!state.has_running_steps());
+    }
+
+    #[test]
+    fn late_progress_events_do_not_reopen_a_settled_failure() {
+        let mut state = loop_state(2, 2);
+        state.apply_event(&failed(10, "i0", "boom"));
+        state.apply_event(&ev(11, "command.completed", "i1"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+
+        // `step.enter` is the worker's per-iteration one: no loop markers.
+        // `command.issued` is a replay of one already counted.
+        for (id, event_type) in [
+            (12, "command.claimed"),
+            (13, "command.started"),
+            (14, "step.enter"),
+            (15, "command.issued"),
+            (16, "step.exit"),
+            (17, "command.completed"),
+        ] {
+            state.apply_event(&ev(id, event_type, "i1"));
+            assert_eq!(looped(&state).state, StepState::Failed, "{event_type}");
+            assert_eq!(looped(&state).completed_at, Some(at(11)), "{event_type}");
+        }
+    }
+
+    #[test]
+    fn every_iteration_failing_settles_once_and_keeps_the_first_error() {
+        let mut state = loop_state(3, 3);
+        state.apply_event(&failed(10, "i0", "first"));
+        // The same failure delivered again is still one iteration.
+        state.apply_event(&failed(11, "i0", "first again"));
+        assert_eq!(looped(&state).iterations_failed(), 1);
+        state.apply_event(&failed(12, "i1", "second"));
+        assert!(state.has_running_steps());
+        state.apply_event(&failed(13, "i2", "third"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+        assert_eq!(looped(&state).error.as_deref(), Some("first"));
+
+        let settled = canonical_state_digest(&state);
+        state.apply_event(&failed(13, "i2", "third"));
+        assert_eq!(canonical_state_digest(&state), settled, "replay moved it");
+    }
+
+    #[test]
+    fn failure_wins_over_a_completion_of_the_same_command() {
+        // Failed, then completed: one settled iteration, not two.
+        let mut state = loop_state(2, 2);
+        state.apply_event(&failed(10, "i0", "boom"));
+        state.apply_event(&ev(11, "command.completed", "i0"));
+        assert_eq!(looped(&state).iterations_settled(), 1);
+        assert!(state.has_running_steps(), "i1 is still in flight");
+        state.apply_event(&ev(12, "command.completed", "i1"));
+        assert_eq!(looped(&state).iterations_settled(), 2);
+        assert_eq!(looped(&state).state, StepState::Failed);
+
+        // Completed, then failed, even after the whole step completed.
+        let mut state = loop_state(2, 2);
+        state.apply_event(&ev(10, "command.completed", "i0"));
+        state.apply_event(&ev(11, "command.completed", "i1"));
+        assert_eq!(looped(&state).state, StepState::Completed);
+        state.apply_event(&failed(12, "i0", "boom"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+    }
+
+    #[test]
+    fn a_sequential_loop_settles_on_its_first_failure() {
+        // Sequential: only the current iteration is ever issued.
+        let mut state = loop_state(3, 1);
+        state.apply_event(&failed(10, "i0", "boom"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+
+        let mut state = loop_state(3, 1);
+        state.apply_event(&ev(10, "command.completed", "i0"));
+        state.apply_event(&ev(11, "command.issued", "i1"));
+        state.apply_event(&failed(12, "i1", "boom"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+    }
+
+    #[test]
+    fn a_failure_settles_without_a_command_issued_or_a_command_id() {
+        let mut state = loop_state(3, 0);
+        state.apply_event(&failed(10, "i0", "boom"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+
+        for meta in [None, Some(serde_json::json!({ "command_id": "" }))] {
+            let mut state = loop_state(1, 1);
+            let mut event = failed(10, "", "boom");
+            event.meta = meta;
+            state.apply_event(&event);
+            assert_eq!(looped(&state).state, StepState::Failed);
+            assert!(looped(&state)
+                .failed_iteration_command_ids
+                .contains("event:10"));
+        }
+    }
+
+    #[test]
+    fn a_command_issued_folded_after_the_failure_reopens_the_drain() {
+        let mut state = loop_state(2, 1);
+        state.apply_event(&failed(10, "i0", "boom"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+
+        state.apply_event(&ev(11, "command.issued", "i1"));
+        assert!(state.has_running_steps(), "i1 is in flight after all");
+        state.apply_event(&ev(12, "command.completed", "i1"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+        assert_eq!(looped(&state).completed_at, Some(at(12)));
+    }
+
+    #[test]
+    fn a_cursor_loop_drains_its_issued_commands_and_resets_on_re_entry() {
+        let mut state = cursor_state();
+
+        state.apply_event(&failed(6, "b0", "boom"));
+        assert!(state.has_running_steps(), "b1 is still in flight");
+        state.apply_event(&ev(7, "command.completed", "b1"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+
+        // Even a drain exit cannot complete a failed cursor step.
+        let mut drain = ev(8, "step.exit", "");
+        drain.result = Some(serde_json::json!({ "context": { "__cursor_drained": true } }));
+        state.apply_event(&drain);
+        assert_eq!(looped(&state).state, StepState::Failed);
+
+        state.apply_event(&enter(9, serde_json::json!({ "__cursor_loop": true })));
+        assert!(!looped(&state).has_iteration_failures());
+        assert_eq!(looped(&state).state, StepState::Entered);
+    }
+
+    #[test]
+    fn a_plain_step_finishes_once_until_it_is_issued_again() {
+        for (outcome, want) in [
+            ("command.completed", StepState::Completed),
+            ("command.failed", StepState::Failed),
+        ] {
+            let mut state = WorkflowState::new(1, 2);
+            state.apply_event(&ev(1, "command.issued", "c"));
+            state.apply_event(&ev(2, outcome, "c"));
+            state.apply_event(&ev(3, "command.claimed", "c"));
+            state.apply_event(&ev(4, "command.started", "c"));
+            assert_eq!(looped(&state).state, want);
+            assert!(!looped(&state).has_iteration_failures(), "not a loop");
+
+            state.apply_event(&ev(5, "command.issued", "c2"));
+            state.apply_event(&ev(6, "command.started", "c2"));
+            assert_eq!(looped(&state).state, StepState::CommandStarted);
+        }
+    }
+
+    #[test]
+    fn a_plain_failure_wins_over_a_completion_of_the_same_command() {
+        let mut state = WorkflowState::new(1, 2);
+        state.apply_event(&ev(1, "command.issued", "c"));
+        state.apply_event(&failed(2, "c", "boom"));
+        for (id, event_type) in [
+            (3, "command.completed"),
+            (4, "step.enter"),
+            (5, "command.issued"),
+        ] {
+            state.apply_event(&ev(id, event_type, "c"));
+            assert_eq!(looped(&state).state, StepState::Failed, "{event_type}");
+            assert_eq!(looped(&state).completed_at, Some(at(2)), "{event_type}");
+        }
+
+        // Control: another command of the step does run and complete.
+        state.apply_event(&ev(6, "command.issued", "c2"));
+        assert_eq!(looped(&state).state, StepState::CommandIssued);
+        state.apply_event(&ev(7, "command.completed", "c2"));
+        assert_eq!(looped(&state).state, StepState::Completed);
+    }
+
+    #[test]
+    fn a_failure_folded_before_the_loops_step_enter_is_kept() {
+        let iterator = serde_json::json!({ "iterations_expected": 3 });
+        let cursor = serde_json::json!({ "__cursor_loop": true });
+        for (context, cid, recorded) in [
+            (&iterator, "i0", "i0"),
+            (&cursor, "i0", "i0"),
+            // Without a command id the failure is recorded under its event.
+            (&iterator, "", "event:1"),
+            (&cursor, "", "event:1"),
+        ] {
+            let mut state = WorkflowState::new(1, 2);
+            state.apply_event(&failed(1, cid, "boom"));
+            // The `step.enter` delivered twice is still one failure.
+            state.apply_event(&enter(2, context.clone()));
+            state.apply_event(&enter(2, context.clone()));
+            let step = looped(&state);
+            assert_eq!(step.iterations_failed(), 1);
+            assert!(step.failed_iteration_command_ids.contains(recorded));
+            assert_eq!(step.error.as_deref(), Some("boom"));
+            assert_eq!(step.state, StepState::Failed);
+
+            // The failed command's own issue does not reopen it. A sibling's
+            // does, until that sibling reports.
+            state.apply_event(&cursor_issue(3, "i0", "body"));
+            assert_eq!(looped(&state).state, StepState::Failed);
+            state.apply_event(&cursor_issue(4, "i1", "body"));
+            assert!(state.has_running_steps(), "i1 is in flight");
+            state.apply_event(&ev(5, "command.completed", "i1"));
+            assert_eq!(looped(&state).state, StepState::Failed);
+            assert_eq!(looped(&state).completed_at, Some(at(5)));
+        }
+    }
+
+    #[test]
+    fn a_parked_iteration_settles_on_its_callback_only() {
+        // The await-park resume names its command; the container one does not.
+        let named = ev(20, "call.done", "i0");
+        let mut unnamed = ev(20, "call.done", "");
+        unnamed.meta = None;
+        unnamed.result = Some(serde_json::json!({ "context": { "job_name": "job-1" } }));
+
+        for callback in [named, unnamed] {
+            // Beside a failed sibling.
+            let mut state = loop_state(2, 2);
+            state.apply_event(&parked(10, "i0"));
+            assert_eq!(looped(&state).iterations_settled(), 0);
+            state.apply_event(&failed(11, "i1", "boom"));
+            state.apply_event(&parked(12, "i0"));
+            assert!(state.has_running_steps(), "i0 still waits");
+            state.apply_event(&callback);
+            assert_eq!(looped(&state).iterations_settled(), 2);
+            assert_eq!(looped(&state).state, StepState::Failed);
+
+            // Without a failure the callback completes the iteration, once.
+            let mut state = loop_state(2, 2);
+            state.apply_event(&parked(10, "i0"));
+            state.apply_event(&parked(11, "i1"));
+            state.apply_event(&callback);
+            state.apply_event(&callback);
+            assert_eq!(looped(&state).iterations_completed(), 1);
+            state.apply_event(&ev(21, "call.done", "i1"));
+            assert_eq!(looped(&state).state, StepState::Completed);
+        }
+    }
+
+    #[test]
+    fn a_parked_cursor_body_settles_on_its_callback_only() {
+        let mut state = cursor_state();
+        state.apply_event(&parked(6, "b0"));
+        state.apply_event(&failed(7, "b1", "boom"));
+        assert_eq!(looped(&state).cursor_commands_in_flight(), 1);
+        assert!(state.has_running_steps(), "b0 still waits");
+        state.apply_event(&ev(8, "call.done", "b0"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+    }
+
+    #[test]
+    fn a_re_entered_loop_counts_only_its_new_pass() {
+        let mut state = loop_state(2, 2);
+        state.apply_event(&ev(10, "command.completed", "i0"));
+        state.apply_event(&ev(11, "command.completed", "i1"));
+        assert_eq!(looped(&state).state, StepState::Completed);
+
+        // The first pass's own `step.enter` delivered again resets nothing.
+        let context = serde_json::json!({ "iterations_expected": 2 });
+        state.apply_event(&enter(1, context.clone()));
+        assert_eq!(looped(&state).iterations_settled(), 2);
+        state.apply_event(&ev(11, "command.completed", "i1"));
+        assert_eq!(looped(&state).state, StepState::Completed);
+
+        state.apply_event(&enter(12, context));
+        assert_eq!(looped(&state).iterations_settled(), 0);
+        assert_eq!(looped(&state).iterations_dispatched, 0);
+        state.apply_event(&ev(13, "command.issued", "j0"));
+        state.apply_event(&ev(14, "command.issued", "j1"));
+        state.apply_event(&failed(15, "j0", "boom"));
+        assert!(state.has_running_steps(), "j1 is still in flight");
+        state.apply_event(&ev(16, "command.completed", "j1"));
+        assert_eq!(looped(&state).iterations_settled(), 2);
+        assert_eq!(looped(&state).state, StepState::Failed);
+    }
+
+    /// A container callback, as `handlers/container_callback.rs` writes it.
+    fn container_callback(id: i64, job: &str, terminal_state: &str) -> Event {
+        let status = if terminal_state == "succeeded" {
+            "COMPLETED"
+        } else {
+            "FAILED"
+        };
+        let mut e = ev(id, "call.done", "");
+        e.status = status.to_string();
+        e.meta = Some(serde_json::json!({
+            "node_type": "container", "resumed_by": "container_callback"
+        }));
+        e.result = Some(serde_json::json!({
+            "status": status,
+            "context": {
+                "terminal_state": terminal_state, "job_name": job, "reason": "why"
+            }
+        }));
+        e
+    }
+
+    /// An await-park resume, which names its command.
+    fn await_park_callback(id: i64, cid: &str) -> Event {
+        let mut e = ev(id, "call.done", cid);
+        e.status = "COMPLETED".to_string();
+        e.meta = Some(serde_json::json!({ "resumed_by": "await_park" }));
+        e.result = Some(serde_json::json!({
+            "status": "COMPLETED", "context": { "command_id": cid, "result": "child" }
+        }));
+        e
+    }
+
+    #[test]
+    fn a_failed_callback_fails_its_parked_iteration() {
+        for terminal_state in ["failed", "failed_oom", "failed_image_pull"] {
+            let mut state = loop_state(2, 2);
+            state.apply_event(&parked(10, "i0"));
+            state.apply_event(&parked(11, "i1"));
+            let callback = container_callback(12, "job-0", terminal_state);
+            state.apply_event(&callback);
+            state.apply_event(&callback);
+            assert_eq!(looped(&state).iterations_failed(), 1);
+            assert_eq!(looped(&state).iterations_completed(), 0);
+            assert!(state.has_running_steps(), "i1 still waits");
+
+            // A successful sibling cannot turn the loop into a success.
+            state.apply_event(&container_callback(13, "job-1", "succeeded"));
+            let step = looped(&state);
+            assert_eq!(step.state, StepState::Failed);
+            assert_eq!(step.completed_at, Some(at(13)));
+            assert_eq!(step.error, Some(format!("callback {terminal_state}: why")));
+        }
+
+        // The first error is kept.
+        let mut state = loop_state(2, 2);
+        state.apply_event(&parked(10, "i0"));
+        state.apply_event(&failed(11, "i1", "first"));
+        state.apply_event(&container_callback(12, "job-0", "failed"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+        assert_eq!(looped(&state).error.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn a_failed_callback_fails_its_parked_cursor_body() {
+        let mut state = cursor_state();
+        state.apply_event(&parked(6, "b0"));
+        state.apply_event(&ev(7, "command.completed", "b1"));
+        state.apply_event(&container_callback(8, "job-0", "failed"));
+        assert!(!looped(&state).cursor_completed.contains("b0"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+    }
+
+    /// Every spelling of a failed callback, and what is not one.
+    #[test]
+    fn a_callback_failure_is_read_from_the_status_or_the_terminal_state() {
+        let mut e = ev(1, "call.done", "c");
+        assert_eq!(callback_error(&e), None);
+        for status in ["FAILED", "failed", "ERROR"] {
+            e.status = status.to_string();
+            assert_eq!(callback_error(&e).as_deref(), Some("callback failed"));
+        }
+        e.status = "COMPLETED".to_string();
+        assert_eq!(callback_error(&e), None);
+        for (result, want) in [
+            (
+                serde_json::json!({ "status": "FAILED", "context": { "error": "x" } }),
+                Some("x"),
+            ),
+            (
+                serde_json::json!({ "context": { "terminal_state": "failed_oom" } }),
+                Some("callback failed_oom"),
+            ),
+            (
+                serde_json::json!({ "context": { "terminal_state": "succeeded" } }),
+                None,
+            ),
+        ] {
+            e.result = Some(result);
+            assert_eq!(callback_error(&e).as_deref(), want);
+        }
+    }
+
+    #[test]
+    fn a_callback_folded_before_its_parked_completion_settles_the_iteration() {
+        for (callback, want) in [
+            (await_park_callback(10, "i0"), StepState::Completed),
+            (
+                container_callback(10, "job-0", "succeeded"),
+                StepState::Completed,
+            ),
+            (
+                container_callback(10, "job-0", "failed_oom"),
+                StepState::Failed,
+            ),
+        ] {
+            let mut state = loop_state(1, 1);
+            state.apply_event(&callback);
+            state.apply_event(&callback);
+            assert_eq!(looped(&state).early_callbacks.len(), 1);
+            assert_eq!(looped(&state).iterations_settled(), 0);
+
+            // The outcome survives a snapshot taken in between.
+            let json = serde_json::to_string(&state).unwrap();
+            let mut state: WorkflowState = serde_json::from_str(&json).unwrap();
+
+            state.apply_event(&parked(11, "i0"));
+            let step = looped(&state);
+            assert_eq!(step.state, want);
+            assert_eq!(step.completed_at, Some(at(11)));
+            assert!(step.uses_callback && step.early_callbacks.is_empty());
+            if want == StepState::Completed {
+                // The callback's result, not the parked completion's handle.
+                assert_eq!(step.iteration_results, [callback.result.clone().unwrap()]);
+            } else {
+                assert_eq!(step.error.as_deref(), Some("callback failed_oom: why"));
+            }
+
+            // Neither event counts again.
+            let settled = canonical_state_digest(&state);
+            state.apply_event(&callback);
+            state.apply_event(&parked(11, "i0"));
+            assert_eq!(canonical_state_digest(&state), settled, "replay moved it");
+        }
+    }
+
+    #[test]
+    fn an_early_callback_settles_a_cursor_body() {
+        for (terminal_state, failed) in [("succeeded", false), ("failed", true)] {
+            let mut state = cursor_state();
+            state.apply_event(&ev(6, "command.completed", "b1"));
+            state.apply_event(&container_callback(7, "job-0", terminal_state));
+            assert_eq!(looped(&state).cursor_commands_in_flight(), 1);
+            state.apply_event(&parked(8, "b0"));
+            assert_eq!(looped(&state).cursor_commands_in_flight(), 0);
+            assert_eq!(looped(&state).state == StepState::Failed, failed);
+        }
+    }
+
+    /// A named early callback waits for its own command, not for any.
+    #[test]
+    fn an_early_callback_that_names_its_command_settles_only_that_one() {
+        let mut state = loop_state(2, 2);
+        state.apply_event(&await_park_callback(10, "i1"));
+        state.apply_event(&parked(11, "i0"));
+        assert_eq!(looped(&state).iterations_settled(), 0);
+        state.apply_event(&parked(12, "i1"));
+        assert!(looped(&state).iteration_command_ids.contains("i1"));
+        assert_eq!(looped(&state).iterations_settled(), 1);
+    }
+
+    /// The callback of a command that failed while parked is spent on it; it
+    /// must not settle a sibling that parks later.
+    #[test]
+    fn a_late_callback_of_a_failed_command_is_not_an_early_one() {
+        let mut state = loop_state(2, 2);
+        state.apply_event(&parked(10, "i0"));
+        state.apply_event(&failed(11, "i0", "boom"));
+        state.apply_event(&container_callback(12, "job-0", "failed"));
+        assert!(looped(&state).early_callbacks.is_empty());
+        state.apply_event(&parked(13, "i1"));
+        assert!(state.has_running_steps(), "i1 still waits");
+        state.apply_event(&container_callback(14, "job-1", "succeeded"));
+        assert_eq!(looped(&state).state, StepState::Failed);
+    }
+
+    /// Every ordinary iteration emits a `call.done` before its completion.
+    #[test]
+    fn an_ordinary_call_done_leaves_no_trace_in_a_loop() {
+        let mut state = loop_state(2, 2);
+        let digest = canonical_state_digest(&state);
+        let mut done = ev(10, "call.done", "i0");
+        done.status = "COMPLETED".to_string();
+        done.result = Some(serde_json::json!({
+            "status": "COMPLETED", "context": { "command_id": "i0", "result": 1 }
+        }));
+        assert!(!is_callback_resume(&done));
+        state.apply_event(&done);
+        assert_eq!(canonical_state_digest(&state), digest);
+    }
+
+    /// A rebuild replays the 30 seconds before its snapshot. When the loop was
+    /// re-entered in that window, the replay reaches into the previous pass.
+    #[test]
+    fn a_partial_replay_of_the_previous_pass_is_ignored() {
+        let context = serde_json::json!({ "iterations_expected": 2 });
+        let stale = [
+            enter(1, context.clone()),
+            ev(3, "command.issued", "i1"),
+            ev(4, "command.started", "i1"),
+            await_park_callback(5, "i1"),
+            parked(6, "i1"),
+            failed(7, "i1", "stale"),
+            ev(11, "command.completed", "i1"),
+            ev(11, "step.exit", "i1"),
+        ];
+        let mut live = loop_state(2, 2);
+        live.apply_event(&ev(10, "command.completed", "i0"));
+        live.apply_event(&ev(11, "command.completed", "i1"));
+        assert_eq!(looped(&live).loop_entry_event_id, None, "first pass");
+        live.apply_event(&enter(12, context.clone()));
+        live.apply_event(&ev(13, "command.issued", "j0"));
+        live.apply_event(&ev(14, "command.issued", "j1"));
+        assert_eq!(looped(&live).loop_entry_event_id, Some(12));
+
+        let json = serde_json::to_string(&live).unwrap();
+        let mut restored: WorkflowState = serde_json::from_str(&json).unwrap();
+        for event in &stale {
+            restored.apply_event(event);
+            assert_eq!(
+                canonical_state_digest(&restored),
+                canonical_state_digest(&live),
+                "{} {}",
+                event.event_id,
+                event.event_type
+            );
+        }
+
+        // One new iteration is not the whole pass, and nothing has failed.
+        restored.apply_event(&ev(15, "command.completed", "j0"));
+        assert!(restored.has_running_steps(), "j1 is still in flight");
+        restored.apply_event(&ev(16, "command.completed", "j1"));
+        assert_eq!(looped(&restored).state, StepState::Completed);
+
+        // The next pass moves the mark; this pass's own events are now stale.
+        restored.apply_event(&enter(17, context));
+        assert_eq!(looped(&restored).loop_entry_event_id, Some(17));
+        restored.apply_event(&ev(16, "command.completed", "j1"));
+        assert_eq!(looped(&restored).iterations_settled(), 0);
+    }
+
+    #[test]
+    fn a_re_entered_cursor_loop_ignores_the_previous_pass() {
+        let cursor = serde_json::json!({ "__cursor_loop": true });
+        let mut drain = ev(8, "step.exit", "");
+        drain.result = Some(serde_json::json!({ "context": { "__cursor_drained": true } }));
+        let mut state = cursor_state();
+        state.apply_event(&ev(6, "command.completed", "b0"));
+        state.apply_event(&ev(7, "command.completed", "b1"));
+        state.apply_event(&drain);
+        assert_eq!(looped(&state).state, StepState::Completed);
+        assert_eq!(looped(&state).loop_entry_event_id, None, "first pass");
+
+        state.apply_event(&enter(9, cursor.clone()));
+        state.apply_event(&cursor_issue(10, "d0", "claim"));
+        assert_eq!(looped(&state).loop_entry_event_id, Some(9));
+        let digest = canonical_state_digest(&state);
+        for event in [
+            enter(1, cursor),
+            cursor_issue(5, "b1", "body"),
+            failed(6, "b0", "stale"),
+            drain,
+        ] {
+            state.apply_event(&event);
+            assert_eq!(canonical_state_digest(&state), digest);
+        }
+    }
+
+    /// Pass 1 completes, pass 2 skips the loop, pass 3 runs it again.
+    #[test]
+    fn a_loop_re_entered_after_a_skip_counts_only_its_new_pass() {
+        let context = serde_json::json!({ "iterations_expected": 2 });
+        for (outcome, want) in [
+            (ev(16, "command.completed", "j0"), StepState::Completed),
+            (failed(16, "j0", "boom"), StepState::Failed),
+        ] {
+            let mut state = loop_state(2, 2);
+            state.apply_event(&ev(10, "command.completed", "i0"));
+            state.apply_event(&ev(11, "command.completed", "i1"));
+            assert_eq!(looped(&state).state, StepState::Completed);
+            state.apply_event(&ev(12, "step.skipped", ""));
+            assert_eq!(looped(&state).state, StepState::Skipped);
+
+            state.apply_event(&enter(13, context.clone()));
+            assert_eq!(looped(&state).loop_entry_event_id, Some(13));
+            assert_eq!(looped(&state).iterations_settled(), 0);
+            assert_eq!(looped(&state).iterations_dispatched, 0);
+            state.apply_event(&ev(14, "command.issued", "j0"));
+            state.apply_event(&ev(15, "command.issued", "j1"));
+
+            // Replaying the earlier passes changes nothing.
+            let digest = canonical_state_digest(&state);
+            for event in [
+                enter(1, context.clone()),
+                ev(11, "command.completed", "i1"),
+                ev(12, "step.skipped", ""),
+            ] {
+                state.apply_event(&event);
+                assert_eq!(canonical_state_digest(&state), digest);
+            }
+            // This pass's own `step.enter` delivered again resets no counts.
+            state.apply_event(&enter(13, context.clone()));
+            assert_eq!(looped(&state).iterations_dispatched, 2);
+
+            state.apply_event(&outcome);
+            assert!(state.has_running_steps(), "j1 is still in flight");
+            state.apply_event(&ev(17, "command.completed", "j1"));
+            let step = looped(&state);
+            assert_eq!(step.state, want);
+            assert_eq!(step.completed_at, Some(at(17)));
+            assert_eq!(step.iterations_settled(), 2);
+            assert!(!step.iteration_command_ids.contains("i0"));
+        }
+    }
+
+    #[test]
+    fn a_cursor_loop_re_entered_after_a_skip_ignores_the_previous_passes() {
+        let cursor = serde_json::json!({ "__cursor_loop": true });
+        let mut drain = ev(8, "step.exit", "");
+        drain.result = Some(serde_json::json!({ "context": { "__cursor_drained": true } }));
+        let mut state = cursor_state();
+        state.apply_event(&ev(6, "command.completed", "b0"));
+        state.apply_event(&ev(7, "command.completed", "b1"));
+        state.apply_event(&drain);
+        state.apply_event(&ev(9, "step.skipped", ""));
+        assert_eq!(looped(&state).state, StepState::Skipped);
+
+        state.apply_event(&enter(10, cursor));
+        assert_eq!(looped(&state).loop_entry_event_id, Some(10));
+        state.apply_event(&cursor_issue(11, "d0", "claim"));
+        let digest = canonical_state_digest(&state);
+        for event in [
+            cursor_issue(5, "b1", "body"),
+            failed(6, "b0", "stale"),
+            drain,
+            ev(9, "step.skipped", ""),
+        ] {
+            state.apply_event(&event);
+            assert_eq!(canonical_state_digest(&state), digest);
+        }
+    }
+
+    #[test]
+    fn a_cursor_failure_without_a_command_id_settles() {
+        let mut state = cursor_state();
+        let mut event = failed(6, "", "boom");
+        event.meta = None;
+        state.apply_event(&event);
+        assert_eq!(looped(&state).cursor_commands_in_flight(), 1);
+        assert!(state.has_running_steps(), "one body is still in flight");
+        state.apply_event(&ev(7, "command.completed", "b1"));
+        assert_eq!(looped(&state).cursor_commands_in_flight(), 0);
+        assert_eq!(looped(&state).state, StepState::Failed);
+    }
+
+    /// A loop without failures serialises exactly as it did before the field
+    /// existed, so its digest is the same too.
+    #[test]
+    fn a_loop_without_failures_keeps_its_json_and_digest() {
+        use sha2::{Digest, Sha256};
+
+        let mut state = loop_state(1, 1);
+        state.apply_event(&ev(3, "command.completed", "i0"));
+        let before_669 = serde_json::json!({
+            "execution_id": 1,
+            "catalog_id": 2,
+            "state": "initial",
+            "steps": { "looped": {
+                "name": "looped",
+                "state": "completed",
+                "result": [],
+                "entered_at": "1970-01-01T00:00:01Z",
+                "completed_at": "1970-01-01T00:00:03Z",
+                "completed_event_id": 3,
+                "attempt": 0,
+                "iterations_expected": 1,
+                "iteration_command_ids": ["i0"],
+                "iterations_dispatched": 1,
+            } },
+        });
+        assert_eq!(serde_json::to_value(&state).unwrap(), before_669);
+        assert_eq!(
+            canonical_state_digest(&state),
+            hex::encode(Sha256::digest(serde_json::to_vec(&before_669).unwrap()))
+        );
+        // …and JSON written before the field existed still loads.
+        let old: WorkflowState = serde_json::from_value(before_669).unwrap();
+        assert!(!looped(&old).has_iteration_failures());
+    }
+
+    #[test]
+    fn a_drain_survives_a_snapshot_round_trip() {
+        let mut live = loop_state(3, 3);
+        live.apply_event(&failed(10, "i0", "boom"));
+        live.apply_event(&ev(11, "command.completed", "i1"));
+
+        let json = serde_json::to_string(&live).unwrap();
+        let mut restored: WorkflowState = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            looped(&restored).failed_iteration_command_ids,
+            looped(&live).failed_iteration_command_ids
+        );
+        assert!(restored.has_running_steps());
+
+        for state in [&mut live, &mut restored] {
+            state.apply_event(&ev(12, "command.completed", "i2"));
+            assert_eq!(looped(state).state, StepState::Failed);
+        }
+        assert_eq!(
+            canonical_state_digest(&live),
+            canonical_state_digest(&restored)
+        );
     }
 }

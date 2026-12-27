@@ -764,39 +764,32 @@ impl WorkflowOrchestrator {
         // The barrier check below defers dispatch of any multi-
         // upstream target until every upstream is in a terminal state
         // (`Completed | Failed | Skipped`, i.e. `is_step_done`).
-        // command.failed already short-circuits via the dedicated path
-        // at the top of this function, so reaching the dispatch loop
-        // with all upstreams done means none failed mid-flight.
+        // The failure gate below returns before the dispatch loop, so
+        // reaching it with all upstreams done means none failed.
         let incoming_arcs = build_incoming_arcs(steps);
 
-        // command.failed gets its own dedicated short-circuit path
-        // BEFORE the transition-trigger filter — a failed step must
-        // not have its next.arcs evaluated, and the orchestrator
-        // must emit `playbook.failed` once all in-flight work is
-        // drained (the existing completion path waited for every
-        // branch to reach `end`, which a failed branch never does).
-        // See noetl/ai-meta#58 for the e2e finding (control_flow_workbook
-        // stalled at `command.failed` with no terminal event).
-        if matches!(trigger_event_type, Some("command.failed")) {
-            // Detect failed steps via the durable `state` field
-            // (set by apply_event when `command.failed` or
-            // `step_failed` lands), not via `info.error.is_some()`.
-            // The error-string extraction at apply_event time only
-            // catches top-level `result.error`; many tools emit
-            // their failure context under `result.context.error`,
-            // so step.error stays None even on real failures.
-            // step.state is the reliable signal.
-            let failed_steps: Vec<String> = state
-                .steps
-                .iter()
-                .filter(|(_, info)| matches!(info.state, crate::state::StepState::Failed))
-                .map(|(name, _)| name.clone())
-                .collect();
-
-            // No failed step recorded yet (race between event ingest
-            // and apply_event) — keep waiting; the next trigger
-            // round will see it.
-            if failed_steps.is_empty() {
+        // Failure gate (noetl/ai-meta#58, noetl/server#669), before anything
+        // that can dispatch: next sequential iteration, cursor claim/body,
+        // arcs and fan-in. Policy: once any step has failed, issue nothing
+        // new, let what is already issued drain, then emit ONE
+        // `playbook.failed`.
+        //
+        // Decided from state, not from the trigger. The pass that sees the
+        // last sibling finish is usually triggered by a `command.completed`,
+        // and a rebuilt state reports that type for any trigger; keyed on
+        // `command.failed`, those passes dispatched past the failure or
+        // stalled. `step.state` / the failed-iteration set are the signal, not
+        // `step.error`, which stays None when a tool reports no error string.
+        let mut failed_steps: Vec<String> = state
+            .steps
+            .iter()
+            .filter(|(_, info)| info.state == StepState::Failed || info.has_iteration_failures())
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !failed_steps.is_empty() {
+            // Still draining: each in-flight command's own completion or
+            // failure re-triggers us and we re-check.
+            if has_in_flight_work_for_failure_drain(state, steps) {
                 return Ok(OrchestrationResult {
                     state: ExecutionState::InProgress,
                     commands,
@@ -806,24 +799,10 @@ impl WorkflowOrchestrator {
                 });
             }
 
-            // Sibling parallel branches still running — defer the
-            // terminal decision so each in-flight branch gets to
-            // emit its own outcome event into the log.  When the
-            // last running branch finishes, that branch's
-            // command.completed or command.failed will re-trigger
-            // us and we'll re-check this condition.
-            if state.has_running_steps() {
-                return Ok(OrchestrationResult {
-                    state: ExecutionState::InProgress,
-                    commands,
-                    should_complete: false,
-                    completion_status: None,
-                    events_to_emit,
-                });
-            }
-
-            // All in-flight work drained, at least one step failed
-            // — emit the terminal playbook.failed event.
+            // All in-flight work drained, at least one step failed: emit the
+            // terminal event. `steps` is a HashMap, so sort for a
+            // deterministic message.
+            failed_steps.sort();
             return Ok(OrchestrationResult {
                 state: ExecutionState::Failed,
                 commands: vec![],
@@ -890,10 +869,15 @@ impl WorkflowOrchestrator {
         // because the iterator step is NOT completed yet (only
         // individual iterations are), so the transition loop
         // won't pick it up.
-        if matches!(
-            trigger_event_type,
-            Some("command.completed") | Some("action_completed")
-        ) {
+        //
+        // A parked iteration completes on its callback's `call.done`, so that
+        // trigger advances the loop too, here and in the cursor drive below.
+        let command_finished = callback_resume_trigger
+            || matches!(
+                trigger_event_type,
+                Some("command.completed") | Some("action_completed")
+            );
+        if command_finished {
             for (step_name, step_info) in &state.steps {
                 let Some(expected) = step_info.iterations_expected else {
                     continue;
@@ -979,10 +963,7 @@ impl WorkflowOrchestrator {
         //   - all K body rows done         -> re-claim the next frame
         // The claim runs as a normal tool command on a worker; no long-lived
         // worker holds a slot (honors agents/rules/execution-model.md).
-        if matches!(
-            trigger_event_type,
-            Some("command.completed") | Some("action_completed")
-        ) {
+        if command_finished {
             let drain_ts = latest_ts;
             let cursor_steps: Vec<String> = state
                 .steps
@@ -1459,12 +1440,10 @@ impl WorkflowOrchestrator {
                     // arc, defer dispatch until every upstream is
                     // terminal.  `is_step_done` treats Skipped (the
                     // step.when guard-false path) and Failed as done
-                    // for barrier purposes; the dedicated
-                    // command.failed path at the top of this function
-                    // owns terminal-status-on-failure, so reaching
-                    // this branch with any upstream Failed is
-                    // structurally impossible (we'd have returned
-                    // ExecutionState::Failed first).
+                    // for barrier purposes; the failure gate at the top
+                    // of this function owns terminal-status-on-failure,
+                    // so reaching this branch with any upstream Failed is
+                    // structurally impossible (we'd have returned first).
                     if let Some(upstreams) = incoming_arcs.get(next_step_name.as_str()) {
                         if upstreams.len() > 1 {
                             // #67: also treat upstreams that this
@@ -2077,6 +2056,55 @@ impl WorkflowOrchestrator {
             events_to_emit,
         })
     }
+}
+
+/// Must the failure gate keep waiting before it ends the playbook
+/// (noetl/server#669)?
+///
+/// Not `state.has_running_steps()`: once a step has failed nothing new is
+/// dispatched, so a healthy sequential or cursor loop stays "running" between
+/// two commands with nothing left to finish it, and waiting on it never ends.
+/// And a parallel loop can look finished while its commands are still being
+/// issued. So count outstanding commands, per loop mode:
+///
+/// - parallel: every expected iteration is, or is about to be, issued, so wait
+///   for all of them. `execute` issues a `start` loop's commands one by one,
+///   and a failure can land in between, when issued == settled;
+/// - sequential and cursor: only what was actually issued, except that a loop
+///   just entered has its first command on the way: `step.enter` is written
+///   before `command.issued`, and a sibling can fail in between;
+/// - anything else: the step is entered and not finished.
+fn has_in_flight_work_for_failure_drain(
+    state: &WorkflowState,
+    steps: &HashMap<&str, &Step>,
+) -> bool {
+    state.steps.iter().any(|(name, info)| {
+        let entered = info.state == StepState::Entered;
+        if info.is_cursor {
+            return info.cursor_commands_in_flight() > 0
+                || (entered && info.cursor_issued.is_empty());
+        }
+        if let Some(expected) = info.iterations_expected {
+            let parallel = steps
+                .get(name.as_str())
+                .and_then(|s| s.r#loop.as_ref())
+                .is_some_and(|l| l.mode() == LoopMode::Parallel);
+            return if parallel {
+                info.iterations_settled() < expected.max(0) as usize
+            } else {
+                info.sequential_iteration_in_flight()
+                    || (entered && expected > 0 && info.iterations_dispatched == 0)
+            };
+        }
+        // The states `WorkflowState::running_steps` counts.
+        matches!(
+            info.state,
+            StepState::Entered
+                | StepState::CommandIssued
+                | StepState::CommandClaimed
+                | StepState::CommandStarted
+        )
+    })
 }
 
 /// Convert a serde_json::Value to HashMap (extracts top-level object keys).
@@ -5954,5 +5982,563 @@ workflow:
                 .and_then(|v| v.as_i64()),
             Some(0),
         );
+    }
+}
+
+/// noetl/server#669: once any step has failed, a drive pass issues nothing
+/// new, waits for what is already issued, then ends the playbook once.
+#[cfg(test)]
+mod loop_failure_tests {
+    use super::*;
+    use chrono::DateTime;
+    use serde_json::{json, Value};
+
+    /// `start` fans out to a three-item loop and a plain `side` step.
+    /// `NEXT_OF_LOOP` and `NEXT_OF_SIDE` name what follows each.
+    const FAN_OUT: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    tool: { kind: python, code: "result = {}" }
+    next:
+      spec: { mode: inclusive }
+      arcs:
+        - step: looped
+        - step: side
+  - step: looped
+    loop: { in: "[1,2,3]", iterator: n, spec: { mode: parallel } }
+    tool: { kind: python, code: "result = {}" }
+    next: NEXT_OF_LOOP
+  - step: side
+    tool: { kind: python, code: "result = {}" }
+    next: NEXT_OF_SIDE
+  - step: after_loop
+    tool: { kind: python, code: "result = {}" }
+  - step: after_side
+    tool: { kind: python, code: "result = {}" }
+"#;
+
+    /// `start` -> `looped` -> `after_loop`, with `LOOP` as the loop block.
+    const CHAIN: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    tool: { kind: python, code: "result = {}" }
+    next: looped
+  - step: looped
+    loop: LOOP
+    tool: { kind: python, code: "result = {}" }
+    next: after_loop
+  - step: after_loop
+    tool: { kind: python, code: "result = {}" }
+"#;
+
+    /// The loop is `start` itself, with `LOOP` as the loop block.
+    const START_LOOP: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    loop: LOOP
+    tool: { kind: python, code: "result = {}" }
+    next: after_loop
+  - step: after_loop
+    tool: { kind: python, code: "result = {}" }
+"#;
+
+    const PARALLEL: &str = r#"{ in: "[1,2,3]", iterator: n, spec: { mode: parallel } }"#;
+    const SEQUENTIAL: &str = r#"{ in: "[1,2,3]", iterator: n, spec: { mode: sequential } }"#;
+    const CURSOR: &str = r#"{ iterator: row, cursor: { claim: "select 1" }, spec: { mode: cursor, frame: { max_rows: 3, row_concurrency: 2 } } }"#;
+
+    /// An execution's event log, `start` already completed.
+    struct Run {
+        playbook: Playbook,
+        events: Vec<Event>,
+    }
+
+    impl Run {
+        fn new(yaml: &str) -> Self {
+            let mut run = Self {
+                playbook: serde_yaml::from_str(yaml).unwrap(),
+                events: Vec::new(),
+            };
+            run.push("playbook_started", None, Value::Null, Value::Null);
+            run.report("command.issued", "start", "s");
+            run.report("command.completed", "start", "s");
+            run
+        }
+
+        fn chain(loop_block: &str) -> Self {
+            Self::new(&CHAIN.replace("LOOP", loop_block))
+        }
+
+        /// [`FAN_OUT`] with `loop_block` as its loop, not entered yet, and
+        /// `side` in flight.
+        fn beside(loop_block: &str) -> Self {
+            assert!(FAN_OUT.contains(PARALLEL));
+            let yaml = FAN_OUT
+                .replace(PARALLEL, loop_block)
+                .replace("NEXT_OF_LOOP", "after_loop")
+                .replace("NEXT_OF_SIDE", "after_side");
+            let mut run = Self::new(&yaml);
+            run.enter("side", json!({}));
+            run.report("command.issued", "side", "side");
+            run
+        }
+
+        /// [`FAN_OUT`] with every loop iteration and `side` in flight.
+        fn fan_out(next_of_loop: &str, next_of_side: &str) -> Self {
+            let yaml = FAN_OUT
+                .replace("NEXT_OF_LOOP", next_of_loop)
+                .replace("NEXT_OF_SIDE", next_of_side);
+            let mut run = Self::new(&yaml);
+            run.enter_loop(3);
+            run.enter("side", json!({}));
+            run.report("command.issued", "side", "side");
+            run
+        }
+
+        fn push(&mut self, event_type: &str, step: Option<&str>, meta: Value, result: Value) {
+            let id = self.events.len() as i64 + 1;
+            self.events.push(Event {
+                event_id: id,
+                execution_id: 12345,
+                catalog_id: 67890,
+                event_type: event_type.to_string(),
+                node_name: step.map(str::to_string),
+                status: String::new(),
+                context: None,
+                result: Some(result).filter(|v| !v.is_null()),
+                meta: Some(meta).filter(|v| !v.is_null()),
+                timestamp: DateTime::from_timestamp(id, 0).unwrap(),
+                parent_execution_id: None,
+                attempt: None,
+            });
+        }
+
+        /// A command lifecycle event.
+        fn report(&mut self, event_type: &str, step: &str, cid: &str) {
+            self.push(
+                event_type,
+                Some(step),
+                json!({ "command_id": cid }),
+                Value::Null,
+            );
+        }
+
+        fn enter(&mut self, step: &str, context: Value) {
+            let result = json!({ "status": "ENTERED", "context": context });
+            self.push("step.enter", Some(step), Value::Null, result);
+        }
+
+        /// Enter `looped` (three items) and issue its first `issued` iterations.
+        fn enter_loop(&mut self, issued: usize) {
+            self.enter("looped", json!({ "iterations_expected": 3 }));
+            for i in 0..issued {
+                self.report("command.issued", "looped", &format!("i{i}"));
+            }
+        }
+
+        /// Issue a sub-command of the cursor loop's frame 0.
+        fn issue_cursor(&mut self, cid: &str, phase: &str) {
+            let meta = json!({ "command_id": cid, "cursor": { "phase": phase, "frame": 0 } });
+            self.push("command.issued", Some("looped"), meta, Value::Null);
+        }
+
+        /// Enter the cursor loop, claim three rows and issue the two bodies
+        /// (`b0`, `b1`) its concurrency allows. Row 3 stays unissued.
+        fn enter_cursor(&mut self) {
+            self.enter("looped", json!({ "__cursor_loop": true }));
+            self.issue_cursor("c0", "claim");
+            self.push(
+                "call.done",
+                Some("looped"),
+                json!({ "command_id": "c0" }),
+                json!({ "context": { "data": { "rows": [{"id": 1}, {"id": 2}, {"id": 3}] } } }),
+            );
+            let result = self.finish("command.completed", "looped", "c0");
+            assert_eq!(dispatched(&result), ["looped", "looped"], "two bodies");
+            self.issue_cursor("b0", "body");
+            self.issue_cursor("b1", "body");
+        }
+
+        fn drive(&self, trigger: &str) -> OrchestrationResult {
+            WorkflowOrchestrator::new()
+                .evaluate(&self.events, &self.playbook, Some(trigger))
+                .unwrap()
+        }
+
+        /// Append a command's outcome and run the drive it triggers.
+        fn finish(&mut self, event_type: &str, step: &str, cid: &str) -> OrchestrationResult {
+            self.report(event_type, step, cid);
+            self.drive(event_type)
+        }
+    }
+
+    fn dispatched(result: &OrchestrationResult) -> Vec<&str> {
+        result
+            .commands
+            .iter()
+            .map(|c| c.step_name.as_str())
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_draining(result: &OrchestrationResult) {
+        assert_eq!(dispatched(result), Vec::<&str>::new());
+        assert!(result.events_to_emit.is_empty());
+        assert_eq!(result.state, ExecutionState::InProgress);
+        assert!(!result.should_complete && result.completion_status.is_none());
+    }
+
+    #[track_caller]
+    fn assert_failed(result: &OrchestrationResult, steps: &[&str]) {
+        assert_eq!(dispatched(result), Vec::<&str>::new());
+        assert_eq!(result.state, ExecutionState::Failed);
+        assert!(result.should_complete);
+        let status = result.completion_status.as_ref().unwrap();
+        assert_eq!(status.status, "FAILED");
+        assert_eq!(
+            status.error,
+            Some(format!("Failed steps: {}", steps.join(", ")))
+        );
+        let names: Vec<&str> = status
+            .failed_steps
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, steps);
+    }
+
+    #[test]
+    fn a_failed_parallel_iteration_waits_for_its_siblings_then_fails_once() {
+        let mut run = Run::chain(PARALLEL);
+        run.enter_loop(3);
+        assert_draining(&run.finish("command.failed", "looped", "i0"));
+        assert_draining(&run.finish("command.completed", "looped", "i1"));
+        assert_failed(
+            &run.finish("command.completed", "looped", "i2"),
+            &["looped"],
+        );
+
+        // The terminal event is in the log: a later drive emits nothing.
+        run.push("playbook.failed", None, Value::Null, Value::Null);
+        let again = run.drive("command.completed");
+        assert_eq!(again.state, ExecutionState::Failed);
+        assert!(!again.should_complete && again.commands.is_empty());
+    }
+
+    /// The failure's own drive sees a sibling's claim folded after it. That
+    /// used to put the step back to running, hiding the failure for good.
+    #[test]
+    fn a_failure_followed_by_a_sibling_claim_does_not_stall() {
+        let mut run = Run::chain(PARALLEL);
+        run.enter_loop(3);
+        run.report("command.failed", "looped", "i0");
+        run.report("command.claimed", "looped", "i1");
+        run.report("command.started", "looped", "i1");
+        assert_draining(&run.drive("command.failed"));
+        assert_draining(&run.finish("command.completed", "looped", "i1"));
+        run.report("command.claimed", "looped", "i2");
+        assert_failed(
+            &run.finish("command.completed", "looped", "i2"),
+            &["looped"],
+        );
+        // A claim folded after the last outcome changes nothing.
+        run.report("command.started", "looped", "i2");
+        assert_failed(&run.drive("command.completed"), &["looped"]);
+    }
+
+    #[test]
+    fn a_fan_in_step_never_runs_after_an_upstream_loop_failed() {
+        let outcomes = [
+            ("command.failed", "looped", "i0"),
+            ("command.completed", "looped", "i1"),
+            ("command.completed", "looped", "i2"),
+            ("command.completed", "side", "side"),
+        ];
+        // All 24 orders of the four outcomes.
+        for order in 0..24 {
+            let mut left = outcomes.to_vec();
+            let mut run = Run::fan_out("after_loop", "after_loop");
+            let mut code = order;
+            while !left.is_empty() {
+                let pick = code % left.len();
+                code /= left.len();
+                let (event_type, step, cid) = left.remove(pick);
+                let result = run.finish(event_type, step, cid);
+                if left.is_empty() {
+                    assert_failed(&result, &["looped"]);
+                } else {
+                    assert_draining(&result);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_loop_waits_for_a_sibling_branch_and_stops_it_advancing() {
+        // Control: without a failure, `side` finishing dispatches `after_side`.
+        let mut run = Run::fan_out("after_loop", "after_side");
+        let result = run.finish("command.completed", "side", "side");
+        assert_eq!(dispatched(&result), ["after_side"]);
+
+        let mut run = Run::fan_out("after_loop", "after_side");
+        for (event_type, cid) in [
+            ("command.failed", "i0"),
+            ("command.completed", "i1"),
+            ("command.completed", "i2"),
+        ] {
+            assert_draining(&run.finish(event_type, "looped", cid));
+        }
+        assert_failed(
+            &run.finish("command.completed", "side", "side"),
+            &["looped"],
+        );
+    }
+
+    #[test]
+    fn every_failed_step_is_named_in_a_fixed_order() {
+        let mut run = Run::fan_out("after_loop", "after_side");
+        assert_draining(&run.finish("command.failed", "side", "side"));
+        assert_draining(&run.finish("command.failed", "looped", "i0"));
+        assert_draining(&run.finish("command.failed", "looped", "i1"));
+        assert_failed(
+            &run.finish("command.failed", "looped", "i2"),
+            &["looped", "side"],
+        );
+    }
+
+    #[test]
+    fn a_failed_cursor_body_stops_claims_and_bodies() {
+        let mut run = Run::chain(CURSOR);
+        run.enter_cursor();
+
+        // Row 3 is unissued and a slot is free: a healthy loop would issue it.
+        assert_draining(&run.finish("command.failed", "looped", "b0"));
+        assert_failed(
+            &run.finish("command.completed", "looped", "b1"),
+            &["looped"],
+        );
+    }
+
+    #[test]
+    fn a_sequential_loop_fails_on_its_first_failure() {
+        let mut run = Run::chain(SEQUENTIAL);
+        run.enter_loop(1);
+        assert_failed(&run.finish("command.failed", "looped", "i0"), &["looped"]);
+        // A rebuilt state reports `command.completed` for any trigger.
+        assert_failed(&run.drive("command.completed"), &["looped"]);
+    }
+
+    /// The set that dedups `command.issued` is not serialised, so a restored
+    /// state can count one twice and wait for an iteration that never existed.
+    #[test]
+    fn a_double_counted_sequential_iteration_still_fails() {
+        let mut run = Run::chain(SEQUENTIAL);
+        run.enter_loop(1);
+        let folded = WorkflowState::from_events(&run.events).unwrap();
+        let json = serde_json::to_string(&folded).unwrap();
+        let mut state: WorkflowState = serde_json::from_str(&json).unwrap();
+        state.apply_event(run.events.last().unwrap());
+        assert_eq!(state.steps["looped"].iterations_dispatched, 2);
+
+        run.report("command.failed", "looped", "i0");
+        state.apply_event(run.events.last().unwrap());
+        assert!(state.has_running_steps(), "the fold alone cannot tell");
+        let result = WorkflowOrchestrator::new()
+            .evaluate_state(&mut state, None, &run.playbook, Some("command.failed"))
+            .unwrap();
+        assert_failed(&result, &["looped"]);
+    }
+
+    /// `execute` issues a `start` loop's commands one by one, so iteration 0
+    /// can fail before the others are issued. The fold then sees nothing in
+    /// flight; only the expected count says more is coming.
+    #[test]
+    fn a_start_loop_failing_while_still_being_issued_waits_for_the_rest() {
+        let yaml = START_LOOP.replace("LOOP", PARALLEL);
+        let mut run = Run {
+            playbook: serde_yaml::from_str(&yaml).unwrap(),
+            events: Vec::new(),
+        };
+        run.push("playbook_started", None, Value::Null, Value::Null);
+        run.enter("start", json!({ "iterations_expected": 3 }));
+        run.report("command.issued", "start", "i0");
+        assert_draining(&run.finish("command.failed", "start", "i0"));
+        let state = WorkflowState::from_events(&run.events).unwrap();
+        assert!(!state.has_running_steps(), "the fold alone cannot tell");
+
+        run.report("command.issued", "start", "i1");
+        run.report("command.issued", "start", "i2");
+        assert_draining(&run.finish("command.completed", "start", "i1"));
+        assert_failed(&run.finish("command.completed", "start", "i2"), &["start"]);
+
+        run.push("playbook.failed", None, Value::Null, Value::Null);
+        assert!(!run.drive("command.completed").should_complete);
+    }
+
+    /// The gate never issues the healthy loop's next iteration, so it must not
+    /// wait for the loop to finish either.
+    #[test]
+    fn a_failed_branch_beside_a_healthy_sequential_loop_does_not_deadlock() {
+        // `side` fails while iteration 0 is in flight.
+        let mut run = Run::beside(SEQUENTIAL);
+        run.enter_loop(1);
+        assert_draining(&run.finish("command.failed", "side", "side"));
+        assert_failed(&run.finish("command.completed", "looped", "i0"), &["side"]);
+
+        // Control: without a failure the loop goes on to its next iteration.
+        let mut run = Run::beside(SEQUENTIAL);
+        run.enter_loop(1);
+        let result = run.finish("command.completed", "looped", "i0");
+        assert_eq!(dispatched(&result), ["looped"]);
+        // `side` fails between two iterations.
+        assert_failed(&run.finish("command.failed", "side", "side"), &["side"]);
+    }
+
+    #[test]
+    fn a_failed_branch_beside_a_healthy_cursor_loop_does_not_deadlock() {
+        let mut run = Run::beside(CURSOR);
+        run.enter_cursor();
+        assert_draining(&run.finish("command.failed", "side", "side"));
+        assert_draining(&run.finish("command.completed", "looped", "b0"));
+        assert_failed(&run.finish("command.completed", "looped", "b1"), &["side"]);
+    }
+
+    /// `step.enter` is written before the loop's first `command.issued`. A
+    /// sibling failing in between must wait for that command.
+    #[test]
+    fn a_loop_entered_but_not_issued_yet_holds_a_siblings_failure() {
+        let mut run = Run::beside(SEQUENTIAL);
+        run.enter_loop(0);
+        assert_draining(&run.finish("command.failed", "side", "side"));
+        run.report("command.issued", "looped", "i0");
+        assert_draining(&run.drive("command.failed"));
+        assert_failed(&run.finish("command.completed", "looped", "i0"), &["side"]);
+
+        let mut run = Run::beside(CURSOR);
+        run.enter("looped", json!({ "__cursor_loop": true }));
+        assert_draining(&run.finish("command.failed", "side", "side"));
+        run.issue_cursor("c0", "claim");
+        assert_draining(&run.drive("command.failed"));
+        assert_failed(&run.finish("command.completed", "looped", "c0"), &["side"]);
+
+        // An empty loop has no command coming.
+        let mut run = Run::beside(SEQUENTIAL);
+        run.enter("looped", json!({ "iterations_expected": 0 }));
+        assert_failed(&run.finish("command.failed", "side", "side"), &["side"]);
+    }
+
+    /// The last of the two events ends the loop, in either order: the playbook
+    /// fails if the Job failed, and advances if it succeeded.
+    #[test]
+    fn a_container_callback_drives_its_parked_loop() {
+        for (status, terminal_state) in [("FAILED", "failed_oom"), ("COMPLETED", "succeeded")] {
+            let parked = (
+                "command.completed",
+                json!({ "command_id": "i2" }),
+                json!({ "context": { "pending_callback": true } }),
+            );
+            let callback = (
+                "call.done",
+                json!({ "resumed_by": "container_callback" }),
+                json!({ "status": status, "context": {
+                    "job_name": "job-1", "terminal_state": terminal_state
+                } }),
+            );
+            for (first, last) in [(&parked, &callback), (&callback, &parked)] {
+                let mut run = Run::chain(PARALLEL);
+                run.enter_loop(3);
+                run.report("command.completed", "looped", "i0");
+                run.report("command.completed", "looped", "i1");
+                run.push(first.0, Some("looped"), first.1.clone(), first.2.clone());
+                assert_draining(&run.drive(first.0));
+                run.push(last.0, Some("looped"), last.1.clone(), last.2.clone());
+                let result = run.drive(last.0);
+                if status == "FAILED" {
+                    assert_failed(&result, &["looped"]);
+                } else {
+                    assert_eq!(dispatched(&result), ["after_loop"]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failure_folded_before_the_loops_step_enter_still_ends_the_playbook() {
+        let mut run = Run::chain(PARALLEL);
+        run.report("command.failed", "looped", "i0");
+        run.enter_loop(3);
+        assert_draining(&run.drive("command.failed"));
+        assert_draining(&run.finish("command.completed", "looped", "i1"));
+        assert_failed(
+            &run.finish("command.completed", "looped", "i2"),
+            &["looped"],
+        );
+    }
+
+    #[test]
+    fn a_parked_iteration_holds_the_failure_until_its_callback() {
+        let mut run = Run::chain(PARALLEL);
+        run.enter_loop(3);
+        assert_draining(&run.finish("command.failed", "looped", "i0"));
+        assert_draining(&run.finish("command.completed", "looped", "i1"));
+        run.push(
+            "command.completed",
+            Some("looped"),
+            json!({ "command_id": "i2" }),
+            json!({ "context": { "pending_callback": true } }),
+        );
+        assert_draining(&run.drive("command.completed"));
+        assert_failed(&run.finish("call.done", "looped", "i2"), &["looped"]);
+    }
+
+    #[test]
+    fn a_re_entered_parallel_loop_drains_its_new_pass() {
+        let mut run = Run::chain(PARALLEL);
+        run.enter_loop(3);
+        for cid in ["i0", "i1", "i2"] {
+            run.report("command.completed", "looped", cid);
+        }
+        run.enter_loop(0);
+        for cid in ["j0", "j1", "j2"] {
+            run.report("command.issued", "looped", cid);
+        }
+        assert_draining(&run.finish("command.failed", "looped", "j0"));
+        assert_draining(&run.finish("command.completed", "looped", "j1"));
+        assert_failed(
+            &run.finish("command.completed", "looped", "j2"),
+            &["looped"],
+        );
+    }
+
+    #[test]
+    fn a_cursor_failure_without_a_command_id_still_ends_the_playbook() {
+        let mut run = Run::chain(CURSOR);
+        run.enter_cursor();
+        run.push("command.failed", Some("looped"), Value::Null, Value::Null);
+        assert_draining(&run.drive("command.failed"));
+        assert_failed(
+            &run.finish("command.completed", "looped", "b1"),
+            &["looped"],
+        );
+    }
+
+    #[test]
+    fn a_parallel_loop_without_failures_still_advances() {
+        let mut run = Run::chain(PARALLEL);
+        run.enter_loop(3);
+        assert_draining(&run.finish("command.completed", "looped", "i0"));
+        assert_draining(&run.finish("command.completed", "looped", "i1"));
+        let result = run.finish("command.completed", "looped", "i2");
+        assert_eq!(dispatched(&result), ["after_loop"]);
+        assert!(!result.should_complete);
     }
 }
