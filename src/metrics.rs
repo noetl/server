@@ -694,7 +694,10 @@ pub fn record_result_tier_gc_object(class: &str, action: &str) {
 // ── Server-routed command publish (noetl/ai-meta#166 Phase 5) ────────────────
 
 /// `noetl_command_publish_total{route,pool}` — command notifications published
-/// to NATS, by routing shape. `route` = `sharded` (published to the per-shard
+/// to the EHDB command bus (acked, or deferred to a background retry), by
+/// the shape of the subject the server builds. That subject is not sent on the
+/// EHDB bus, so `route` does not say how the feed routed the command (see
+/// [`crate::sharding::command_subject`]). `route` = `sharded` (the per-shard
 /// subject `noetl.commands.<pool>.shard.<n>.<eid>` under
 /// `NOETL_SHARD_SUBJECT_ROUTE`) or `legacy` (the pool subject
 /// `noetl.commands.<pool>.<eid>`). `pool` is the resolved pool segment

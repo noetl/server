@@ -279,34 +279,46 @@ pub fn shard_for(execution_id: i64, shard_count: u32) -> u32 {
 }
 
 /// The pool segment whose commands carry the sharded off-server state cache
-/// and are therefore eligible for per-shard subject routing (noetl/ai-meta#166
-/// Phase 5). Only the system pool runs the stateful off-server drive builder;
-/// the `shared` / `subscription` pools are stateless-ish and stay on the legacy
-/// subject so their commands aren't needlessly pinned to a single shard replica.
+/// and are therefore eligible for the sharded [`command_subject`] shape
+/// (noetl/ai-meta#166 Phase 5). Only the system pool runs the stateful off-server
+/// drive builder; the `shared` / `subscription` pools are stateless-ish and stay
+/// on the legacy subject. On NATS that kept their commands from being pinned to a
+/// single shard replica; the EHDB feed does not use this distinction and puts a
+/// shard token in every pool's subject.
 pub const ROUTABLE_POOL: &str = "system";
 
-/// Build the NATS command-notification subject for one command.
+/// Build the command-notification subject for one command.
+///
+/// ⚠ The EHDB command bus does not send this string: its feed derives the
+/// routing subject, `commands.<pool>.shard.<n>`, from the notification's
+/// `execution_pool` + `execution_id`. The server uses this one for the publish
+/// metric's `route` label and to match local-drive handoffs. The consumer-filter
+/// and NAK behaviour described below dates from the NATS transport this scheme
+/// was designed for.
 ///
 /// noetl/ai-meta#166 Phase 5 (server-routed publish). Two shapes:
 ///
 /// - **Legacy** (`shard_route` off, or `command_shard_count <= 1`, or the pool
 ///   is not [`ROUTABLE_POOL`]):
-///   `noetl.commands.<pool>.<execution_id>` — today's exact subject.
+///   `noetl.commands.<pool>.<execution_id>` — the legacy subject.
 /// - **Sharded** (`shard_route` on, `command_shard_count > 1`, routable pool):
 ///   `noetl.commands.<pool>.shard.<n>.<execution_id>` where
 ///   `n = shard_for(execution_id, command_shard_count)` — the **same**
 ///   XxHash64 ownership hash the worker re-implements byte-for-byte
-///   ([`shard_for`]), so the owning shard replica's per-shard consumer filter
-///   (`noetl.commands.<pool>.shard.<n>.>`) receives it first with no NAK
+///   ([`shard_for`]), so on NATS the owning shard replica's per-shard consumer
+///   filter (`noetl.commands.<pool>.shard.<n>.>`) received it first with no NAK
 ///   redirect.
 ///
-/// **Subject subsumption is the safety property**: the sharded subject is a
-/// subtree of the legacy pool wildcard `noetl.commands.<pool>.>`. A replica
+/// **Subject subsumption was the safety property on NATS**: the sharded subject
+/// is a subtree of the legacy pool wildcard `noetl.commands.<pool>.>`. A replica
 /// still bound to the broad filter (a fleet mid-rollout, or a shard with no
-/// dedicated consumer) *still receives* the shard-routed command and falls
-/// through to the Phase-4 NAK-affinity path — so a "wrong" route degrades to
-/// the existing NAK path, never drops a hop. `claim_command` atomicity remains
-/// the single exactly-once gate regardless of which consumer delivers it.
+/// dedicated consumer) *still received* the shard-routed command and fell
+/// through to the Phase-4 NAK-affinity path — so a "wrong" route degraded to
+/// the NAK path, never dropped a hop. Whichever consumer delivers it,
+/// `claim_command` rejects a second worker once it can see the first claim.
+/// That is not an exactly-once guarantee: `__orchestrate__` records no claim
+/// event, and a claim event that is published rather than INSERTed is visible
+/// only after it is materialized.
 ///
 /// `command_shard_count` is the **worker pool's** drive-shard count
 /// (`NOETL_COMMAND_SHARD_COUNT`), a distinct axis from the server's own
@@ -701,8 +713,9 @@ mod tests {
 
     #[test]
     fn command_subject_legacy_for_non_routable_pool() {
-        // Only the system pool is shard-routed; shared/subscription stay legacy
-        // even with the flag on and count>1 (their commands aren't shard-pinned).
+        // Only the system pool gets the sharded form of this server-built subject;
+        // shared/subscription stay legacy even with the flag on and count>1. (The
+        // EHDB feed derives its own subject, with a shard token for every pool.)
         assert_eq!(
             command_subject("shared", 325, true, 4),
             "noetl.commands.shared.325"
@@ -716,7 +729,7 @@ mod tests {
     #[test]
     fn command_subject_routes_system_pool_by_shard_for() {
         // Sharded subject uses shard_for(eid, count) — the identical hash the
-        // worker re-implements, so the owner's per-shard filter matches.
+        // worker re-implements, so `<n>` names the owning shard.
         let count = 4;
         for eid in [1_i64, 42, 325, 320_816_801_799_737_344, i64::MAX] {
             let n = shard_for(eid, count);
@@ -734,11 +747,12 @@ mod tests {
         // bytes) and pins the SAME vectors in
         // `tests::shard_for_matches_server_pinned_vectors`. These are the
         // resolved literals; a twox-hash major bump (or a seed/endianness
-        // change) on EITHER side breaks this test instead of silently routing
-        // a command to a subject no worker consumes. Owner-first delivery is
-        // correct only while these two impls agree — that is exactly what this
-        // pins. Do NOT edit the literals to "fix" a failure; a change here means
-        // the two repos diverged and the shard subject would miss its owner.
+        // change) on EITHER side breaks that side's test instead of silently
+        // making the two disagree on which shard owns an execution. (On NATS
+        // that would have routed a command to a subject no worker consumed; the
+        // EHDB bus does not send this subject.) Do NOT edit the literals to
+        // "fix" a failure; a change here means the two repos diverged and the
+        // shard subject would name the wrong owner.
         assert_eq!(shard_for(320_816_801_799_737_344, 16), 14);
         assert_eq!(shard_for(1, 4), 1);
         assert_eq!(shard_for(42, 4), 3);
@@ -749,7 +763,8 @@ mod tests {
 
     #[test]
     fn command_subject_pins_the_full_shard_subject() {
-        // The exact wire subject a shard-4 owner's consumer must filter.
+        // The exact subject built for a shard-4 execution. It was the wire subject
+        // on NATS; the EHDB bus does not send it (see `command_subject`).
         assert_eq!(
             command_subject("system", 325, true, 8),
             "noetl.commands.system.shard.4.325"
@@ -759,8 +774,9 @@ mod tests {
     #[test]
     fn command_subject_sharded_is_subtree_of_legacy_wildcard() {
         // Subject subsumption: the shard subject lives under
-        // `noetl.commands.system.>`, so a broad-filter consumer still receives
-        // it (degrade-to-NAK safety). Assert the prefix relationship holds.
+        // `noetl.commands.system.>`, so a broad filter still matches it (on NATS,
+        // the degrade-to-NAK safety; today, a local-drive handoff filter). Assert
+        // the prefix relationship holds.
         let sharded = command_subject("system", 325, true, 8);
         assert!(
             sharded.starts_with("noetl.commands.system."),

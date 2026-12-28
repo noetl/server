@@ -1013,10 +1013,11 @@ pub async fn handle_event_seq(
 ///
 /// When a `command.issued` context exceeded the budget, `persist_engine_command`
 /// stashed it in `noetl.result_store` and left a tiny
-/// `{ "__context_ref__": "noetl://…" }` marker on the event + command row so the
-/// published event stayed under the NATS `max_payload`.  Both `get_command` and
+/// `{ "__context_ref__": "noetl://…" }` marker on the event + command row in its
+/// place.  The budget (`command_context_max_bytes`, default 512KB) covers the
+/// serialised context, not the whole event.  Both `get_command` and
 /// `claim_command` call this before handing the command to the worker, so the
-/// worker is oblivious to the offload — it always receives the full context.
+/// worker normally receives the full context and is oblivious to the offload.
 ///
 /// A within-budget (un-offloaded) context has no marker and is returned
 /// unchanged.  On any resolution failure the marker is returned as-is and a WARN
@@ -1074,7 +1075,7 @@ async fn resolve_command_context_ref(
 ///
 /// GET /api/commands/{event_id}
 ///
-/// Workers call this to fetch command config after NATS notification.
+/// Workers call this to fetch command config after a command-bus notification.
 pub async fn get_command(
     State(state): State<AppState>,
     Path(event_id): Path<i64>,
@@ -1366,9 +1367,11 @@ pub async fn claim_command(
     // Suppress the `command.claimed` event for the worker-driven orchestrate
     // meta-command (noetl/ai-meta#108): it's infrastructure, not a workflow step,
     // so it must not write to noetl.event (the claim's own state lives in the tx
-    // below). One drive at a time per execution is already guaranteed by the
-    // `orchestrate_in_flight` guard + the single NATS dispatch, so skipping the
-    // claimed-event idempotency anchor is safe here.
+    // below). The `orchestrate_in_flight` guard normally keeps an execution to one
+    // drive at a time. That is not strict: the guard can expire and the bus can
+    // redeliver. A duplicate drive is an accepted cost (see
+    // `in_flight_guard_holds`), so skipping the claimed-event idempotency anchor
+    // is acceptable here.
     // CQRS write-path chokepoint (#103 2d-3).  Gate-off: the command.claimed
     // event is written INSIDE the claim transaction exactly as before (atomic
     // with the noetl.command claim update).  Gate-on: the event is PUBLISHED
@@ -2019,38 +2022,6 @@ fn event_status_from_name(event_name: &str) -> &'static str {
     }
 }
 
-/// Trigger orchestrator for workflow progression.
-///
-/// Phase D Round 2 of noetl/ai-meta#49 — wires the previously-
-/// stubbed orchestrator to the real
-/// [`crate::engine::WorkflowOrchestrator::evaluate`] pipeline.
-///
-/// Pipeline:
-///
-/// 1. Load all `noetl.event` rows for this execution (sorted by
-///    `event_id` so [`WorkflowState::from_events`] reconstructs
-///    state in the canonical order).
-/// 2. Resolve `catalog_id` from one of the events, load the
-///    playbook YAML, parse to [`Playbook`].
-/// 3. Call `orchestrator.evaluate(&events, &playbook,
-///    Some("command.completed"))`.
-/// 4. For each [`EventToEmit`] returned (e.g. `step.enter` rows
-///    for the next step), insert into `noetl.event`.
-/// 5. For each [`engine::Command`] returned, look up the matching
-///    [`Step`] in the playbook and call
-///    [`crate::handlers::execute::persist_engine_command`] —
-///    which inserts the `command.issued` event, the
-///    `noetl.command` row, and publishes the NATS notification
-///    (same code path the `/api/execute` first-command uses, so
-///    the wire format stays consistent).
-/// 6. If `result.should_complete` is set, emit a final
-///    `playbook.completed` or `playbook.failed` event so
-///    downstream consumers can observe terminal state.
-///
-/// `trigger_event_id` is the `event_id` of the event that
-/// triggered this evaluation pass (usually the `command.completed`
-/// row).  It's used as the `parent_event_id` for newly-inserted
-/// events so the event log forms a proper causal chain.
 /// Merge the locator accessors (`_ref`, `_store`, `_uri`) from a kept
 /// `reference` block into the bounded `extracted` summary, so the flat step
 /// binding (`{{ step._ref }}`, `{{ step._store }}`) carries them without the
@@ -3332,6 +3303,56 @@ pub(crate) async fn advance_snapshot(
     })
 }
 
+/// Trigger orchestrator for workflow progression.
+///
+/// Phase D Round 2 of noetl/ai-meta#49 — wires the previously-
+/// stubbed orchestrator to the real
+/// [`crate::engine::WorkflowOrchestrator::evaluate_state`] pipeline.
+///
+/// Pipeline:
+///
+/// 1. Off-server drive with a warm execution descriptor whose
+///    `catalog_id` is nonzero and passes `should_publish`
+///    (publishing on, EHDB event writers configured, not a
+///    `system/` playbook): dispatch `system/orchestrate` to a
+///    worker, which builds the state, without reading
+///    `noetl.event` here.  Otherwise bring the cached
+///    [`crate::engine::WorkflowState`] up to date: normally by
+///    applying only newer events, or by a rebuild when it is cold
+///    or inconsistent (or on every trigger in chain-walk mode).
+/// 2. Resolve `catalog_id` from the descriptor or the cached
+///    state, load the playbook YAML, parse to
+///    [`crate::playbook::types::Playbook`].
+/// 3. With the worker-driven drive on, a worker evaluates and
+///    steps 4-6 run when its result comes back.  Otherwise call
+///    `evaluate_state` here with the trigger event's type
+///    (`command.completed` if that event was already folded in).
+/// 4. For each [`crate::engine::orchestrator::EventToEmit`]
+///    returned (e.g. `step.enter` rows
+///    for the next step), write it through the `emit_event`
+///    chokepoint, or, when `NOETL_EVENT_PUBLISH_BATCH` fuses the
+///    writes, collect it to be written ahead of the
+///    `command.issued` rows through `emit_events` in
+///    `persist_engine_commands_batch` (step 5).  Either way it is
+///    published to EHDB when `should_publish` is true, otherwise
+///    INSERTed into `noetl.event`.
+/// 5. Pass the returned [`crate::engine::commands::Command`]s to
+///    [`crate::handlers::execute::persist_engine_commands_batch`],
+///    which looks up each matching
+///    [`crate::playbook::types::Step`] in the playbook, writes
+///    the `command.issued` events the same way, INSERTs the
+///    `noetl.command` rows, and publishes the command-bus
+///    notifications (a successful local-drive handoff skips its
+///    notification).  Row content matches the single-command path
+///    `/api/execute` uses, so the wire format stays consistent.
+/// 6. If `result.should_complete` is set, emit a final
+///    `playbook.completed` or `playbook.failed` event so
+///    downstream consumers can observe terminal state.
+///
+/// `trigger_event_id` is the `event_id` of the event that
+/// triggered this evaluation pass (usually the `command.completed`
+/// row).  It's used as the `parent_event_id` for newly-inserted
+/// events so the event log forms a proper causal chain.
 pub(crate) async fn trigger_orchestrator(
     state: &AppState,
     execution_id: i64,
@@ -4667,7 +4688,9 @@ async fn apply_orchestration_result(
     //    fan-out's N body commands now persist as two multi-row INSERTs (all
     //    `command.issued` events, then all `noetl.command` rows) instead of ~2N
     //    individual round-trips through PgBouncer to Cloud SQL — the write-path
-    //    bottleneck on a small tier.  NATS publishes still loop (in-cluster).
+    //    bottleneck on a small tier.  (When `should_publish` is true the events
+    //    are published to EHDB instead; only the command rows are INSERTed here.)
+    //    Command-bus publishes still loop (in-cluster EHDB writer).
     let commands_generated = crate::handlers::execute::persist_engine_commands_batch(
         state,
         execution_id,
@@ -5055,13 +5078,13 @@ pub(crate) async fn apply_worker_orchestration(
         // Cold cache on apply (noetl/ai-meta#104 — off-server-drive × gate
         // crash-recovery).  The orch_cache only evicts on terminal, so a cold slot
         // here means the server restarted between dispatching this `__orchestrate__`
-        // command and receiving its `call.done` (the off-server round-trip — NATS →
+        // command and receiving its `call.done` (the off-server round-trip — command bus →
         // worker → drive → call.done — widens that window vs the in-process drive).
         // Dropping the result would strand the execution: no next command is issued,
         // no further real event fires a trigger, and the reconcile poller only
         // re-drives executions still in `active_executions()` (empty after restart).
         // Instead rebuild `WorkflowState` from the durable log — under PUBLISH_ONLY
-        // that log is the materializer's projection of the NATS WAL, the same source
+        // that log is the materializer's projection of the events WAL, the same source
         // the warm trigger reads — so the drive result applies onto consistent
         // committed state.  Idempotent: `apply_orchestration_result` issues commands
         // keyed by deterministic `command_id`, and the cursor counters are gated by

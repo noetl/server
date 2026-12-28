@@ -56,8 +56,6 @@ pub struct AppState {
     /// Application configuration
     pub config: Arc<AppConfig>,
 
-    /// NATS client (optional)
-
     /// Application-side snowflake ID generator.  Phase F R1.5 of
     /// [noetl/ai-meta#49](https://github.com/noetl/ai-meta/issues/49)
     /// moved id generation out of the DB-side `noetl.snowflake_id()`
@@ -150,32 +148,29 @@ pub struct AppState {
     /// [`FinalizedGuard`].
     pub finalized_guard: Arc<FinalizedGuard>,
 
-    /// CQRS write-path publisher (noetl/ai-meta#103 phase 2d-3).  Lazily built
-    /// on first use from the NATS client field, which was removed with the
-    /// rest of the NATS path at T5 (noetl/ai-meta#194), so the `emit_event`
-    /// chokepoint can
-    /// publish to the `noetl_events` stream when
-    /// `config.event_ingest_publish_only` is on.  `OnceCell` so the gate-off
-    /// (default) path never builds it and the gate-on path ensures the stream
-
     /// noetl/ai-meta#194 L1 T4 — the command-bus transport mode
-    /// (`NOETL_COMMAND_BUS`; default `nats`). Selects whether command
-    /// notifications go to NATS, the EHDB writer, or both (shadow).
+    /// (`NOETL_COMMAND_BUS`; required, no default). Command notifications go to
+    /// the EHDB writer in both `ehdb` and `shadow`; `shadow` swallows a publish
+    /// error instead of failing the dispatch. A publish still retrying after the
+    /// on-path budget is deferred to the background in both modes and does not
+    /// fail the dispatch.
     pub command_bus_mode: crate::command_bus::CommandBusMode,
 
     /// noetl/ai-meta#194 L1 T4 — the lazily-connected EHDB command publisher.
     /// `Some` only when `command_bus_mode` publishes to EHDB and writers are
-    /// configured; `None` keeps the NATS-only path with zero new state.
+    /// configured; with `None` commands that need the bus are not delivered (a
+    /// local-drive handoff can still give one directly to the driving worker).
     pub ehdb_command_publisher: Option<Arc<crate::command_bus::EhdbCommandPublisher>>,
 
     /// noetl/ai-meta#212 L1 T3 — the events-bus transport mode
-    /// (`NOETL_EVENT_BUS`; default `nats`). Selects whether `noetl.event`
-    /// payloads go to NATS, the EHDB events feed, or both (shadow).
+    /// (`NOETL_EVENT_BUS`; required, no default). Published `noetl.event`
+    /// payloads go to the EHDB events feed in both `ehdb` and `shadow`; `shadow`
+    /// swallows a publish error instead of failing the caller.
     pub event_bus_mode: crate::event_bus::EventBusMode,
 
     /// noetl/ai-meta#212 L1 T3 — the lazily-connected EHDB events publisher.
     /// `Some` only when `event_bus_mode` publishes to EHDB and writers are
-    /// configured; `None` keeps the NATS-only path with zero new state.
+    /// configured; with `None` events are INSERTed synchronously.
     pub ehdb_event_publisher: Option<Arc<crate::event_bus::EhdbEventPublisher>>,
 }
 
@@ -1239,7 +1234,6 @@ impl AppState {
     ///   callers should use [`AppState::new_legacy`] when they
     ///   don't have a separate `ShardingConfig` to pass.
     /// * `config` - Application configuration
-    /// * `nats` - Optional NATS client
     ///
     /// Reads `server_machine_id` from `config.server_machine_id`
     /// (envy: `NOETL_SERVER_MACHINE_ID`).  When unset, derives a

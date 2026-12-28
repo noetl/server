@@ -19,7 +19,7 @@
 //! the server RELAYS the query to the worker data-plane rather than reading tier
 //! storage itself. [`raw_tier_query`] makes a synchronous HTTP read straight to
 //! the worker's query port (`worker-service:9090`, [`WORKER_QUERY_URL_ENV`]) —
-//! a direct data-plane call that does NOT ride the NATS drive/command bus — and
+//! a direct data-plane call that does NOT ride the drive/command bus — and
 //! relays the worker's tier `*Outcome` verbatim. When the relay URL is
 //! unconfigured it returns `501` with the reason (the server never opens tier
 //! storage itself).
@@ -398,7 +398,7 @@ impl TierRelayState {
 /// guard), so a raw tier query is **relayed to the worker data-plane** via a
 /// synchronous HTTP read to the worker's query port (`worker-service:9090`,
 /// [`WORKER_QUERY_URL_ENV`]).  This is a direct data-plane read — it does **not**
-/// enqueue on the NATS drive/command bus (a query is a read, not a unit of
+/// enqueue on the drive/command bus (a query is a read, not a unit of
 /// playbook work).  The worker guards the request (data-plane roles only),
 /// resolves the tier backend, invokes the matching `ehdb_reference` driver read
 /// (`EventLogDriver::scan_global`/`read_execution`, `KvStateDriver::get/scan`,

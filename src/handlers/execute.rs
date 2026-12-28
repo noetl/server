@@ -39,9 +39,12 @@ pub struct ExecuteRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_execution_id: Option<i64>,
     /// Dedicated worker pool / command segment for this whole execution
-    /// (noetl/ai-meta#90 Phase 2).  When set, every command of this
-    /// execution publishes to `noetl.commands.<execution_pool>.<eid>`
-    /// instead of the path-derived default (`system` / `shared`).  The
+    /// (noetl/ai-meta#90 Phase 2).  When set to a non-empty value, every
+    /// playbook-step command of this execution (not the `__orchestrate__` drive
+    /// command, which always goes to `system`) is stamped with this
+    /// `execution_pool`, from which the EHDB feed routes it if published,
+    /// instead of the path-derived default
+    /// (`system` / `subscription` / `shared`).  The
     /// subscription continuous runtime passes the subscription's
     /// `dispatch.execution_pool` (or a header-directive `x-noetl-pool`
     /// override) so the firehose lands on an isolated segment.
@@ -1181,9 +1184,11 @@ async fn inherit_parent_trace(
 /// `command.issued` event's `{tool_config, args, render_context}` exceeds
 /// [`AppConfig::command_context_max_bytes`](crate::config::AppConfig), the full
 /// context is stashed in `noetl.result_store` and the event + command row carry
-/// only `{ "__context_ref__": "noetl://…" }` so the published event stays under
-/// the NATS `max_payload`.  `get_command` / `claim_command` resolve it back
-/// before the worker sees the command.
+/// only `{ "__context_ref__": "noetl://…", "__context_bytes__": N }` as their
+/// context.  The budget (default 512KB) covers the serialised context, not the
+/// whole published event.
+/// `get_command` / `claim_command` resolve it back before the worker sees the
+/// command; if that fails, the marker is returned as-is.
 pub(crate) const COMMAND_CONTEXT_REF_KEY: &str = "__context_ref__";
 
 /// Logical `name` segment used for offloaded command contexts in the result
@@ -1199,11 +1204,12 @@ pub(crate) const COMMAND_CONTEXT_RESULT_NAME: &str = "__command_context__";
 ///
 /// The off-server orchestrate drive embeds the full resolved upstream context
 /// into the next step's `render_context` when `refs_in_state` is false; for a
-/// large-context fixture this balloons the `command.issued` event past the NATS
-/// `max_payload`, so the publish-only gate can't ack it and the execution
-/// wedges.  This keeps the published event small while the full context lives
-/// durably in `noetl.result_store`, resolved on the read side exactly like the
-/// #113 drive-result offload.
+/// large-context fixture this balloons the `command.issued` event past 1MB.  (On
+/// the former NATS transport that exceeded `max_payload`, so the publish never
+/// acked and the execution wedged.)  This keeps the context carried on the event
+/// within its budget (`command_context_max_bytes`, default 512KB) while the full
+/// context lives durably in `noetl.result_store`, resolved on the read side
+/// exactly like the #113 drive-result offload.
 ///
 /// Returns the original `cmd_context` untouched when it is within budget (the
 /// common case — ordinary commands are a few KB), so the hot path is a single
@@ -1260,23 +1266,24 @@ async fn maybe_offload_command_context(
 }
 
 /// Persist one engine-generated command + its `command.issued`
-/// event + its NATS notification.
+/// event + its command-bus notification.
 ///
-/// Used both by `dispatch_initial_plan` (the `/api/execute`
-/// path that publishes the first command) and by
-/// `trigger_orchestrator` in `events.rs` (the state-machine path
-/// that publishes follow-up commands after `command.completed`
-/// events).  The helper is `pub(crate)` so the events module can
-/// call it without duplicating the wire-format logic that
-/// noetl/ai-meta#49 phases B+C+D-R1 carefully established.
+/// Used by `dispatch_initial_plan` (the `/api/execute` path) for a
+/// single start command and for the start-step loop iterations
+/// dispatched up front (all of them in parallel mode, only the first
+/// in sequential mode).
+/// Cursor claims on start and the orchestrator's follow-up commands
+/// (`events.rs`) go through [`persist_engine_commands_batch`], which
+/// keeps the same per-command wire format (noetl/ai-meta#49 phases
+/// B+C+D-R1).
 ///
 /// `step` is read for `args` (which the worker copies into the
 /// tool config) and the canonical `step` name.  `command.tool`
 /// supplies the rendered tool kind + config.  The function
 /// generates a fresh `event_id` snowflake for the `command.issued`
 /// row, derives `command_id` from `(execution_id, step, event_id)`,
-/// and threads the notification through NATS via the path-based
-/// routing scheme.
+/// and dispatches the notification via `publish_command_notification`
+/// (an explicit `routing.pool` wins over the path-based pool).
 ///
 /// Returns the new `event_id` so callers can attribute downstream
 /// events back to this command.
@@ -1314,8 +1321,9 @@ pub(crate) async fn persist_engine_command(
         None => serde_json::json!({}),
     };
     // Offload an over-budget context to the result store + ref marker so the
-    // published `command.issued` event stays under the NATS max_payload
-    // (noetl/ai-meta#114).  Within-budget contexts pass through unchanged.
+    // context on the published `command.issued` event stays within its budget
+    // (`command_context_max_bytes`, default 512KB; noetl/ai-meta#114).
+    // Within-budget contexts pass through unchanged.
     let cmd_context = maybe_offload_command_context(
         state,
         execution_id,
@@ -1447,8 +1455,10 @@ pub(crate) async fn persist_engine_command(
 /// ~100 individual `INSERT`s (event + command per call) through PgBouncer to a
 /// small Cloud SQL, the write-path bottleneck.  This collapses the whole batch
 /// into **two multi-row `INSERT`s** (all `command.issued` events, then all
-/// `noetl.command` rows) via `QueryBuilder`, then loops the NATS publishes (those
-/// hit in-cluster NATS, not the DB, so they're cheap).  Per-command row content
+/// `noetl.command` rows) via `QueryBuilder`, then loops the command-bus publishes
+/// (those go to the in-cluster EHDB writer, not the DB).  When `should_publish` is
+/// true the events are published to EHDB instead, and only the `noetl.command`
+/// rows are `INSERT`ed synchronously.  Per-command row content
 /// is identical to the single path — same `command_id` derivation, `cmd_context`,
 /// and `cmd_meta` (iterator / trace / cursor metadata).
 ///
@@ -1519,10 +1529,11 @@ pub(crate) async fn persist_engine_commands_batch(
             None => serde_json::json!({}),
         };
         // Offload an over-budget context to the result store + ref marker so the
-        // published `command.issued` event stays under the NATS max_payload
-        // (noetl/ai-meta#114).  This is the hot drive path — the next-step
-        // command a large-context fixture produces is exactly the one that
-        // blows the 1MB ceiling.  Within-budget contexts pass through unchanged.
+        // context on the published `command.issued` event stays within its budget
+        // (`command_context_max_bytes`, default 512KB; noetl/ai-meta#114).  This
+        // is the hot drive path — the next-step command a large-context fixture
+        // produces is exactly the one that blows the budget.  Within-budget
+        // contexts pass through unchanged.
         let cmd_context = maybe_offload_command_context(
             state,
             execution_id,
@@ -1666,7 +1677,7 @@ pub(crate) async fn persist_engine_commands_batch(
         );
     }
 
-    // Publish NATS notifications (in-cluster, cheap; loop is fine).
+    // Publish the command-bus notifications one at a time (in-cluster EHDB writer).
     for p in &prepared {
         publish_command_notification(
             state,
@@ -1692,7 +1703,9 @@ pub struct IssuedCommand {
     pub event_id: i64,
     pub command_id: String,
     pub step: String,
-    /// The command-bus subject the notification was published on.
+    /// The server-built subject ([`crate::sharding::command_subject`]) that a
+    /// handoff's `subject_filter` is matched against. Not sent on the EHDB bus,
+    /// which derives its own from `execution_pool` + `execution_id`.
     pub subject: String,
     /// The pool segment of that subject (`shared`, `system`, …).
     pub pool: String,
@@ -1880,10 +1893,11 @@ pub(crate) async fn dispatch_orchestrate_command(
     .await?;
 
     // Route the drive to the dedicated `system` worker pool (noetl/ai-meta#108)
-    // so it doesn't compete with user compute for slots — the system pool
-    // subscribes to `noetl.commands.system.>`. The user pool's segment is derived
-    // from the playbook path; override it to `system` here, preserving the
-    // execution's W3C trace so the drive stays on the same trace.
+    // so it doesn't compete with user compute for slots — the notification's
+    // `execution_pool` is what the EHDB feed routes on. The execution's own
+    // segment comes from its pool override or playbook path; set it to `system`
+    // here, preserving the execution's W3C trace so the drive stays on the same
+    // trace.
     let system_routing = CommandRouting {
         pool: Some("system".to_string()),
         trace: routing.trace.clone(),
@@ -2576,22 +2590,34 @@ async fn insert_command_row(
     Ok(())
 }
 
-/// Publish a small notification to NATS so the Rust worker pool
-/// (subscribed to `noetl.commands.<segment>.>`) can claim the
-/// command.  The payload shape matches the Python
-/// `NATSEventPublisher.publish_command()` so the worker doesn't
-/// need to distinguish between servers — same wire format.
+/// Publish a small notification to the EHDB command bus so the
+/// worker pool can claim the command.  The payload shape was
+/// inherited from the Python `NATSEventPublisher.publish_command()`,
+/// so the worker didn't need to distinguish between servers — same
+/// wire format.
 ///
-/// Subject derivation mirrors the path-based routing scheme in
-/// `repos/noetl/noetl/core/runtime/pool_routing.py`:
+/// The published record carries the pool segment (`execution_pool`)
+/// and `execution_id`, from which the EHDB feed derives its own
+/// routing subject, `commands.<execution_pool>.shard.<n>`.  The
+/// `noetl.commands.…` subject built here is not sent; it labels the
+/// publish metric and matches local-drive handoffs.
 ///
-/// - `system/*` playbook paths → `noetl.commands.system.<execution_id>`
-/// - Everything else            → `noetl.commands.shared.<execution_id>`
+/// Pool segment, in order of precedence (the path-based part began as
+/// a mirror of `repos/noetl/noetl/core/runtime/pool_routing.py`):
 ///
-/// When NATS isn't configured (e.g. local unit-test mode), the
-/// notification is skipped with a WARN — caller still records the
-/// `command.issued` event so dashboards work, but no worker will
-/// pick the command up.
+/// - a non-empty `routing.pool`      → that pool
+/// - `system/*` playbook paths       → `system`
+/// - `subscription/*` playbook paths → `subscription`
+/// - everything else                 → `shared`
+///
+/// A successful local-drive handoff claims the command for the driving
+/// worker and returns without publishing, so it needs no EHDB writers.
+/// Otherwise, when none are configured, the notification is skipped
+/// (with a WARN in `ehdb` mode) and the call still returns `Ok`, but the
+/// bus delivers the command to no worker.  What the caller did before the
+/// call is not undone: for a playbook step it already attempted to emit the
+/// `command.issued` event (in event-bus `shadow` mode an unconfirmed publish
+/// still returns `Ok`); `__orchestrate__` has only its `noetl.command` row.
 #[allow(clippy::too_many_arguments)]
 async fn publish_command_notification(
     state: &AppState,
@@ -2603,15 +2629,17 @@ async fn publish_command_notification(
     playbook: &crate::playbook::types::Playbook,
     routing: &CommandRouting,
 ) -> AppResult<()> {
-    // noetl/ai-meta#194 L1 T4 — the command-bus transport. `nats` (default)
-    // preserves the exact path below; `ehdb`/`shadow` also/only publish to the
-    // EHDB writer (see the dispatch after the notification is built).
+    // noetl/ai-meta#194 L1 T4 — the command-bus mode. Required, no default; a
+    // stale `nats` is refused at startup. `ehdb` and `shadow` both publish to the
+    // EHDB writer only and differ in how they treat a failed publish (see the
+    // dispatch after the notification is built).
     let mode = state.command_bus_mode;
 
     // Pool segment selection (noetl/ai-meta#90 Phase 2).  Precedence:
     //   1. an explicit per-execution `execution_pool` override (the
     //      subscription continuous runtime / a header `x-noetl-pool`
-    //      directive) — lands the run on `noetl.commands.<override>.<eid>`,
+    //      directive) — stamps `<override>` as the notification's
+    //      `execution_pool`, which the EHDB feed routes on,
     //   2. else the path-derived default: `system/` paths → `system`,
     //      `subscription/` paths → `subscription`, everything else →
     //      `shared` (the same default Python uses).
@@ -2625,12 +2653,12 @@ async fn publish_command_notification(
             _ => "shared",
         },
     };
-    // noetl/ai-meta#166 Phase 5: route the system pool's commands to a per-shard
-    // subject so the owning drive replica's per-shard consumer receives them
-    // first (no Phase-4 NAK redirect). Default off → legacy pool subject. The
-    // shard subject stays under `noetl.commands.<pool>.>`, so flipping the flag
-    // before the fleet switches to per-shard filters degrades to the NAK path
-    // rather than dropping a hop (see `sharding::command_subject`).
+    // noetl/ai-meta#166 Phase 5: with `shard_subject_route` on and
+    // `command_shard_count > 1`, the system pool's subject takes the per-shard
+    // shape; otherwise (the default) → legacy pool subject. This
+    // string is not sent on the EHDB bus, so the flag does not affect delivery
+    // there: it sets the publish metric's `route` label and is what a local-drive
+    // handoff filter is matched against (see `sharding::command_subject`).
     let command_shard_count = state.config.command_shard_count.unwrap_or(1);
     let subject = crate::sharding::command_subject(
         pool_segment,
@@ -2656,10 +2684,13 @@ async fn publish_command_notification(
         "command_id": command_id,
         "step": step,
         "server_url": server_url,
-        // Stamp the resolved pool segment on the dispatch so the worker can
-        // decline commands that aren't for its pool — defence-in-depth against a
-        // JetStream consumer whose filter_subject drifted broad and so receives
-        // another pool's commands (noetl/ai-meta#108).
+        // Stamp the resolved pool segment on the dispatch: the EHDB feed derives
+        // the routing subject from it, and pool isolation comes from the feed
+        // matching that subject against each worker's `commands.<pool>.>`
+        // filter. The worker does not re-check this field before claiming. It
+        // was originally stamped as NATS-era defence-in-depth, so a worker could
+        // decline another pool's commands if its JetStream consumer's
+        // filter_subject drifted broad (noetl/ai-meta#108).
         "execution_pool": pool_segment,
     });
     // Carry the W3C trace context on the command notification so the worker
@@ -2715,10 +2746,13 @@ async fn publish_command_notification(
     }
 
     // --- EHDB command bus (L1 T4) --------------------------------------------
-    // In `ehdb`/`shadow` mode, mirror the command onto the per-shard EHDB writer
-    // (routed by execution_id; event_id is the sort key). In `ehdb` mode a
-    // publish failure fails the dispatch (the command wasn't delivered); in
-    // `shadow` mode NATS is authoritative, so a failure is logged and swallowed.
+    // In `ehdb`/`shadow` mode, publish the command to the per-shard EHDB writer
+    // (routed by execution_id; the writer assigns the sort key and returns it in
+    // the ack). This is the only transport in both modes. An error means delivery
+    // is unconfirmed (the writer may have appended the record and only the ack
+    // was lost): `ehdb` fails the dispatch, while `shadow` logs and swallows it,
+    // so the command may never reach a worker. A publish still retrying after the
+    // on-path budget is `Deferred`, not an error, in either mode.
     if mode.publishes_ehdb() {
         match state.ehdb_command_publisher.as_ref() {
             // noetl/ai-meta#319 P3 — bounded on-path wait. The retry budget and the
@@ -2790,9 +2824,12 @@ async fn publish_command_notification(
         }
     }
 
-    // The NATS command bus is gone (noetl/ai-meta#212). `publishes_nats()`
-    // survives only so a stale `NOETL_COMMAND_BUS=nats` is a loud "command not
-    // delivered" rather than a silent no-op.
+    // The NATS command bus is gone (noetl/ai-meta#212) and nothing is published to
+    // it. A stale `NOETL_COMMAND_BUS=nats` is refused at startup, so in practice
+    // only `shadow` reaches this error: after the EHDB publish above, whatever its
+    // outcome, or with nothing published when no writers are configured. (A
+    // successful local-drive handoff has already returned.) "NOT delivered" in the
+    // message is therefore wrong whenever the EHDB publish succeeded.
     if mode.publishes_nats() {
         tracing::error!(
             execution_id,

@@ -2,26 +2,30 @@
 //!
 //! Selects the transport that carries `noetl.event` payloads to their four
 //! consumers, behind [`NOETL_EVENT_BUS`](EventBusMode). The events sibling of
-//! [`crate::command_bus`], and deliberately the same shape: `nats` (default)
-//! leaves today's path untouched, `shadow` publishes to **both** with NATS
-//! authoritative, `ehdb` publishes to EHDB only.
+//! [`crate::command_bus`], and deliberately the same shape: the variable is
+//! required (no default), and a stale `nats` is refused at startup. Both
+//! accepted modes publish to EHDB only; `ehdb` fails the caller when a publish
+//! fails, `shadow` logs and counts the failure and carries on.
 //!
 //! **What is actually at stake here.** The server runs with
-//! `NOETL_EVENT_INGEST_PUBLISH_ONLY=true`, so it writes **zero** `noetl.event`
-//! rows itself — every event publishes to the stream, and the worker-side
-//! `noetl_materializer` draining it is the *sole writer* of the durable event
-//! log. This bus therefore carries the write path of the platform's
+//! `NOETL_EVENT_INGEST_PUBLISH_ONLY=true`, so it publishes events to the stream
+//! instead of INSERTing them, and the worker-side `noetl_materializer` draining
+//! it writes those rows to the durable event log. Two cases still INSERT
+//! synchronously: `system/` executions, and every event when no EHDB events
+//! writers are configured (see `handlers::event_write::should_publish`).
+//! This bus therefore carries the write path of the platform's
 //! append-only source of truth, not just the SPA's live updates. A dropped
-//! event here is a hole in the audit log, which is why `shadow` exists and why
-//! the cutover is per-consumer (noetl/ai-meta#212).
+//! event here is a hole in the audit log, which is why `shadow` was added and why
+//! the cutover was per-consumer (noetl/ai-meta#212).
 //!
 //! **Publish semantics differ from the command bus in one way that matters.**
-//! A command is claimed by exactly one worker, so a duplicate is cheap — the
-//! second claimer is told it is already claimed. An event fans out to every
+//! A command is meant for one worker, so a duplicate is usually cheap — a different
+//! worker is rejected once the first claim is visible. An event fans out to every
 //! consumer, and a duplicate becomes a duplicate `noetl.event` row unless
-//! something dedupes it. NATS gets that from the `Nats-Msg-Id` dedup window;
-//! on the EHDB side the `event_id` rides in the record so the materializer's
-//! `events/project` call (keyed on `event_id`) collapses it. Retry is still
+//! something dedupes it. NATS did that with its `Nats-Msg-Id` dedup window;
+//! on the EHDB side the `event_id` rides in the record, and the materializer's
+//! `events/project` call collapses a repeat with an untargeted `ON CONFLICT DO
+//! NOTHING` (the table's key is `(execution_id, event_id)`). Retry is still
 //! at-least-once, because losing an event is worse than repeating one.
 
 use std::collections::BTreeMap;
@@ -36,17 +40,21 @@ use crate::command_bus::{parse_writer_addrs, EhdbCommandPublisher};
 /// EHDB — so defaulting means guessing (noetl/ai-meta#243).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventBusMode {
-    /// Publish to NATS only.
+    /// Removed transport; not selectable.
     ///
-    /// ⚠ NATS was deleted at T5 (noetl/ai-meta#194). The variant survives so a
-    /// stale `NOETL_EVENT_BUS=nats` produces a specific, actionable error rather
-    /// than a generic parse failure — and because `publishes_nats()` still
-    /// distinguishes `Shadow` from `Ehdb` on the write path. It is not
-    /// selectable.
+    /// ⚠ NATS was deleted at T5 (noetl/ai-meta#194). [`Self::from_env_value`]
+    /// never returns this variant: it rejects a stale `NOETL_EVENT_BUS=nats` with
+    /// a specific, actionable error rather than a generic parse failure.
     Nats,
     /// Publish to the per-shard EHDB events writer only — the cutover.
     Ehdb,
-    /// Publish to both: NATS authoritative, EHDB mirrored for parity comparison.
+    /// Publish to the EHDB events writer only, like [`Self::Ehdb`], but tolerate
+    /// failure: a publish error is logged and counted instead of failing the
+    /// caller.
+    ///
+    /// ⚠ A leftover from the cutover, when it published to both buses. With NATS
+    /// gone nothing else carries the event, so a swallowed failure may lose it (the
+    /// writer can also have appended it and only the ack was lost). Use `ehdb`.
     Shadow,
 }
 
@@ -92,7 +100,8 @@ impl EventBusMode {
         matches!(self, Self::Ehdb | Self::Shadow)
     }
 
-    /// Whether this mode publishes to NATS.
+    /// Whether this mode names NATS as a transport. Nothing is published there
+    /// any more.
     pub fn publishes_nats(self) -> bool {
         matches!(self, Self::Nats | Self::Shadow)
     }
@@ -137,15 +146,18 @@ impl EhdbEventPublisher {
 
     /// Publish one event onto the EHDB events feed.
     ///
-    /// `execution_id` routes the shard, `event_id` is the record's identity (the
-    /// dedup key the materializer projects on), and `payload` is the same
-    /// `to_stream_json()` body published to NATS — byte-identical on purpose, so
-    /// shadow parity is a straight comparison rather than a schema translation.
+    /// `execution_id` routes the shard, `event_id` is the record's identity (with
+    /// `execution_id`, the key a repeat conflicts on when it is projected), and
+    /// `payload` is the same
+    /// `to_stream_json()` body that used to be published to NATS — byte-identical
+    /// on purpose, so shadow parity was a straight comparison rather than a schema
+    /// translation.
     ///
     /// `event_type` is carried inside the payload, which is where
     /// `ehdb_feed::event_feed_subject` reads it to derive the
-    /// `events.<event_type>` routing subject — the analog of the NATS subject
-    /// `noetl.events.<event_type>`.
+    /// `events.<event_type>` routing subject, with dots in the type replaced by
+    /// underscores (`command.issued` → `events.command_issued`) — the analog of
+    /// the former NATS subject `noetl.events.<event_type>`.
     pub async fn publish_event(
         &self,
         execution_id: i64,

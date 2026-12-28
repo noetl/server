@@ -7,19 +7,20 @@
 //! prod workload — server, user pool, and both system-pool shards — sets
 //! `NOETL_COMMAND_BUS=ehdb` explicitly.
 //!
-//! ⚠ **The code default is still `Nats`**, which is now a transport that does
-//! not exist. That is safe only because every deployment sets the variable. A
-//! new workload rolled without it would default to a dead transport, and
-//! "unset the flag" is no longer a rollback — it is an outage. Changing the
-//! default is a behaviour change and is tracked separately rather than done
-//! in passing.
+//! ⚠ **There is no code default** (noetl/ai-meta#243). An unset, unrecognised
+//! or stale `nats` value is an error from [`CommandBusMode::from_env_value`],
+//! and the server refuses to start on it. "Unset the flag" is therefore not a
+//! rollback.
 //!
-//! `shadow` mode published to both so a shadow consumer could verify parity
-//! before the flip. It has no meaning now: there is no second bus to mirror
-//! onto and nothing consuming NATS.
+//! `shadow` mode used to publish to both buses so a shadow consumer could verify
+//! parity before the flip. It is still accepted, but there is no second bus: it
+//! publishes to EHDB only, and tolerates a failed publish (see
+//! [`CommandBusMode::Shadow`]).
 //!
-//! A command notification maps to a D1 [`EventRecord`]: `event_id` is the sort
-//! key (monotonic → the single-writer ascending contract holds per shard),
+//! A command notification maps to a D1 [`EventRecord`]: `event_id` fills the
+//! record's sort-key field, but the shard writer replaces it with its own
+//! strictly increasing key and returns that in the ack (concurrent publishes can
+//! arrive out of `event_id` order, noetl/ai-meta#203),
 //! `execution_id` is the shard key (`shard_for_execution` is byte-identical to
 //! the server/worker `shard_for`), and the notification JSON is the payload —
 //! the worker decodes it back and fetches full command details from the API —
@@ -46,15 +47,25 @@ use tokio::sync::Mutex;
 /// (noetl/ai-meta#243).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandBusMode {
-    /// Publish to NATS only.
+    /// Removed transport; not selectable.
     ///
-    /// ⚠ NATS was deleted at T5.  The variant survives so that a stale
-    /// `NOETL_COMMAND_BUS=nats` produces a specific, actionable error instead
-    /// of a generic parse failure — it is not selectable.
+    /// ⚠ NATS was deleted at T5.  [`Self::from_env_value`] never returns this
+    /// variant: it rejects a stale `NOETL_COMMAND_BUS=nats` with a specific,
+    /// actionable error instead of a generic parse failure.
     Nats,
     /// Publish to the per-shard EHDB writer only — the cutover.
     Ehdb,
-    /// Publish to both: NATS authoritative, EHDB mirrored for parity comparison.
+    /// Publish to the EHDB writer only, like [`Self::Ehdb`], but tolerate failure:
+    /// a publish error is logged and swallowed instead of failing the dispatch.
+    /// A publish still retrying after the on-path budget is
+    /// [`PublishOutcome::Deferred`] in both modes and does not fail the dispatch.
+    ///
+    /// ⚠ A leftover from the cutover, when it published to both buses. Nothing is
+    /// published to NATS any more; [`Self::publishes_nats`] is still true here, so
+    /// a dispatch that reaches the bus path also logs an error saying NATS no
+    /// longer exists and the command "was NOT delivered" (a successful local-drive
+    /// handoff returns before that). The line is about NATS only: it is logged even
+    /// when the EHDB publish succeeded. Use `ehdb`.
     Shadow,
 }
 
@@ -92,7 +103,8 @@ impl CommandBusMode {
         matches!(self, Self::Ehdb | Self::Shadow)
     }
 
-    /// Whether this mode publishes to NATS.
+    /// Whether this mode names NATS as a transport. Nothing is published there
+    /// any more; the dispatch path only uses this to log an error.
     pub fn publishes_nats(self) -> bool {
         matches!(self, Self::Nats | Self::Shadow)
     }
@@ -232,7 +244,8 @@ impl EhdbCommandPublisher {
     const PUBLISH_ONPATH_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
 
     /// Publish one command notification onto the EHDB bus. `execution_id` routes
-    /// the shard; `event_id` is the sort key; `payload` is the notification JSON.
+    /// the shard; `event_id` is sent in the record's sort-key field, which the
+    /// writer overrides; `payload` is the notification JSON.
     /// Returns the writer-assigned sort key. Lazily (re)connects the router.
     ///
     /// **Retries across a writer restart (noetl/ai-meta#208).** The router holds
@@ -254,7 +267,9 @@ impl EhdbCommandPublisher {
     /// *duplicate* a command — if the record was appended but its ack was lost,
     /// the retry appends a second copy — and duplicate delivery is already what
     /// the bus's `ack_wait` redelivery produces, so the worker's claim path
-    /// dedupes it (the second claimer is told the command is already claimed).
+    /// normally dedupes it (a different worker is rejected once the first claim is
+    /// visible, though the same worker can claim again; `__orchestrate__` records
+    /// no claim event, so it is not deduped).
     /// Losing the command has no such safety net, so at-least-once is the right
     /// trade here.
     /// Bounded publish (noetl/ai-meta#319 P3): wait at most
@@ -569,7 +584,7 @@ mod tests {
     /// stalled every execution with no error anywhere (noetl/ai-meta#243).
     #[test]
     fn mode_parsing_is_required_and_every_failure_is_named() {
-        // The two live transports.
+        // The two accepted modes (both publish to EHDB).
         assert_eq!(
             CommandBusMode::from_env_value("EHDB"),
             Ok(CommandBusMode::Ehdb)

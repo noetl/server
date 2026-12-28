@@ -9,22 +9,27 @@
 //!   binds the full column superset; columns a site didn't set are `None` →
 //!   bound `NULL`, which equals the DB default those sites relied on).
 //! - **gate ON (`NOETL_EVENT_INGEST_PUBLISH_ONLY`):** the row is **published** to
-//!   the `noetl_events` JetStream stream in the same `to_jsonb(noetl.event row)`
-//!   shape the 2a tailer publishes (with `created_at`, `Nats-Msg-Id = event_id`),
-//!   and **not** inserted.  The `system/event_materializer` playbook drains the
-//!   stream and `POST /api/internal/events/project` becomes the **sole**
-//!   `noetl.event` writer.  The orchestrator trigger then fires from that write
+//!   the EHDB events feed (the `noetl_events` stream) in the same
+//!   `to_jsonb(noetl.event row)` shape the 2a tailer published (with
+//!   `created_at`), and **not** inserted.  A redelivered row is dropped by the
+//!   projector's untargeted `ON CONFLICT DO NOTHING`; the key it hits is
+//!   `(execution_id, event_id)`, since `event_id` alone is not unique across
+//!   partitions.  The worker-side `noetl_materializer` drains the stream and
+//!   posts batches to `/api/internal/events/project`, which writes the rows.
+//!   Exceptions that still INSERT synchronously: `system/` executions, and every
+//!   event when no event transport is usable (see [`should_publish`]).  For
+//!   published rows the orchestrator trigger then fires from that write
 //!   endpoint (see `handlers::internal::events_project`) rather than the
 //!   synchronous ingest, so the drive still advances when writes are async.
 //!
 //! The two **sink** writers — `handlers::internal::events_materialize` and
 //! `services::internal::project_events` — are NOT routed here: they ARE the
-//! materializer, the one path that writes when the gate is on.
+//! materializer, the path that writes the published rows when the gate is on.
 //!
-//! Gate-on requires **a usable event transport** — the EHDB events feed or NATS,
-//! per `NOETL_EVENT_BUS`.  With none available the chokepoint falls back to the
-//! synchronous INSERT so a misconfiguration degrades to today's behaviour rather
-//! than dropping events.  See [`has_event_transport`]: this check used to be
+//! Gate-on requires **a usable event transport** — the EHDB events feed, with
+//! writers configured.  Without one the chokepoint falls back to the
+//! synchronous INSERT so a misconfiguration degrades to the gate-off behaviour
+//! rather than dropping events.  See [`has_event_transport`]: this check used to be
 //! NATS-only, which turned the whole publish path inert the moment NATS was
 //! removed from the cluster (noetl/ai-meta#212).
 
@@ -291,7 +296,7 @@ fn is_system_path(path: &str) -> bool {
 }
 
 /// True when this execution's events should be PUBLISHED rather than INSERTed:
-/// the gate is on, NATS is connected, AND the execution is not a system-pool
+/// the gate is on, an event transport is usable, AND the execution is not a system-pool
 /// playbook (those drain the stream — see [`is_system_execution`]).  This is the
 /// single decision the chokepoint and the relocated trigger both consult.
 ///
@@ -328,12 +333,12 @@ pub async fn should_publish(state: &AppState, catalog_id: i64) -> bool {
 /// prod EHDB-only cutover (noetl/ai-meta#212).
 ///
 /// The honest gate is "does the configured bus have a usable transport",
-/// evaluated per mode, so removing NATS disables the NATS path and nothing else.
+/// not "is NATS connected", so the absence of NATS no longer disables publishing.
 fn has_event_transport(state: &AppState) -> bool {
     // EHDB is the only transport now. The NATS arm is gone with the rest of the
-    // NATS code; `EventBusMode::publishes_nats()` survives only so an operator's
-    // stale `NOETL_EVENT_BUS=nats` is a loud "no transport" rather than a silent
-    // fall-through to synchronous inserts (noetl/ai-meta#212).
+    // NATS code (noetl/ai-meta#212), and a stale `NOETL_EVENT_BUS=nats` is refused
+    // at startup (noetl/ai-meta#243). So this is false only when no EHDB events
+    // writers are configured, which `should_publish` counts as `no_transport`.
     state.event_bus_mode.publishes_ehdb() && state.ehdb_event_publisher.is_some()
 }
 
@@ -365,8 +370,12 @@ pub async fn emit_event(state: &AppState, pool: &DbPool, row: EventRow) -> AppRe
 }
 
 /// Write a batch of `noetl.event` rows through the chokepoint.  Gate-off does a
-/// single multi-row INSERT; gate-on publishes each row (idempotent via
-/// `Nats-Msg-Id = event_id`).  An empty batch is a no-op.
+/// single multi-row INSERT, as does gate-on when [`should_publish`] says no (a
+/// `system/` execution, or no EHDB writers).  Otherwise gate-on publishes each
+/// row, retrying, so a row can be appended twice; the projector's `ON CONFLICT
+/// DO NOTHING` drops a repeat of the same `(execution_id, event_id)`.  In `ehdb`
+/// mode an unconfirmed append is an error; in `shadow` mode it is logged and
+/// swallowed, so `Ok` does not prove the append.  An empty batch is a no-op.
 pub async fn emit_events(state: &AppState, pool: &DbPool, rows: &[EventRow]) -> AppResult<()> {
     if rows.is_empty() {
         return Ok(());
@@ -521,8 +530,8 @@ pub async fn emit_events(state: &AppState, pool: &DbPool, rows: &[EventRow]) -> 
         // noetl/ai-meta#212 L1 T3 — which transports are live for this batch.
         //
         // EHDB is the only transport. Resolved here (rather than assumed) so a
-        // stale `NOETL_EVENT_BUS=nats` falls through to `insert_rows` loudly
-        // instead of publishing into the void.
+        // batch with no usable transport falls through to `insert_rows` instead
+        // of publishing into the void.
         let ehdb_live =
             state.event_bus_mode.publishes_ehdb() && state.ehdb_event_publisher.is_some();
         if ehdb_live {
@@ -563,8 +572,8 @@ pub async fn emit_events(state: &AppState, pool: &DbPool, rows: &[EventRow]) -> 
                 let bytes = serde_json::to_vec(&stream_json).map_err(|e| {
                     crate::error::AppError::Internal(format!("event publish encode: {e}"))
                 })?;
-                // noetl/ai-meta#212 L1 T3 — mirror onto the EHDB events feed.
-                // The SAME bytes as NATS gets, so shadow parity is a straight
+                // noetl/ai-meta#212 L1 T3 — publish onto the EHDB events feed.
+                // The SAME bytes NATS used to get, so shadow parity was a straight
                 // comparison rather than a schema translation.
                 if ehdb_live {
                     let __t = std::time::Instant::now();
@@ -705,14 +714,15 @@ async fn publish_events_to_ehdb_batch(
     }
 }
 
-/// Mirror one event onto the EHDB events feed (noetl/ai-meta#212 L1 T3).
+/// Publish one event onto the EHDB events feed (noetl/ai-meta#212 L1 T3).
 ///
 /// **Failure semantics differ by mode, deliberately.**
 ///
-/// In `shadow`, NATS is authoritative and this publish is an observation. A
-/// failure is logged and counted but must **not** fail the caller's request —
-/// shadow exists to de-risk the cutover, and a shadow path that can take down
-/// event ingest is a bigger risk than the one it is measuring.
+/// In `shadow`, a failure is logged and counted but does **not** fail the
+/// caller's request. That was designed for the cutover, when NATS was
+/// authoritative and this publish was only an observation. ⚠ With NATS removed
+/// this is the only publish in `shadow` too, so a swallowed failure may lose the
+/// event: an error means the append was not confirmed, not that it didn't happen.
 ///
 /// In `ehdb`, this is the only path the durable event log has. A failure is
 /// returned so the caller sees a 500 and retries, rather than the event being
