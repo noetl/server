@@ -124,6 +124,7 @@ pub fn mirror_payload(
     updated_at: chrono::DateTime<chrono::Utc>,
     routing_meta: Option<&serde_json::Value>,
 ) -> serde_json::Value {
+    use crate::services::orch_snapshot::{FOLD_VERSION, FOLD_VERSION_KEY};
     json!({
         // --- the comparator's identifying projection -------------------------
         "execution_id": execution_id,
@@ -156,6 +157,9 @@ pub fn mirror_payload(
         // lost it would lose pool-segment and trace routing for the whole
         // execution.
         "routing_meta": routing_meta,
+        // Which fold wrote the body; a rebuild refuses some older ones
+        // (noetl/server#669).
+        FOLD_VERSION_KEY: FOLD_VERSION,
         // Provenance. Without it, "the server mirror was rolled" and "something
         // else wrote this" are the same evidence after the fact.
         "mirror_source": "server",

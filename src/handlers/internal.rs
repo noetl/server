@@ -441,9 +441,18 @@ pub async fn events_dead_letter(
 /// one `handlers::execute` writes for an empty `start` loop, which has no command
 /// to complete (noetl/server#668). Every other `step.exit` is either followed by
 /// its worker's `command.completed` or was emitted by a drive already running.
+///
+/// And the `call.done` that resumes a command parked on an async callback: its
+/// `command.completed` is long gone, so nothing else would drive the execution
+/// (noetl/server#669). Not the ordinary mid-flight `call.done`, which would add
+/// a drive to every command.
 pub(crate) fn is_project_drive_trigger(e: &svc::EventEnvelope) -> bool {
     match e.event_type.as_deref() {
         Some("command.completed") | Some("command.failed") => true,
+        Some("call.done") => noetl_orchestrate_core::state::is_callback_resume_payload(
+            e.meta.as_ref(),
+            e.result.as_ref().and_then(|r| r.get("context")),
+        ),
         Some("step.exit") => {
             let meta = |key: &str| {
                 e.meta
@@ -987,6 +996,38 @@ mod tests {
         assert!(is_project_drive_trigger(&envelope(1, "command.completed")));
         assert!(is_project_drive_trigger(&envelope(1, "command.failed")));
         assert!(is_project_drive_trigger(&empty_start_exit(1)));
+    }
+
+    /// noetl/server#669: under publish-only this is the only trigger a container
+    /// callback gets.
+    #[test]
+    fn project_drive_trigger_accepts_only_the_call_done_of_a_callback() {
+        for resumed_by in ["container_callback", "await_park"] {
+            let mut e = envelope(7, "call.done");
+            e.meta = Some(serde_json::json!({ "resumed_by": resumed_by }));
+            assert!(is_project_drive_trigger(&e), "{resumed_by}");
+            assert_eq!(
+                project_drive_triggers(&[e]),
+                std::collections::HashMap::from([(1, 7)])
+            );
+        }
+
+        // A container callback written before the marker; a failed one counts.
+        let mut unmarked = envelope(1, "call.done");
+        unmarked.status = Some("FAILED".to_string());
+        unmarked.result = Some(serde_json::json!({
+            "status": "FAILED",
+            "context": { "job_name": "j", "terminal_state": "failed_oom" }
+        }));
+        assert!(is_project_drive_trigger(&unmarked));
+
+        let mut ordinary = envelope(1, "call.done");
+        assert!(!is_project_drive_trigger(&ordinary));
+        ordinary.meta = Some(serde_json::json!({ "command_id": "1:s:2" }));
+        ordinary.result = Some(serde_json::json!({
+            "status": "COMPLETED", "context": { "command_id": "1:s:2", "result": {} }
+        }));
+        assert!(!is_project_drive_trigger(&ordinary));
     }
 
     #[test]

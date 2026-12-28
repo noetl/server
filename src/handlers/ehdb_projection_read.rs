@@ -337,6 +337,8 @@ pub struct ServedSnapshot {
     pub applied_count: i64,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub routing_meta: Option<Value>,
+    /// The writer's `orch_snapshot::FOLD_VERSION`, 0 for an unmarked record.
+    pub fold_version: i64,
 }
 
 /// The outer `global_sequence` of one projection-tier record, or `None` when it
@@ -408,6 +410,7 @@ struct Candidate {
     snapshot: Option<Value>,
     updated_at: Option<chrono::DateTime<chrono::Utc>>,
     routing_meta: Option<Value>,
+    fold_version: i64,
 }
 
 /// Pick the record to serve from, and check it.
@@ -557,6 +560,7 @@ fn parse_candidates(body: &Value) -> Result<Vec<Candidate>, DemoteReason> {
                 .get("routing_meta")
                 .filter(|v| !v.is_null())
                 .cloned(),
+            fold_version: crate::services::orch_snapshot::fold_version_of(&payload),
         });
     }
     Ok(out)
@@ -661,6 +665,7 @@ pub async fn read(
             None => return TierRead::Demote(DemoteReason::Unreadable),
         },
         routing_meta: chosen.routing_meta,
+        fold_version: chosen.fold_version,
     })
 }
 
@@ -687,6 +692,7 @@ mod tests {
             snapshot: body,
             updated_at: Some(chrono::Utc::now()),
             routing_meta: None,
+            fold_version: 0,
         }
     }
 
@@ -954,6 +960,27 @@ mod tests {
             "updated_at": "2026-12-20T00:00:00Z",
         });
         serde_json::json!({"global_sequence": seq, "payload": payload.to_string()})
+    }
+
+    /// noetl/server#669: the mirror's fold-version marker reaches the reader,
+    /// and a record without one reads as 0 (legacy).
+    #[test]
+    fn the_fold_version_survives_the_tier() {
+        let mirrored = crate::handlers::ehdb_projection_mirror::mirror_payload(
+            7,
+            9,
+            9,
+            "c",
+            &snap(9),
+            chrono::Utc::now(),
+            None,
+        );
+        let marked = serde_json::json!({
+            "global_sequence": 2, "payload": mirrored.to_string()
+        });
+        let parsed = parse_candidates(&tier_body(vec![tier_record(1, 8), marked])).unwrap();
+        let versions: Vec<i64> = parsed.iter().map(|c| c.fold_version).collect();
+        assert_eq!(versions, [0, crate::services::orch_snapshot::FOLD_VERSION]);
     }
 
     /// Every way the outer sequence can be unusable.

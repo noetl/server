@@ -342,7 +342,12 @@ pub async fn container_callback(
     )
     .with_node(&step)
     .with_result(result_obj.clone())
-    .with_meta(serde_json::json!({ "node_type": "container" }));
+    // `resumed_by` tells this resume from the `call.done` every ordinary
+    // command emits, as in `services::await_park` (noetl/server#669).
+    .with_meta(serde_json::json!({
+        "node_type": "container",
+        "resumed_by": "container_callback",
+    }));
     crate::handlers::event_write::emit_event(&state, pool, ev).await?;
 
     crate::metrics::record_container_callback(request.state.as_str());
@@ -353,6 +358,20 @@ pub async fn container_callback(
         event_id,
         "container-callback: emitted call.done"
     );
+
+    // noetl/server#669: this `call.done` is what ends the parked command, so
+    // nothing else will drive the execution. The reconcile poller only covers
+    // executions still cached, i.e. not after a server restart. Under
+    // publish-only the row is not in `noetl.event` yet; `events_project` fires
+    // the trigger once it is. A failed drive must not fail the callback: the
+    // event is written, and a retried POST would write another.
+    if !crate::handlers::event_write::should_publish(&state, catalog_id).await {
+        if let Err(e) =
+            crate::handlers::events::trigger_orchestrator(&state, execution_id, event_id).await
+        {
+            tracing::warn!(execution_id, event_id, %e, "container-callback: drive failed");
+        }
+    }
 
     Ok((
         StatusCode::ACCEPTED,
@@ -479,5 +498,24 @@ mod tests {
         );
         // skip_serializing_if elides the field on None.
         assert!(body.get("event_id").is_none());
+    }
+
+    /// noetl/server#669: the callback must drive the execution itself. The
+    /// handler needs a database, so its wiring is read from source.
+    #[test]
+    fn the_callback_triggers_the_orchestrator_after_writing_its_event() {
+        let src = include_str!("container_callback.rs");
+        let body = &src[src.find("pub async fn container_callback(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("the handler lost `{needle}`"))
+        };
+        let emitted = at("event_write::emit_event(&state, pool, ev).await?");
+        let gated = at("if !crate::handlers::event_write::should_publish(&state, catalog_id)");
+        let triggered = at("events::trigger_orchestrator(&state, execution_id, event_id)");
+        assert!(emitted < gated && gated < triggered);
+        // The marker the relocated trigger and the fold recognise it by.
+        at("\"resumed_by\": \"container_callback\"");
     }
 }

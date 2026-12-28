@@ -1881,8 +1881,10 @@ pub async fn materialize_from_wal(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| FoldRefusal::SourceUnavailable("WORKER_QUERY_URL unset".into()))?;
+    use crate::services::orch_snapshot::{FOLD_VERSION, FOLD_VERSION_KEY};
     let record = serde_json::json!({
         "execution_id": execution_id,
+        FOLD_VERSION_KEY: FOLD_VERSION,
         "version": folded.version,
         "applied_count": folded.applied_count,
         // Both names: `digest` is what this tier's reader looks for, `checksum`
