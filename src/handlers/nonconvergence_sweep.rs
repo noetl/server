@@ -80,9 +80,28 @@
 //! sharpest edge.
 //!
 //! So the worker now stamps `pending_callback: true` into the `command.completed`
-//! it emits on that path (`repos/worker/src/executor/command.rs`), and condition
-//! 4 excludes any execution whose newest `command.completed` carries the marker
-//! with no `call.done` after it.  A positive signal, not an inference.
+//! it emits on that path (`repos/worker/src/executor/command.rs`): a positive
+//! signal, not an inference.  Condition 4 is decided from it in two stages:
+//!
+//! 1. **Shortlist (SQL).**  The candidate query flags an execution that has
+//!    *ever* parked, i.e. any `command.completed` carrying the marker.
+//! 2. **Replay.**  For a flagged candidate only, the full event history is
+//!    folded with the orchestrator's own `WorkflowState`, and the execution is
+//!    excluded while any step still waits ([`step_awaits_callback`]).
+//!
+//! SQL alone cannot decide it.  A container callback names only its step, not
+//! its command, so "a `call.done` followed the park" is also true when one loop
+//! iteration was called back and its siblings still wait.  Which commands are
+//! still outstanding depends on redeliveries, loop re-entry and, in a loop,
+//! callbacks stored before their park, all of which the fold accounts for.
+//!
+//! The fold remembers an early callback only for loops.  A plain step whose
+//! callback sorts before its park (by `event_id`) still reads as parked, so the
+//! sweep keeps exempting it, consistent with the fold.
+//!
+//! Doubt means parked: if the history cannot be loaded or folded, or holds an
+//! event newer than the grace cutoff (it moved after the candidate query), the
+//! candidate is skipped this tick and looked at again on the next one.
 //!
 //! Executions that predate the marker cannot carry it.  That is acceptable
 //! today and the reason is measurable, not hopeful: prod contains **zero**
@@ -124,6 +143,11 @@
 //! `idx_event_execution_id` on an already-bounded candidate set.  There is no
 //! aggregate over the full table.
 //!
+//! Replay adds one full-history load and fold per owned candidate that ever
+//! parked, on every tick it stays a candidate.  These run one after another,
+//! before the tick's first termination; `nonconvergence_sweep_scan_limit` (per
+//! shard) bounds how many.  Executions that never parked are not replayed.
+//!
 //! ## Safety posture
 //!
 //! Flag-gated, **default off** (`NOETL_NONCONVERGENCE_SWEEP_ENABLED`); the task
@@ -136,15 +160,19 @@
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, Utc};
+use noetl_orchestrate_core::state::{StepInfo, StepState, WorkflowState};
 use tracing::{info, warn};
 
-use crate::db::DbPool;
+use crate::db::models::Event;
+use crate::db::{DbPool, DbPoolMap};
 use crate::error::AppResult;
+use crate::handlers::ehdb_projection_fold::{events_from_postgres, FoldRefusal};
 use crate::state::AppState;
 
 /// One execution whose watermark has stopped moving, with everything the
-/// disposition decision needs.  Assembled by [`query_nonconvergence_candidates`];
-/// judged by [`plan_dispositions`], which is pure.
+/// disposition decision needs.  Assembled by [`confirmed_candidates`]; judged by
+/// [`plan_dispositions`], which is pure.
 #[derive(Debug, Clone)]
 pub(crate) struct StalledExecution {
     pub execution_id: i64,
@@ -160,8 +188,11 @@ pub(crate) struct StalledExecution {
     pub claim_worker_id: Option<String>,
     /// Age of that outstanding claim in seconds, if any.
     pub claim_age_secs: Option<i64>,
-    /// The execution's newest `command.completed` carries `pending_callback`
-    /// and no `call.done` follows it — parked by design, not stalled.
+    /// Some step has *ever* parked on a callback: the replay shortlist.
+    pub ever_parked: bool,
+    /// Parked by design, not stalled.  Starts out as `ever_parked`;
+    /// [`confirm_awaiting_callback`] then clears it unless a step still waits,
+    /// or that cannot be told.
     pub awaiting_callback: bool,
     /// This is a child execution whose **parent** has emitted an event inside
     /// the grace period — the parent is still moving and may yet drive it.
@@ -275,25 +306,11 @@ async fn run_nonconvergence_sweep(state: &AppState) -> AppResult<()> {
     .map(|(name,)| name)
     .collect();
 
-    let per_shard = state
-        .pools
-        .for_each_shard(|_idx, pool| async move {
-            query_nonconvergence_candidates(&pool, grace, scan_limit).await
-        })
-        .await?;
-
-    let mut candidates: Vec<StalledExecution> =
-        per_shard.into_iter().flat_map(|(_, v)| v).collect();
-
     // Execution affinity (RFC #116): only the owner replica acts, so the
     // per-tick cap counts this replica's work and two replicas never double-plan
     // the same backlog.  Inert with a single replica / affinity off.
-    if state.affinity.active() {
-        candidates.retain(|c| state.affinity.owns(c.execution_id));
-    }
-    // Longest-stalled first, so the per-tick cap always makes progress on the
-    // oldest end of the backlog instead of oscillating.
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.stalled_secs));
+    let owns = |execution_id: i64| !state.affinity.active() || state.affinity.owns(execution_id);
+    let candidates = confirmed_candidates(&state.pools, grace, scan_limit, owns).await?;
 
     let plan = plan_dispositions(&candidates, &live, max_per_tick, stuck_claim);
     let mut deferred = 0usize;
@@ -335,6 +352,122 @@ async fn run_nonconvergence_sweep(state: &AppState) -> AppResult<()> {
         );
     }
     Ok(())
+}
+
+/// The candidates this replica `owns`, longest-stalled first, with
+/// `awaiting_callback` settled by replay.
+async fn confirmed_candidates(
+    pools: &DbPoolMap,
+    grace_secs: i64,
+    scan_limit: i64,
+    owns: impl Fn(i64) -> bool,
+) -> AppResult<Vec<StalledExecution>> {
+    // Taken before the query, so it is never later than the query's own cutoff.
+    let cutoff = Utc::now() - chrono::Duration::seconds(grace_secs);
+    let per_shard = pools
+        .for_each_shard(|_idx, pool| async move {
+            query_nonconvergence_candidates(&pool, grace_secs, scan_limit).await
+        })
+        .await?;
+
+    let mut candidates: Vec<StalledExecution> =
+        per_shard.into_iter().flat_map(|(_, v)| v).collect();
+
+    // Before the replay, so no history is loaded for another replica's work.
+    candidates.retain(|c| owns(c.execution_id));
+    // Longest-stalled first, so the per-tick cap always makes progress on the
+    // oldest end of the backlog instead of oscillating.
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.stalled_secs));
+
+    for cand in candidates.iter_mut().filter(|c| c.ever_parked) {
+        let pool = pools.pool_for(cand.execution_id);
+        cand.awaiting_callback = confirm_awaiting_callback(pool, cand.execution_id, cutoff).await;
+    }
+    Ok(candidates)
+}
+
+/// Is this shortlisted execution still parked?  Replays its history; `true`
+/// (leave it alone) when that fails.
+///
+/// The raw reader is enough: result references only ever replace a step's
+/// business payload, never the fields the parking logic folds
+/// (`pending_callback`, `command_id`, `job_name`, the loop markers).
+async fn confirm_awaiting_callback(
+    pool: &DbPool,
+    execution_id: i64,
+    cutoff: DateTime<Utc>,
+) -> bool {
+    let decision = events_from_postgres(pool, execution_id)
+        .await
+        .and_then(|events| replay_awaits_callback(&events, cutoff));
+    decision.unwrap_or_else(|refusal| {
+        warn!(
+            target: "noetl_server::nonconvergence_sweep",
+            execution_id,
+            error = ?refusal,
+            "non-convergence sweep: cannot tell whether a callback is pending; treating the execution as parked"
+        );
+        crate::metrics::record_nonconvergence_sweep("error");
+        true
+    })
+}
+
+/// Does the execution with this full history, in `event_id` order, still wait
+/// for a callback?  Also `true` when an event is newer than `cutoff`: the
+/// execution moved after the candidate query, so it is not stalled.
+fn replay_awaits_callback(events: &[Event], cutoff: DateTime<Utc>) -> Result<bool, FoldRefusal> {
+    if events.is_empty() {
+        return Err(FoldRefusal::NoEvents);
+    }
+    if events.iter().any(|e| e.created_at > cutoff) {
+        return Ok(true);
+    }
+    let core: Vec<noetl_orchestrate_core::event::Event> = events.iter().map(Into::into).collect();
+    let state = WorkflowState::from_events(&core).ok_or(FoldRefusal::FoldFailed)?;
+    Ok(state.steps.values().any(step_awaits_callback))
+}
+
+/// Does this folded step still wait for an async callback?
+///
+/// A plain step waits on `pending_callback`, a loop on each unresumed entry of
+/// `parked_commands`.  Neither is enough alone, because the fold leaves both set
+/// when a parked command ends by another route than its callback:
+///
+/// * a step that is done waits for nothing, e.g. a parked completion delivered
+///   again after the callback sets `pending_callback` on a completed step;
+/// * a parked loop command that then completed or failed keeps its unresumed
+///   entry, while its siblings keep the step running.
+fn step_awaits_callback(step: &StepInfo) -> bool {
+    if matches!(
+        step.state,
+        StepState::Completed | StepState::Failed | StepState::Skipped
+    ) {
+        return false;
+    }
+    step.pending_callback
+        || step.parked_commands.iter().any(|(cid, resumed_by)| {
+            resumed_by.is_none()
+                && !step.iteration_command_ids.contains(cid)
+                && !step.cursor_completed.contains(cid)
+                && !step.failed_iteration_command_ids.contains(cid)
+        })
+}
+
+/// `(execution_id, shortlisted, still parked)` of every candidate on `pool`.
+/// Exposed for the Postgres regression test; the sweep gets its candidates from
+/// the same [`confirmed_candidates`].
+#[doc(hidden)]
+pub async fn candidate_callback_states(
+    pool: &DbPool,
+    grace_secs: i64,
+    scan_limit: i64,
+) -> AppResult<Vec<(i64, bool, bool)>> {
+    let pools = DbPoolMap::from_single_pool(pool.clone());
+    let candidates = confirmed_candidates(&pools, grace_secs, scan_limit, |_| true).await?;
+    Ok(candidates
+        .into_iter()
+        .map(|c| (c.execution_id, c.ever_parked, c.awaiting_callback))
+        .collect())
 }
 
 /// Pure decision core — the safety-critical part, kept free of I/O so it can be
@@ -481,7 +614,7 @@ async fn query_nonconvergence_candidates(
             FLOOR(EXTRACT(EPOCH FROM (NOW() - w.created_at)))::BIGINT AS stalled_secs,
             claim.worker_id                                   AS claim_worker_id,
             FLOOR(EXTRACT(EPOCH FROM (NOW() - claim.created_at)))::BIGINT AS claim_age_secs,
-            (cb.execution_id IS NOT NULL)                     AS awaiting_callback,
+            (cb.execution_id IS NOT NULL)                     AS ever_parked,
             COALESCE(pa.active, false)                        AS parent_active
         FROM open o
         CROSS JOIN LATERAL (
@@ -508,10 +641,13 @@ async fn query_nonconvergence_candidates(
             LIMIT 1
         ) claim ON TRUE
         LEFT JOIN LATERAL (
-            -- Parked on an external callback: the newest `command.completed`
-            -- carries the worker's `pending_callback` marker and no `call.done`
-            -- has landed for that step since.  A positive signal — absence of
-            -- the marker is never read as "parked".
+            -- Shortlist only: has this execution EVER parked on an external
+            -- callback, i.e. does any `command.completed` carry the worker's
+            -- `pending_callback` marker?  Whether it still waits is decided by
+            -- replaying its history (`confirm_awaiting_callback`), because a
+            -- later `call.done` on the step may belong to a sibling iteration.
+            -- A positive signal — absence of the marker is never read as
+            -- "parked".
             SELECT cc.execution_id
             FROM noetl.event cc
             WHERE cc.execution_id = o.execution_id
@@ -535,14 +671,6 @@ async fn query_nonconvergence_candidates(
                  OR cc.context->>'pending_callback' = 'true'
                  OR cc.meta->>'pending_callback' = 'true'
                   )
-              AND NOT EXISTS (
-                  SELECT 1 FROM noetl.event d
-                  WHERE d.execution_id = cc.execution_id
-                    AND d.node_name = cc.node_name
-                    AND d.event_type = 'call.done'
-                    AND d.created_at >= cc.created_at
-              )
-            ORDER BY cc.created_at DESC
             LIMIT 1
         ) cb ON TRUE
         LEFT JOIN LATERAL (
@@ -583,7 +711,7 @@ async fn query_nonconvergence_candidates(
                 stalled_secs,
                 claim_worker_id,
                 claim_age_secs,
-                awaiting_callback,
+                ever_parked,
                 parent_active,
             )| StalledExecution {
                 execution_id,
@@ -593,7 +721,8 @@ async fn query_nonconvergence_candidates(
                 stalled_secs,
                 claim_worker_id,
                 claim_age_secs,
-                awaiting_callback,
+                ever_parked,
+                awaiting_callback: ever_parked,
                 parent_active,
             },
         )
@@ -684,6 +813,7 @@ mod tests {
             stalled_secs: 3_456_000,
             claim_worker_id: None,
             claim_age_secs: None,
+            ever_parked: false,
             awaiting_callback: false,
             parent_active: false,
         }
@@ -926,5 +1056,272 @@ mod tests {
         ];
         let labels: HashSet<&str> = all.iter().map(|d| d.metric_label()).collect();
         assert_eq!(labels.len(), all.len());
+    }
+}
+
+/// The replay that decides whether a shortlisted execution still waits.
+#[cfg(test)]
+mod callback_replay_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const CUTOFF_SECS: i64 = 1_000;
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    /// One event of step `s`, created `id` seconds after the epoch.
+    fn ev(id: i64, event_type: &str, context: Value, meta: Value) -> Event {
+        Event {
+            id,
+            execution_id: 1,
+            catalog_id: 2,
+            event_id: id,
+            parent_event_id: None,
+            parent_execution_id: None,
+            event_type: event_type.to_string(),
+            node_id: None,
+            node_name: Some("s".to_string()),
+            node_type: None,
+            status: "COMPLETED".to_string(),
+            context: None,
+            meta: Some(meta),
+            result: Some(json!({ "status": "COMPLETED", "context": context })),
+            worker_id: None,
+            attempt: None,
+            created_at: at(id),
+        }
+    }
+
+    fn enter_loop(id: i64, iterations: i64) -> Event {
+        let context = json!({ "iterations_expected": iterations });
+        ev(id, "step.enter", context, json!({}))
+    }
+
+    fn issued(id: i64, cid: &str) -> Event {
+        let meta = json!({ "command_id": cid });
+        ev(id, "command.issued", json!({}), meta)
+    }
+
+    fn parked(id: i64, cid: &str) -> Event {
+        let context = json!({ "command_id": cid, "pending_callback": true });
+        ev(id, "command.completed", context, json!({}))
+    }
+
+    fn completed(id: i64, cid: &str) -> Event {
+        let context = json!({ "command_id": cid });
+        ev(id, "command.completed", context, json!({}))
+    }
+
+    fn failed(id: i64, cid: &str) -> Event {
+        let context = json!({ "command_id": cid, "error": "boom" });
+        ev(id, "command.failed", context, json!({}))
+    }
+
+    /// An ordinary worker `call.done`: no resume marker.
+    fn call_done(id: i64, cid: &str) -> Event {
+        ev(id, "call.done", json!({ "command_id": cid }), json!({}))
+    }
+
+    /// A container callback, which names its Job but not its command.
+    fn container_callback(id: i64, job: &str) -> Event {
+        let context = json!({ "terminal_state": "succeeded", "job_name": job });
+        let meta = json!({ "resumed_by": "container_callback" });
+        ev(id, "call.done", context, meta)
+    }
+
+    /// An await-park resume, which names its command.
+    fn await_park_callback(id: i64, cid: &str) -> Event {
+        let context = json!({ "command_id": cid });
+        let meta = json!({ "resumed_by": "await_park" });
+        ev(id, "call.done", context, meta)
+    }
+
+    fn awaits(events: &[Event]) -> bool {
+        replay_awaits_callback(events, at(CUTOFF_SECS)).unwrap()
+    }
+
+    fn with(mut events: Vec<Event>, more: impl IntoIterator<Item = Event>) -> Vec<Event> {
+        events.extend(more);
+        events
+    }
+
+    /// A loop with iterations `i0` and `i1` in flight.  Uses ids 1 to 3.
+    fn two_issued() -> Vec<Event> {
+        vec![enter_loop(1, 2), issued(2, "i0"), issued(3, "i1")]
+    }
+
+    /// The same loop with both iterations parked.  Uses ids 1 to 5.
+    fn two_parked() -> Vec<Event> {
+        with(two_issued(), [parked(4, "i0"), parked(5, "i1")])
+    }
+
+    /// The reported bug: one iteration's callback hid its waiting sibling, and
+    /// the sweep failed a healthy execution.
+    #[test]
+    fn one_callback_leaves_the_sibling_iteration_parked() {
+        assert!(awaits(&two_parked()));
+        let one = with(two_parked(), [container_callback(6, "job-0")]);
+        assert!(awaits(&one));
+        let both = with(one, [container_callback(7, "job-1")]);
+        assert!(!awaits(&both));
+    }
+
+    /// Counting parks against callbacks would find two of each here.
+    #[test]
+    fn a_surplus_callback_of_one_pass_does_not_resume_the_next() {
+        let events = vec![
+            enter_loop(1, 1),
+            issued(2, "i0"),
+            parked(3, "i0"),
+            container_callback(4, "j1"),
+            container_callback(5, "j1b"),
+            enter_loop(6, 1),
+            issued(7, "k0"),
+            parked(8, "k0"),
+        ];
+        assert!(!awaits(&events[..5]), "pass 1 is over");
+        assert!(awaits(&events));
+        assert!(!awaits(&with(events, [container_callback(9, "j2")])));
+    }
+
+    #[test]
+    fn a_callback_delivered_twice_resumes_one_iteration() {
+        let twice = [
+            container_callback(6, "job-0"),
+            container_callback(7, "job-0"),
+        ];
+        assert!(awaits(&with(two_parked(), twice)));
+    }
+
+    #[test]
+    fn an_await_park_callback_resumes_only_the_command_it_names() {
+        let one = with(two_parked(), [await_park_callback(6, "i1")]);
+        assert!(awaits(&one));
+        assert!(!awaits(&with(one, [await_park_callback(7, "i0")])));
+    }
+
+    #[test]
+    fn a_callback_stored_before_its_park_still_resumes_it() {
+        for callback in [container_callback(4, "job-0"), await_park_callback(4, "i0")] {
+            let events = with(two_issued(), [callback, parked(5, "i0")]);
+            assert!(!awaits(&events), "i0 was called back, i1 never parked");
+            assert!(awaits(&with(events, [parked(6, "i1")])));
+        }
+    }
+
+    /// A parked command that ended without its callback must not exempt the
+    /// execution forever: not while a sibling keeps the step running, and not
+    /// once the step is done.
+    #[test]
+    fn a_parked_command_that_ended_otherwise_is_not_waiting() {
+        for ended in [completed(5, "i0"), failed(5, "i0")] {
+            let events = with(two_issued(), [parked(4, "i0"), ended]);
+            assert!(!awaits(&events), "i1 is lost, not parked");
+            assert!(awaits(&with(events.clone(), [parked(6, "i1")])));
+            assert!(!awaits(&with(events, [completed(6, "i1")])));
+        }
+        for ended in [completed(3, "c"), failed(3, "c")] {
+            assert!(!awaits(&[issued(1, "c"), parked(2, "c"), ended]));
+        }
+    }
+
+    #[test]
+    fn a_sequential_loop_parked_on_its_second_iteration_is_waiting() {
+        let first = vec![
+            enter_loop(1, 3),
+            issued(2, "i0"),
+            parked(3, "i0"),
+            container_callback(4, "job-0"),
+        ];
+        assert!(!awaits(&first), "between iterations nothing is parked");
+        let second = with(first, [issued(5, "i1"), parked(6, "i1")]);
+        assert!(awaits(&second));
+        assert!(!awaits(&with(second, [container_callback(7, "job-1")])));
+    }
+
+    #[test]
+    fn a_plain_container_step_waits_until_its_callback() {
+        let unnamed = |id| {
+            let context = json!({ "pending_callback": true });
+            ev(id, "command.completed", context, json!({}))
+        };
+        for (park, redelivered) in [(parked(2, "c"), parked(4, "c")), (unnamed(2), unnamed(4))] {
+            let events = vec![issued(1, "c"), park];
+            assert!(awaits(&events));
+            let resumed = with(events, [container_callback(3, "job")]);
+            assert!(!awaits(&resumed));
+            assert!(!awaits(&with(resumed, [redelivered])));
+        }
+    }
+
+    #[test]
+    fn a_parked_cursor_body_waits_until_its_callback() {
+        let cursor_issued = |id, cid: &str, phase: &str| {
+            let meta = json!({ "command_id": cid, "cursor": { "phase": phase, "frame": 0 } });
+            ev(id, "command.issued", json!({}), meta)
+        };
+        let events = vec![
+            ev(1, "step.enter", json!({ "__cursor_loop": true }), json!({})),
+            cursor_issued(2, "c0", "claim"),
+            completed(3, "c0"),
+            cursor_issued(4, "b0", "body"),
+            cursor_issued(5, "b1", "body"),
+            parked(6, "b0"),
+            parked(7, "b1"),
+            container_callback(8, "job-0"),
+        ];
+        assert!(awaits(&events));
+        let both = with(events.clone(), [container_callback(9, "job-1")]);
+        assert!(!awaits(&both));
+        // The body still parked completes without its callback.
+        assert!(!awaits(&with(events, [completed(9, "b1")])));
+    }
+
+    #[test]
+    fn an_ordinary_call_done_is_not_a_callback() {
+        // Never parked: the usual `call.done`, `command.completed` pair.
+        assert!(!awaits(&[
+            issued(1, "c"),
+            call_done(2, "c"),
+            completed(3, "c")
+        ]));
+        // A sibling's ordinary completion leaves the parked iteration parked.
+        let sibling = [parked(4, "i0"), call_done(5, "i1"), completed(6, "i1")];
+        assert!(awaits(&with(two_issued(), sibling)));
+    }
+
+    /// Nothing waits any more, but an event landed after the candidate query.
+    #[test]
+    fn an_event_newer_than_the_cutoff_skips_the_execution() {
+        let history = |callback_at| {
+            vec![
+                issued(1, "c"),
+                parked(2, "c"),
+                container_callback(callback_at, "job"),
+            ]
+        };
+        assert!(!awaits(&history(CUTOFF_SECS)));
+        assert!(awaits(&history(CUTOFF_SECS + 1)));
+    }
+
+    #[test]
+    fn an_empty_history_is_refused() {
+        assert_eq!(
+            replay_awaits_callback(&[], at(CUTOFF_SECS)),
+            Err(FoldRefusal::NoEvents)
+        );
+    }
+
+    /// A refusal reaches the plan as "parked".  Nothing listens on the port, so
+    /// the load fails.
+    #[tokio::test]
+    async fn an_unreadable_history_is_treated_as_parked() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        assert!(confirm_awaiting_callback(&pool, 1, Utc::now()).await);
     }
 }

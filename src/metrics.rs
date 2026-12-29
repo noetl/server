@@ -515,8 +515,8 @@ pub fn init_orphan_sweep_series() {
 /// failed), `skipped_awaiting_callback` (parked on an external callback by
 /// design — never failed), `skipped_parent_active` (a parent execution is still
 /// running — never failed), `capped` (eligible but deferred to a later tick by
-/// the rate limit), `error` (scan / emit failure).  Zero increments while the
-/// sweep is off (`NOETL_NONCONVERGENCE_SWEEP_ENABLED=false`).
+/// the rate limit), `error` (scan / callback-replay / emit failure).  Zero
+/// increments while the sweep is off (`NOETL_NONCONVERGENCE_SWEEP_ENABLED=false`).
 ///
 /// The authoritative list is `Disposition::metric_label` in
 /// [`crate::handlers::nonconvergence_sweep`] plus the two literals recorded at
