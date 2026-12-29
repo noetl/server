@@ -11,8 +11,8 @@
 //! ## Architecture
 //!
 //! The control plane follows an event-sourcing architecture where all state
-//! is derived from events stored in PostgreSQL. NATS JetStream is used for
-//! command notifications to workers.
+//! is derived from events stored in PostgreSQL. Command notifications reach
+//! workers over the EHDB command bus ([`command_bus`]).
 //!
 //! ## Modules
 //!

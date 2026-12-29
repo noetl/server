@@ -467,7 +467,7 @@ fn build_router(
     // router because they carry a distinct state: the server does NOT open tier
     // storage (control-plane guard), it relays the read straight to the worker's
     // data-plane query port over HTTP (`NOETL_EHDB_WORKER_QUERY_URL`, the
-    // worker-service :9090).  Reads do not ride the NATS drive.
+    // worker-service :9090).  Reads do not ride the command bus.
     let ehdb_tier_routes = Router::new()
         .route(
             "/api/ehdb/tiers/{tier}",
@@ -1423,8 +1423,6 @@ async fn main() -> anyhow::Result<()> {
         single_pool_mode = pools.is_single_pool(),
         "Database pool map ready"
     );
-
-    // Connect to NATS (optional)
 
     // Get encryption key (fails closed if unset; see resolve_encryption_key).
     let encryption_key = get_encryption_key()?;

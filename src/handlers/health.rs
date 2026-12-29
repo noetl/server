@@ -28,7 +28,7 @@ pub struct ApiHealthResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
 
-    /// NATS connectivity status
+    /// Always `"removed"`: NATS is gone, the key is kept for existing scrapers
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nats: Option<String>,
 
@@ -74,11 +74,11 @@ pub async fn health_check() -> Json<HealthCheckResponse> {
 ///
 /// `GET /api/health`
 ///
-/// Returns detailed health status including database and NATS connectivity.
+/// Returns detailed health status including database connectivity.
 ///
 /// # Arguments
 ///
-/// * `state` - Application state containing database pool and NATS client
+/// * `state` - Application state containing the database pools
 ///
 /// # Returns
 ///

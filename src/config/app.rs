@@ -179,10 +179,11 @@ pub struct AppConfig {
     /// Path-prefix → command-pool routes (noetl/ai-meta#562 auth isolation).
     /// Envy maps `NOETL_POOL_ROUTES`: comma-separated `prefix=pool` pairs, e.g.
     /// `api_integration/auth0/=auth`. An execution whose catalog path starts with
-    /// a prefix (and that carries no explicit `execution_pool`) is routed to
-    /// `noetl.commands.<pool>.<eid>` for its whole life, so a dedicated worker
-    /// pool serves it and it cannot queue behind the shared pool. Empty (the
-    /// default) = today's routing. `system/` paths are never rerouted.
+    /// a prefix (and that carries no explicit `execution_pool`) has its
+    /// playbook-step commands stamped with `execution_pool: <pool>` for its whole
+    /// life, so a dedicated worker pool serves them and they cannot queue behind
+    /// the shared pool. Its `__orchestrate__` drive commands still go to `system`.
+    /// Empty (the default) = today's routing. `system/` paths are never rerouted.
     #[serde(default)]
     pub pool_routes: String,
     /// Publish a multi-row event batch onto the EHDB events feed as ONE
@@ -217,12 +218,13 @@ pub struct AppConfig {
     #[serde(default)]
     pub playbook_await_park: bool,
 
-    /// CQRS write-path cutover (noetl/ai-meta#103 phase 2d-3).  When true, every
-    /// server-originated `noetl.event` write goes through the `emit_event`
-    /// chokepoint as a **publish** to the `noetl_events` JetStream stream
-    /// (instead of a synchronous `INSERT`), so the `system/event_materializer`
-    /// playbook becomes the **sole** `noetl.event` writer.  The orchestrator
-    /// trigger then fires from the materializer's write endpoint
+    /// CQRS write-path cutover (noetl/ai-meta#103 phase 2d-3).  When true,
+    /// server-originated `noetl.event` writes go through the `emit_event`
+    /// chokepoint as a **publish** to the EHDB events feed (`noetl_events`)
+    /// (instead of a synchronous `INSERT`), and the worker-side
+    /// `noetl_materializer` drains the feed and posts batches to the server, which
+    /// writes the rows.  Exception: `system/` executions still INSERT
+    /// synchronously.  The orchestrator trigger then fires from that write endpoint
     /// (`/api/internal/events/project`) rather than the synchronous ingest, so
     /// the drive still advances when writes are asynchronous.  Envy maps
     /// `NOETL_EVENT_INGEST_PUBLISH_ONLY`.
@@ -231,8 +233,8 @@ pub struct AppConfig {
     /// today (byte-identical); the materializer runs in shadow (idempotent
     /// duplicates).  Flip on only with the materializer deployed + a lag
     /// metric/alert, one revert away (the producer cutover is an operator
-    /// decision).  Requires NATS; a no-op (stays on the synchronous INSERT
-    /// path) if NATS is not connected.
+    /// decision).  Requires EHDB events writers (`NOETL_EVENT_BUS_WRITER_ADDRS`);
+    /// a no-op (stays on the synchronous INSERT path) if none are configured.
     #[serde(default)]
     pub event_ingest_publish_only: bool,
 
@@ -248,7 +250,7 @@ pub struct AppConfig {
     #[serde(default = "default_offline_seconds")]
     pub runtime_offline_seconds: u64,
 
-    /// Publicly-reachable URL for this server, embedded in NATS
+    /// Publicly-reachable URL for this server, embedded in
     /// command notifications so workers know where to call back
     /// (`GET /api/commands/{event_id}`).  Envy maps
     /// `NOETL_PUBLIC_SERVER_URL`.  When unset, a localhost
@@ -298,44 +300,55 @@ pub struct AppConfig {
     #[serde(default)]
     pub shard_count: Option<u32>,
 
-    /// noetl/ai-meta#166 Phase 5 (server-routed publish). When `true`, the
-    /// server publishes an execution's **system-pool** command notifications to
-    /// a per-shard subject `noetl.commands.system.shard.<n>.<eid>` (where
+    /// noetl/ai-meta#166 Phase 5 (server-routed publish). When `true` and
+    /// [`Self::command_shard_count`] is greater than 1, the
+    /// server builds an execution's **system-pool** command subject as
+    /// `noetl.commands.system.shard.<n>.<eid>` (where
     /// `n = shard_for(eid, command_shard_count)`) instead of the legacy
-    /// `noetl.commands.system.<eid>`, so the owning drive replica's per-shard
-    /// consumer filter receives it first with no Phase-4 NAK redirect. Envy maps
-    /// `NOETL_SHARD_SUBJECT_ROUTE`. **Default `false`** → legacy subject, exact
-    /// current behavior. Safe to flip even before the worker fleet switches to
-    /// per-shard filters: the shard subject is a subtree of the pool wildcard,
-    /// so a broad-filter consumer still receives it and falls through to the
-    /// Phase-4 NAK path (subject subsumption; see [`crate::sharding::command_subject`]).
+    /// `noetl.commands.system.<eid>`. Envy maps `NOETL_SHARD_SUBJECT_ROUTE`.
+    /// **Default `false`** → legacy subject.
+    ///
+    /// ⚠ That string is not sent on the EHDB command bus, so this flag does not
+    /// change which worker the feed offers a command to: the feed derives its own
+    /// `commands.<pool>.shard.<n>` subject from the notification whether the flag
+    /// is on or off. What it still changes is the publish metric's `route` label
+    /// and the subject that local-drive handoff filters are matched against. The
+    /// per-shard consumer filter it was added for belonged to the NATS transport
+    /// (see [`crate::sharding::command_subject`]).
     #[serde(default)]
     pub shard_subject_route: bool,
 
-    /// noetl/ai-meta#166 Phase 5 — the **worker pool's** drive-shard count used
-    /// to route command notifications when [`Self::shard_subject_route`] is on.
+    /// noetl/ai-meta#166 Phase 5 — the **worker pool's** drive-shard count. The
+    /// EHDB command publisher uses it to pick the shard writer for every command,
+    /// in any pool and regardless of [`Self::shard_subject_route`]; with that flag
+    /// on it is also the `<n>` modulus in the subject the server builds.
     /// Envy maps `NOETL_COMMAND_SHARD_COUNT`. This is a **distinct axis** from
     /// [`Self::shard_count`] (`NOETL_SHARD_COUNT`, which shards the server's own
     /// `noetl.event`/`noetl.command` tables across server replicas) — the two
     /// must not be conflated. Must equal the system worker pool's
-    /// `NOETL_SHARD_COUNT`. When unset or `1`, shard routing is a no-op (legacy
-    /// subject) even if [`Self::shard_subject_route`] is on.
+    /// `NOETL_SHARD_COUNT`. When unset or `1`, every command goes to the shard 0
+    /// writer and the server builds the legacy subject even if
+    /// [`Self::shard_subject_route`] is on.
     #[serde(default)]
     pub command_shard_count: Option<u32>,
 
     /// noetl/ai-meta#194 L1 T4 — the command-bus transport. Envy maps
-    /// `NOETL_COMMAND_BUS`. `nats` (default / any unrecognised value) keeps
-    /// today's path; `ehdb` publishes commands to the per-shard EHDB writer
-    /// (the cutover); `shadow` publishes to both (NATS authoritative, EHDB
-    /// mirrored for parity). Parsed by [`crate::command_bus::CommandBusMode`].
+    /// `NOETL_COMMAND_BUS`. **Required, no default**: unset, unrecognised and the
+    /// removed `nats` all make the server refuse to start. `ehdb` publishes
+    /// commands to the per-shard EHDB writer; `shadow` publishes there too (and
+    /// nowhere else) but swallows a publish error instead of failing the
+    /// dispatch. A publish still retrying after the on-path budget is deferred to
+    /// the background in both modes and does not fail the dispatch. Parsed by
+    /// [`crate::command_bus::CommandBusMode`].
     #[serde(default)]
     pub command_bus: Option<String>,
 
     /// noetl/ai-meta#194 L1 T4 — the per-shard EHDB writers' ingest addresses,
     /// `"0@host:port,1@host:port,..."`. Envy maps
     /// `NOETL_COMMAND_BUS_WRITER_ADDRS`. Only consulted when [`Self::command_bus`]
-    /// selects `ehdb`/`shadow`. Empty → no writers configured (publishes skipped
-    /// with a WARN, like NATS-not-configured).
+    /// selects `ehdb`/`shadow`. Empty → no writers configured: a WARN at startup,
+    /// publishes are skipped, and commands that need the bus are not delivered (a
+    /// local-drive handoff can still give one directly to the driving worker).
     #[serde(default)]
     pub command_bus_writer_addrs: Option<String>,
 
@@ -344,18 +357,22 @@ pub struct AppConfig {
     /// off-server orchestrate drive (`orchestrate_plugin_drive`) builds the next
     /// step's command with `refs_in_state` **false**, the full resolved upstream
     /// context is embedded inline in `render_context` — a large-context fixture
-    /// (e.g. `test_output_select`) produced a 1.32MB `command.issued` event that
-    /// exceeds NATS `max_payload` (1MB) under the publish-only gate, so the
-    /// publish never acks and the execution wedges.  When the serialised
+    /// (e.g. `test_output_select`) produced a 1.32MB `command.issued` event, which
+    /// exceeded the `max_payload` (1MB) of the former NATS transport under the
+    /// publish-only gate, so the publish never acked and the execution wedged.
+    /// NATS is gone; the threshold remains as a budget for the context alone, not
+    /// for the whole event.  When the serialised
     /// `{tool_config, args, render_context}` exceeds this threshold,
     /// `persist_engine_command(s)` offloads the whole context to
     /// `noetl.result_store` and writes a tiny `{ "__context_ref__": "noetl://…" }`
     /// marker onto the event + command row instead; `get_command` / `claim_command`
-    /// resolve the ref before handing the command to the worker (same
-    /// result-store pattern as the #113 drive-result fix).  Envy maps
-    /// `NOETL_COMMAND_CONTEXT_MAX_BYTES`.  **Default 524288 (512KB)** — comfortably
-    /// under the 1MB NATS ceiling with event/meta overhead, and large enough that
-    /// ordinary commands never offload (their context is a few KB).
+    /// resolve the ref before handing the command to the worker, or return the
+    /// marker as-is if that fails (same result-store pattern as the #113
+    /// drive-result fix).  Envy maps
+    /// `NOETL_COMMAND_CONTEXT_MAX_BYTES`.  **Default 524288 (512KB)** — leaves
+    /// headroom for the event's meta/envelope overhead (which is not measured)
+    /// below the 1MB it was sized against, and large enough
+    /// that ordinary commands never offload (their context is a few KB).
     #[serde(default = "default_command_context_max_bytes")]
     pub command_context_max_bytes: usize,
 
@@ -1110,8 +1127,9 @@ fn default_offline_seconds() -> u64 {
 }
 
 fn default_command_context_max_bytes() -> usize {
-    // 512KB — half the NATS 1MB max_payload, leaving headroom for the event's
-    // meta/envelope overhead while never tripping on ordinary (few-KB) commands.
+    // 512KB command-context budget — originally half the 1MB max_payload of the
+    // former NATS transport, leaving headroom for the event's meta/envelope
+    // overhead while never tripping on ordinary (few-KB) commands.
     512 * 1024
 }
 
@@ -1703,9 +1721,9 @@ mod tests {
 
     #[test]
     fn test_command_context_max_bytes_default_under_nats_ceiling() {
-        // noetl/ai-meta#114: the offload threshold must sit safely below the
-        // NATS 1MB max_payload so an offloaded `command.issued` event always
-        // fits, with headroom for the meta/envelope overhead.
+        // noetl/ai-meta#114: the offload threshold must sit safely below 1MB (the
+        // max_payload of the former NATS transport, kept as this test's ceiling),
+        // with headroom for the meta/envelope overhead.
         let cfg = AppConfig::default();
         assert_eq!(cfg.command_context_max_bytes, 512 * 1024);
         assert!(cfg.command_context_max_bytes < 1024 * 1024);

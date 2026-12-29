@@ -14,7 +14,7 @@
 //!    assigns the id on first try, a network-blip retry creates a
 //!    duplicate row OR a NULL id during the failure window.
 //! 3. **Cross-component publish needs the id before publish.**
-//!    The orchestrator must put `execution_id` on the NATS message;
+//!    The orchestrator must put `execution_id` on the command notification;
 //!    if the server's INSERT generates it, the publish has to wait
 //!    for the INSERT (doubling the latency).
 //! 4. **Tests need deterministic ids.**  App-side generation lets

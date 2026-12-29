@@ -279,7 +279,7 @@ pub struct ExecutionService {
     /// `noetl.event` writes through the `emit_event` chokepoint
     /// (noetl/ai-meta#103 2d-3) so they honour
     /// `NOETL_EVENT_INGEST_PUBLISH_ONLY` like the other producer sites —
-    /// that needs `&AppState` (the gate flag, the NATS publisher, the
+    /// that needs `&AppState` (the gate flag, the EHDB events publisher, the
     /// catalog pool for the system-pool exemption).
     state: Option<AppState>,
 }
