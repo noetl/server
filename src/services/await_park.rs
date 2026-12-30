@@ -150,16 +150,17 @@ fn step_is_single_playbook_tool(playbook: &crate::playbook::types::Playbook, ste
     }
 }
 
-/// Register a park. Returns `Ok(true)` when the parent may park (the tool then
-/// frees its slot), `Ok(false)` when it must wait as today.
-/// The entry step is dispatched at `/api/execute` without a `step.enter`. On a
+/// A plain (non-loop) entry step is dispatched at `/api/execute` without a
+/// `step.enter`; only a loop on `start` writes one there. On a
 /// server-side state builder (kind A, 2026-11-14) a parked `command.completed`
 /// on it read as "never started" and the orchestrator RE-ISSUED the step 63
 /// times, each issue spawning another child. (The off-server builder prod runs
-/// resumed it correctly.) Never park the entry step; it waits on its slot as
-/// today.
+/// resumed it correctly.) Never park the entry step, loop or not; it waits on
+/// its slot as today.
 pub const NEVER_PARK_STEP: &str = "start";
 
+/// Register a park. Returns `Ok(true)` when the parent may park (the tool then
+/// frees its slot), `Ok(false)` when it must wait as today.
 pub async fn register(
     state: &AppState,
     child_execution_id: i64,

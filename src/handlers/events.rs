@@ -476,8 +476,8 @@ pub async fn handle_event(
     // trigger (and the drive it would fire) is forwarded to the owner so the
     // off-server chain head's read→advance stays atomic per execution and never
     // forks across replicas.  Inert / owned executions fall through to local
-    // processing; a failed forward degrades to local (no event dropped).
-    // noetl/ai-meta#332: a failed forward is now a 503, NOT a local write. Under
+    // processing.
+    // noetl/ai-meta#332: a failed forward is a 503, NOT a local write. Under
     // embedded per-shard state the owning shard holds the only copy of this
     // execution's log, so handling it here would fork that log silently.
     match state.0.affinity.route_event(&headers, &request.0).await {
@@ -3146,12 +3146,10 @@ async fn run_parity_check(
 }
 
 /// Wall-clock fields on `WorkflowState` / `StepInfo` that are populated from the
-/// event's `created_at` — which `parse_event_rows` resolves to `Utc::now()`
-/// whenever the column can't be decoded (the deployed `noetl.event.created_at` is
-/// `timestamp without time zone`, which doesn't decode into `DateTime<Utc>`).  So
-/// these timestamps **vary across every reconstruction** in BOTH build paths
-/// (`orchestrate-core/src/state.rs` documents this: "the `Utc::now()` loader
-/// fallback … varies across reconstructions").  They are not part of the logical
+/// event's `created_at`.  `parse_event_rows` reads the deployed tz-less column as
+/// UTC, and falls back to `Utc::now()` only when it decodes as neither timestamp
+/// type (see [`created_at_from_row`]); in that case these timestamps **vary
+/// across reconstructions** in BOTH build paths.  They are not part of the logical
 /// state that drives decisions, so the parity comparison excludes them — what's
 /// being proven is that the chain-walk and event-scan builds produce the same
 /// *decision-relevant* state, not the same build-time clock reads.
@@ -3513,13 +3511,14 @@ pub(crate) fn expire_in_flight_guard(cache: &mut crate::state::ExecOrchState, ex
     cache.orchestrate_in_flight_since = None;
 }
 
-/// A guard held longer than this is reported as stale — noetl/server#447.
+/// A guard held this long is reported as stale and no longer holds
+/// ([`in_flight_guard_holds`]) — noetl/server#447.
 ///
 /// Five reconcile intervals. A healthy drive is dispatched and applied within
 /// one worker hop; anything still held after five polls has missed every chance
-/// a working system would have taken. Deliberately generous: this number only
-/// decides when a leak is *reported*, never when the guard is released, so
-/// erring long costs nothing but reporting latency.
+/// a working system would have taken. Deliberately generous: erring long only
+/// delays the report and the recovery, while erring short risks a duplicate
+/// drive.
 pub(crate) const IN_FLIGHT_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// Classify held-guard ages into `(held, stale, oldest_seconds)`.
@@ -3730,9 +3729,9 @@ pub fn spawn_orchestrator_reconciler(state: AppState) {
                     );
                     crate::metrics::record_reconcile_giveup("max_noops");
                     // ⚠⚠ Record the give-up BEFORE evicting. `consecutive_reconcile_noops`
-                    // lives IN the slot being evicted, so without this the next
-                    // `orch_cache.entry` recreates it at zero and the budget
-                    // restarts — a sawtooth, not a halt. That is why prod showed
+                    // used to live IN the slot being evicted, so without this the
+                    // next `orch_cache.entry` recreated it at zero and the budget
+                    // restarted — a sawtooth, not a halt. That is why prod showed
                     // 0.17 give-ups/min against 15.9 retries/min, and why 32 of 43
                     // executions were still being re-driven 14 hours later.
                     state
@@ -4164,7 +4163,9 @@ pub(crate) async fn trigger_orchestrator_inner(
         // watermark (a late insert below the high-water mark — interleaved snowflake
         // ids).  It is not in the `> watermark` load below, so apply it directly.
         // Only a command's outcome triggers (`command.completed`/`failed`, or a
-        // callback's `call.done`), so this
+        // callback's `call.done`), or the synthetic `step.exit` that
+        // `/api/execute` writes for an empty `start` loop, which has no command
+        // (noetl/server#668), so this
         // catches the cursor-relevant stragglers (body completions) with no COUNT
         // and no rebuild.  Idempotent: cursor counters are gated by the
         // `cursor_issued`/`cursor_completed` id-sets.
@@ -5006,8 +5007,8 @@ pub(crate) async fn apply_worker_orchestration(
         // off-server drive must do the same so a malformed playbook fails loudly.
         if let Some(err_msg) = decode_orchestrate_error(find_output_b64(payload)) {
             // catalog_id for the terminal event: prefer the warm execute-time
-            // descriptor (off-server apply path), else 0 — the event still
-            // resolves the run to FAILED and surfaces the message to the client.
+            // descriptor (off-server apply path), else 0 — `emit_playbook_failed`
+            // then resolves the real id, or refuses to emit if it cannot.
             let catalog_id = state
                 .exec_descriptors
                 .get(execution_id)
@@ -5076,8 +5077,9 @@ pub(crate) async fn apply_worker_orchestration(
         )
     } else {
         // Cold cache on apply (noetl/ai-meta#104 — off-server-drive × gate
-        // crash-recovery).  The orch_cache only evicts on terminal, so a cold slot
-        // here means the server restarted between dispatching this `__orchestrate__`
+        // crash-recovery).  The orch_cache evicts only on terminal or a reconcile
+        // give-up (noetl/ai-meta#315), so a cold slot here usually
+        // means the server restarted between dispatching this `__orchestrate__`
         // command and receiving its `call.done` (the off-server round-trip — command bus →
         // worker → drive → call.done — widens that window vs the in-process drive).
         // Dropping the result would strand the execution: no next command is issued,
