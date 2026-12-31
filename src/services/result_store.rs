@@ -525,6 +525,8 @@ impl ResultStoreService {
     ///
     /// Returns `(data, candidates)` so the caller can warn when a step tiered
     /// more than one object (multi-frame or retried) and the newest was chosen.
+    /// "Newest" is the last written JSON object in the first date partition that
+    /// yields one; later partitions are not consulted.
     /// Returns `None` when the tier has nothing either — a real 404.
     pub async fn resolve_legacy_from_tier(
         &self,
@@ -532,13 +534,13 @@ impl ResultStoreService {
     ) -> AppResult<Option<(serde_json::Value, usize)>> {
         let backend = object_backend();
         for prefix in Self::tier_step_prefixes(noetl_ref.execution_id, &noetl_ref.name) {
-            // 8 is generous: a step tiers one object per (frame, row, attempt).
-            let keys = backend.list(&self.pool, &prefix, 8).await?;
-            let json: Vec<&String> = keys.iter().filter(|k| k.ends_with(".json")).collect();
-            let Some(key) = json.last() else {
+            // Newest by write time, not by coordinates: a retry of frame 0 can
+            // land after frame 2.
+            let Some((key, candidates)) = backend.newest_json_key(&self.pool, &prefix).await?
+            else {
                 continue;
             };
-            let Some(obj) = backend.get(&self.pool, key).await? else {
+            let Some(obj) = backend.get(&self.pool, &key).await? else {
                 continue;
             };
             let value: serde_json::Value = serde_json::from_slice(&obj.bytes).map_err(|e| {
@@ -546,7 +548,7 @@ impl ResultStoreService {
                     "result_store.resolve_legacy_from_tier: decode JSON tier: {e}"
                 ))
             })?;
-            return Ok(Some((value, json.len())));
+            return Ok(Some((value, candidates)));
         }
 
         // Postgres-backend fallback: match on the placement-independent key
