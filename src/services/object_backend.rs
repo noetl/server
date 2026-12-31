@@ -50,6 +50,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
@@ -329,6 +330,24 @@ impl ObjectBackend {
         match self {
             ObjectBackend::Postgres => object_store::list_keys(pool, prefix, limit as i64).await,
             ObjectBackend::Gcs(g) => g.list(prefix, limit).await,
+        }
+    }
+
+    /// The most recently written `.json` key under `prefix`, plus the number of
+    /// candidates (capped at 2: it answers "was this unambiguous?").
+    ///
+    /// Backs the legacy result-tier fallback, which needs the newest object and
+    /// so cannot use [`Self::list`]: that is capped, mixes formats, and orders
+    /// differently per backend. Both arms rank by last write time, then by the
+    /// greatest key in byte order.
+    pub async fn newest_json_key(
+        &self,
+        pool: &DbPool,
+        prefix: &str,
+    ) -> AppResult<Option<(String, usize)>> {
+        match self {
+            ObjectBackend::Postgres => object_store::newest_json_key(pool, prefix).await,
+            ObjectBackend::Gcs(g) => g.newest_json_key(prefix).await,
         }
     }
 
@@ -753,6 +772,79 @@ impl GcsBackend {
         Ok(keys)
     }
 
+    /// The most recently written `.json` object under `prefix`; see
+    /// [`ObjectBackend::newest_json_key`].
+    ///
+    /// GCS lists lexicographically and cannot sort by time, so this reads every
+    /// page. A scan that cannot finish is an **error**, never the best key seen
+    /// so far: the newest object may be on the page that was not read.
+    ///
+    /// Write time is `timeCreated`, which belongs to the object generation, so an
+    /// overwrite refreshes it (`updated` also moves on metadata edits). A missing
+    /// `timeCreated` ranks oldest: a lone object still resolves, and one of
+    /// unknown age never beats one of known age. An unparseable value is an error.
+    async fn newest_json_key(&self, prefix: &str) -> AppResult<Option<(String, usize)>> {
+        const MAX_PAGES: usize = 1000;
+        let url = format!("{}/storage/v1/b/{}/o", self.endpoint, self.bucket);
+        // `None < Some(_)`, so the tuple order is the ranking described above.
+        let mut newest: Option<(Option<DateTime<Utc>>, String)> = None;
+        let mut candidates = 0usize;
+        let mut page_token: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let mut query: Vec<(&str, &str)> = vec![("prefix", prefix), ("maxResults", "1000")];
+            if let Some(tok) = page_token.as_deref() {
+                query.push(("pageToken", tok));
+            }
+            let mut req = self.client.get(&url).query(&query);
+            if let Some(token) = self.auth.bearer_token().await? {
+                req = req.bearer_auth(token);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| AppError::Internal(format!("gcs newest json {prefix}: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(AppError::Internal(format!(
+                    "gcs newest json {prefix}: HTTP {} {}",
+                    status.as_u16(),
+                    body
+                )));
+            }
+            let page: GcsTimedListPage = resp
+                .json()
+                .await
+                .map_err(|e| AppError::Internal(format!("gcs newest json {prefix} decode: {e}")))?;
+            for item in page.items {
+                if !item.name.ends_with(".json") {
+                    continue;
+                }
+                let written = item
+                    .time_created
+                    .as_deref()
+                    .map(DateTime::parse_from_rfc3339)
+                    .transpose()
+                    .map_err(|e| {
+                        AppError::Internal(format!(
+                            "gcs newest json {}: bad timeCreated {:?}: {e}",
+                            item.name, item.time_created
+                        ))
+                    })?
+                    .map(|t| t.with_timezone(&Utc));
+                candidates += 1;
+                newest = newest.max(Some((written, item.name)));
+            }
+            page_token = page.next_page_token.filter(|t| !t.is_empty());
+            if page_token.is_none() {
+                return Ok(newest.map(|(_, key)| (key, candidates.min(2))));
+            }
+        }
+        Err(AppError::Internal(format!(
+            "gcs newest json {prefix}: listing not exhausted after {MAX_PAGES} pages"
+        )))
+    }
+
     /// Delete the object at `key` via the GCS JSON API
     /// (`DELETE …/o/<percent-encoded-key>`). Idempotent: a 404 (already gone) is
     /// `Ok(false)`; a 2xx is `Ok(true)`; other non-2xx errors.
@@ -799,6 +891,23 @@ struct GcsListPage {
 #[derive(serde::Deserialize)]
 struct GcsListItem {
     name: String,
+}
+
+/// A listing page that also carries write times, for
+/// [`GcsBackend::newest_json_key`].
+#[derive(serde::Deserialize)]
+struct GcsTimedListPage {
+    #[serde(default)]
+    items: Vec<GcsTimedListItem>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct GcsTimedListItem {
+    name: String,
+    #[serde(rename = "timeCreated", default)]
+    time_created: Option<String>,
 }
 
 /// Percent-encode one path segment per RFC 3986 (encode everything but the

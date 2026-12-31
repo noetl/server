@@ -132,10 +132,7 @@ pub async fn get_result_tier_json(
 ) -> AppResult<Option<ObjectRow>> {
     // Escape LIKE metacharacters (\ % _) in the caller-supplied tail so the
     // match stays anchored to exactly this result's coordinates.
-    let escaped_tail = logical_tail
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
+    let escaped_tail = escape_like(logical_tail);
     let pattern = format!("%/execution={execution_id}/results/{escaped_tail}.json");
     let rows = sqlx::query(
         r#"
@@ -170,11 +167,52 @@ pub async fn get_result_tier_json(
 ///   `%` or `_` cannot widen the match.
 /// * Frame/row/attempt stay wildcard: a legacy ref does not carry them.
 fn tier_step_pattern(execution_id: i64, step: &str) -> String {
-    let escaped_step = step
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
+    let escaped_step = escape_like(step);
     format!("%/execution={execution_id}/results/{escaped_step}/%.json")
+}
+
+/// Escape the LIKE metacharacters (`\` `%` `_`) in `s` so it matches only
+/// itself. For patterns used with `ESCAPE '\'`.
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+/// Build the `LIKE` pattern [`newest_json_key`] matches on: the literal
+/// `prefix`, then anything, then `.json`.
+fn json_prefix_pattern(prefix: &str) -> String {
+    format!("{}%.json", escape_like(prefix))
+}
+
+/// The most recently written `.json` key under the literal `prefix`, plus the
+/// number of candidates (capped at 2: it answers "was this unambiguous?").
+///
+/// `put` resets `created_at` on overwrite, so this ranks by last write. Equal
+/// timestamps go to the greatest key in byte order; `COLLATE "C"` keeps that
+/// independent of the database locale and identical to the GCS backend.
+///
+/// Unlike [`list_keys`], the `.json` filter applies before the limit, so
+/// Feather siblings cannot crowd out the JSON object.
+pub async fn newest_json_key(pool: &DbPool, prefix: &str) -> AppResult<Option<(String, usize)>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT object_key
+        FROM noetl.object_store
+        WHERE object_key LIKE $1 ESCAPE '\'
+        ORDER BY created_at DESC, object_key COLLATE "C" DESC
+        LIMIT 2
+        "#,
+    )
+    .bind(json_prefix_pattern(prefix))
+    .fetch_all(pool)
+    .await?;
+
+    let count = rows.len();
+    Ok(rows
+        .into_iter()
+        .next()
+        .map(|r| (r.get::<String, _>("object_key"), count)))
 }
 
 /// Resolve an over-budget result's JSON-tier object from **only** the
@@ -210,7 +248,7 @@ pub async fn get_result_tier_json_by_step(
         SELECT digest, media_type, bytes
         FROM noetl.object_store
         WHERE object_key LIKE $1 ESCAPE '\'
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, object_key COLLATE "C" DESC
         LIMIT 2
         "#,
     )
@@ -334,6 +372,22 @@ mod tests {
             &wild,
             "noetl/env=p/execution=42/results/anything/0/0/1.json"
         ));
+    }
+
+    #[test]
+    fn the_json_prefix_pattern_is_literal_and_json_only() {
+        let p = json_prefix_pattern(r"noetl/results/a_b%c\d/");
+        assert_eq!(p, r"noetl/results/a\_b\%c\\d/%.json");
+        assert!(like_matches(&p, r"noetl/results/a_b%c\d/0/0/1.json"));
+        for other in [
+            r"noetl/results/aXb%c\d/0/0/1.json",
+            r"noetl/results/a_bXXc\d/0/0/1.json",
+            r"noetl/results/a_b%c\d_offers/0/0/1.json",
+            r"noetl/results/a_b%c\d/0/0/1.feather",
+            r"x/noetl/results/a_b%c\d/0/0/1.json",
+        ] {
+            assert!(!like_matches(&p, other), "must not match {other}");
+        }
     }
 
     /// A minimal SQL-`LIKE` evaluator for `%`, `_` and `\` escapes — enough to
