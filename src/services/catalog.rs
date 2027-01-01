@@ -688,9 +688,11 @@ const SUBSCRIPTION_ACTIVATIONS: &[&str] = &["continuous", "scheduled"];
 /// DAG).
 /// Collect every `tool.kind` in a playbook's workflow, with the step it sits on.
 ///
-/// Walks the whole `workflow:` tree rather than only its top level, because
-/// nested constructs (`iterator`, `task_sequence`) carry steps of their own and a
-/// top-level-only scan would report a clean playbook with a broken inner step.
+/// Walks the whole `workflow:` tree rather than only its top level, because nested
+/// constructs carry steps of their own and a top-level-only scan would report a clean
+/// playbook with a broken inner step. The labelled tasks inside an authored
+/// `kind: task_sequence` have no `tool:` key, so [`collect_block_kinds`] descends
+/// into those.
 fn collect_tool_kinds(
     node: &serde_yaml::Value,
     step: Option<String>,
@@ -698,20 +700,63 @@ fn collect_tool_kinds(
 ) {
     let mut blocks = Vec::new();
     collect_tool_blocks(node, step, &mut blocks);
+    collect_block_kinds(blocks, out);
+}
+
+/// The kinds of the extracted tool `blocks`, including the tasks nested in a
+/// `kind: task_sequence`. Shared by the workflow and workbook kind collectors.
+///
+/// [`collect_one_tool_blocks`] treats any item with a top-level `kind` key as flat, so
+/// a pipeline item whose *label* is `kind` (`- kind: { kind: python, ... }`) arrives
+/// here as the whole item, without a string kind. Its inner spec is the tool block.
+fn collect_block_kinds(blocks: Vec<(String, &serde_yaml::Value)>, out: &mut Vec<(String, String)>) {
     for (label, block) in blocks {
-        if let Some(k) = block
-            .get(serde_yaml::Value::from("kind"))
-            .and_then(|v| v.as_str())
-        {
-            out.push((label, k.to_string()));
+        let labelled_kind = block
+            .as_mapping()
+            .filter(|m| m.len() == 1)
+            .and_then(|m| m.get("kind"))
+            .filter(|spec| spec.is_mapping());
+        collect_nested_kinds(&label, labelled_kind.unwrap_or(block), out);
+    }
+}
+
+/// Push the string `kind` of one tool block and, for a `task_sequence`, recurse into
+/// its tasks, labelled `<parent>.<tool_config|tasks>.<task label>`.
+///
+/// Mirrors the worker's `task_sequence` parser (noetl-tools `parse_tasks`):
+/// `tool_config` wins over `tasks` whenever the key is present, even if it is null or
+/// not a list. Only labelled tasks (`- fetch: { kind: http, ... }`) are read; a flat
+/// `{ name, kind }` entry is not a task shape the worker can run.
+fn collect_nested_kinds(label: &str, block: &serde_yaml::Value, out: &mut Vec<(String, String)>) {
+    let Some(kind) = block.get("kind").and_then(|v| v.as_str()) else {
+        return;
+    };
+    out.push((label.to_string(), kind.to_string()));
+    if kind != "task_sequence" {
+        return;
+    }
+    let Some((key, serde_yaml::Value::Sequence(tasks))) = ["tool_config", "tasks"]
+        .into_iter()
+        .find_map(|key| block.get(key).map(|v| (key, v)))
+    else {
+        return;
+    };
+    for task in tasks.iter().filter_map(|t| t.as_mapping()) {
+        if task.len() != 1 {
+            continue;
+        }
+        for (name, spec) in task.iter().filter(|(_, spec)| spec.is_mapping()) {
+            let name = name.as_str().unwrap_or("<unnamed>");
+            collect_nested_kinds(&format!("{label}.{key}.{name}"), spec, out);
         }
     }
 }
 
 /// Collect every tool block (the mapping that carries `kind`, `retry`, …) in a
 /// workflow tree, labelled with the step — or, for a pipeline item, the item's own
-/// `name` or label key ([`collect_one_tool_blocks`]) — it belongs to. Shared by the kind check and the retry check so the
-/// two can never disagree about which blocks exist.
+/// `name` or label key ([`collect_one_tool_blocks`]) — it belongs to. Shared by the
+/// kind check and the retry check, so both start from the same blocks; only the kind
+/// check then descends into `task_sequence` tasks ([`collect_block_kinds`]).
 fn collect_tool_blocks<'a>(
     node: &'a serde_yaml::Value,
     step: Option<String>,
@@ -837,7 +882,8 @@ fn collect_workbook_tool_blocks<'a>(
     }
 }
 
-/// Collect the kind of every top-level `workbook[].tool`.
+/// Collect the kind of every top-level `workbook[].tool`, including tasks nested in a
+/// `task_sequence` ([`collect_block_kinds`]).
 ///
 /// A workflow step (or pipeline item) with `kind: workbook` is replaced at execute by
 /// the named workbook task's tool, so a retired or unknown kind there must be refused
@@ -846,14 +892,7 @@ fn collect_workbook_tool_blocks<'a>(
 fn collect_workbook_tool_kinds(yaml: &serde_yaml::Value, out: &mut Vec<(String, String)>) {
     let mut blocks = Vec::new();
     collect_workbook_tool_blocks(yaml, &mut blocks);
-    for (label, block) in blocks {
-        if let Some(k) = block
-            .get(serde_yaml::Value::from("kind"))
-            .and_then(|v| v.as_str())
-        {
-            out.push((label, k.to_string()));
-        }
-    }
+    collect_block_kinds(blocks, out);
 }
 
 /// Why one authored `tool.kind` is refused at admission.
@@ -867,8 +906,9 @@ pub(crate) enum ToolKindRefusal {
     Retired(&'static str),
 }
 
-/// One refused `tool.kind`: the step (or list-form tool name), the kind as written,
-/// why it is refused, and the message shown to the author.
+/// One refused `tool.kind`: the step (or list-form tool name, or the dotted path of a
+/// task nested in a `task_sequence`), the kind as written, why it is refused, and the
+/// message shown to the author.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolKindOffender {
     pub step: String,
@@ -1121,8 +1161,9 @@ fn retry_slot(key: &str, v: &serde_yaml::Value) -> Option<&'static str> {
 }
 
 /// Every problem with a tool-level `retry:` block in the playbook's workflow and
-/// top-level `workbook[]` (product-fix plan #8). Same walk as the kind check
-/// ([`collect_tool_blocks`], [`collect_workbook_tool_blocks`]).
+/// top-level `workbook[]` (product-fix plan #8). Starts from the same blocks as the
+/// kind check ([`collect_tool_blocks`], [`collect_workbook_tool_blocks`]) but, unlike
+/// it, does not descend into the tasks of a `kind: task_sequence`.
 ///
 /// The accept/reject set mirrors noetl-tools `RetryConfig::from_value`:
 /// errors for a `retry:` that is not a mapping (`true`, `false`, an integer, a
@@ -2193,6 +2234,194 @@ mod tool_kind_validation_tests {
             !valid.split(", ").any(|k| k == "mcp" || k == "agent"),
             "a gated-off kind must not appear in the advertised valid set: {valid}"
         );
+    }
+
+    /// A one-step playbook whose `tool:` is the given flow-style YAML.
+    fn step_with_tool(tool: &str) -> serde_yaml::Value {
+        yaml(&format!("workflow:\n  - step: s\n    tool: {tool}\n"))
+    }
+
+    /// The registration error of a one-step playbook, which must be refused.
+    fn refused(tool: &str) -> String {
+        registration_checks(&step_with_tool(tool), "playbook")
+            .expect_err(tool)
+            .to_string()
+    }
+
+    /// Every `label=kind` the workflow collector sees in a one-step playbook.
+    fn kinds_of(tool: &str) -> Vec<String> {
+        let y = step_with_tool(tool);
+        let mut found = Vec::new();
+        collect_tool_kinds(y.get("workflow").expect("workflow"), None, &mut found);
+        found.iter().map(|(l, k)| format!("{l}={k}")).collect()
+    }
+
+    #[test]
+    fn valid_kinds_nested_in_a_task_sequence_are_accepted() {
+        for key in ["tool_config", "tasks"] {
+            let tool = format!(
+                "{{kind: task_sequence, {key}: [{{a: {{kind: python}}}}, {{b: {{kind: http}}}}]}}"
+            );
+            let y = step_with_tool(&tool);
+            assert!(registration_checks(&y, "playbook").is_ok(), "{key}");
+            // Accepted because they were checked, not because they were missed.
+            assert_eq!(
+                kinds_of(&tool),
+                [
+                    "s=task_sequence".to_string(),
+                    format!("s.{key}.a=python"),
+                    format!("s.{key}.b=http"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_and_retired_kinds_nested_in_a_task_sequence_are_refused() {
+        for key in ["tool_config", "tasks"] {
+            for (kind, framing) in [
+                ("result_fetch", "unknown tool kind(s)"),
+                ("totally_bogus_kind", "unknown tool kind(s)"),
+                ("secrets", "retired tool kind(s)"),
+            ] {
+                let e = refused(&format!(
+                    "{{kind: task_sequence, {key}: [{{ok: {{kind: noop}}}}, {{bad: {{kind: {kind}}}}}]}}"
+                ));
+                assert!(
+                    e.contains(framing)
+                        && e.contains(&format!("step 's.{key}.bad'"))
+                        && e.contains(&format!("kind '{kind}'")),
+                    "{key}/{kind}: {e}"
+                );
+            }
+        }
+    }
+
+    /// A templated kind is refused at the top level, so it is refused nested too, with
+    /// the same wording.
+    #[test]
+    fn a_templated_nested_kind_is_refused_like_a_top_level_one() {
+        let top = refused("{kind: '{{ workload.k }}'}");
+        let nested = refused("{kind: task_sequence, tasks: [{a: {kind: '{{ workload.k }}'}}]}");
+        assert!(
+            top.contains("step 's' has kind '{{ workload.k }}'"),
+            "{top}"
+        );
+        assert_eq!(nested, top.replace("step 's'", "step 's.tasks.a'"));
+    }
+
+    #[test]
+    fn a_gated_kind_nested_in_a_task_sequence_is_refused_and_names_its_flag() {
+        use noetl_orchestrate_core::playbook::{ToolKind, ToolKindGates, TOOL_KIND_MCP_ENV};
+        let tool = "{kind: task_sequence, tasks: [{call: {kind: mcp}}]}";
+
+        // Under explicit closed gates, so this half runs whatever the environment says.
+        assert_eq!(kinds_of(tool), ["s=task_sequence", "s.tasks.call=mcp"]);
+        let refusal = ToolKind::Mcp
+            .admission_error("s.tasks.call", ToolKindGates::OFF)
+            .expect("mcp is refused with its gate closed");
+        assert!(
+            refusal.contains("step 's.tasks.call'") && refusal.contains(TOOL_KIND_MCP_ENV),
+            "{refusal}"
+        );
+
+        // Registration reads the process-wide gates.
+        if ToolKindGates::current() != ToolKindGates::OFF {
+            eprintln!("skipping: NOETL_TOOL_KIND_* is set in this test environment");
+            return;
+        }
+        let e = refused(tool);
+        assert!(e.contains(&refusal), "{e}");
+    }
+
+    #[test]
+    fn deeper_task_sequence_nesting_is_checked() {
+        let e = refused(
+            "{kind: task_sequence, tasks: [{outer: {kind: task_sequence, \
+             tool_config: [{inner: {kind: result_fetch}}]}}]}",
+        );
+        assert!(
+            e.contains("step 's.tasks.outer.tool_config.inner' has kind 'result_fetch'"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_task_sequence_in_a_workbook_tool_is_checked() {
+        let doc = |kind: &str| {
+            yaml(&format!(
+                "workbook:\n  - name: load\n    tool: {{kind: task_sequence, tasks: [{{a: {{kind: {kind}}}}}]}}\n"
+            ))
+        };
+        assert!(registration_checks(&doc("python"), "playbook").is_ok());
+        let e = registration_checks(&doc("result_fetch"), "playbook")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("step 'workbook.load.tasks.a' has kind 'result_fetch'"),
+            "{e}"
+        );
+    }
+
+    /// A `task_sequence` that is itself an outer pipeline item, flat or labelled.
+    #[test]
+    fn a_task_sequence_in_an_outer_pipeline_is_checked() {
+        for tool in [
+            "[{name: seq, kind: task_sequence, tasks: [{a: {kind: result_fetch}}]}]",
+            "[{seq: {kind: task_sequence, tasks: [{a: {kind: result_fetch}}]}}]",
+        ] {
+            let e = refused(tool);
+            assert!(
+                e.contains("step 'seq.tasks.a' has kind 'result_fetch'"),
+                "{tool}: {e}"
+            );
+        }
+    }
+
+    /// `tool_config` wins over `tasks` whenever it is present, as on the worker: the
+    /// list the worker ignores is not checked, even when `tool_config` is unusable.
+    #[test]
+    fn tool_config_takes_precedence_over_tasks() {
+        let e = refused(
+            "{kind: task_sequence, tasks: [{a: {kind: noop}}], tool_config: [{b: {kind: bogus}}]}",
+        );
+        assert!(e.contains("step 's.tool_config.b' has kind 'bogus'"), "{e}");
+        for tool_config in ["[{b: {kind: noop}}]", "null", "{b: {kind: noop}}", "text"] {
+            let y = step_with_tool(&format!(
+                "{{kind: task_sequence, tasks: [{{a: {{kind: bogus}}}}], tool_config: {tool_config}}}"
+            ));
+            assert!(
+                registration_checks(&y, "playbook").is_ok(),
+                "tool_config: {tool_config}"
+            );
+        }
+    }
+
+    /// `kind` inside ordinary data is not a tool kind.
+    #[test]
+    fn unrelated_data_is_not_read_as_nested_tasks() {
+        for tool in [
+            // Not a task_sequence.
+            "{kind: python, tasks: [{a: {kind: bogus}}], tool_config: [{b: {kind: bogus}}]}",
+            // `tasks` below another key of a task_sequence, or data in a task's arguments.
+            "{kind: task_sequence, input: {tasks: [{a: {kind: bogus}}]}, tasks: [{b: {kind: noop}}]}",
+            "{kind: task_sequence, tasks: [{a: {kind: python, args: {rec: {kind: bogus}}}}]}",
+        ] {
+            let y = step_with_tool(tool);
+            assert!(registration_checks(&y, "playbook").is_ok(), "{tool}");
+        }
+    }
+
+    /// An outer pipeline item may be labelled `kind`; its inner spec is the tool.
+    #[test]
+    fn an_outer_pipeline_item_labelled_kind_is_checked() {
+        let ok = "[{kind: {kind: python}}]";
+        assert!(registration_checks(&step_with_tool(ok), "playbook").is_ok());
+        assert_eq!(kinds_of(ok), ["s=python"]);
+        let e = refused("[{kind: {kind: result_fetch}}]");
+        assert!(e.contains("step 's' has kind 'result_fetch'"), "{e}");
+        let e = refused("[{kind: {kind: task_sequence, tasks: [{a: {kind: bogus}}]}}]");
+        assert!(e.contains("step 's.tasks.a' has kind 'bogus'"), "{e}");
     }
 }
 
