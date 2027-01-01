@@ -15,10 +15,10 @@ use crate::event::Event;
 use crate::playbook::{LoopMode, NextSpec, Playbook, Step};
 
 use crate::commands::{Command, CommandBuilder, IteratorMetadata};
-use crate::evaluator::ConditionEvaluator;
+use crate::evaluator::{ConditionEvaluator, EvaluationResult};
 use crate::state::{
     apply_set_mutations, extract_user_data, ExecutionState, StepState, WorkflowState,
-    CURSOR_FRAME_LIMITS_KEY,
+    CURSOR_FRAME_LIMITS_KEY, ROUTED_KEY, SKIP_ROUTE_KEY,
 };
 use crate::template::{TemplateOptions, TemplateRenderer};
 
@@ -320,6 +320,63 @@ fn live_reachable<'a>(
         }
     }
     seen
+}
+
+/// A matched arc that has not been entered yet, possibly after walking
+/// through guard-skipped steps.
+struct ArcWalk<'a> {
+    /// The step to enter or skip next.
+    target: &'a str,
+    /// Every arc taken, as (step, arc position), from the completed source to
+    /// the arc into `target`. `args` / `set:` are applied from here when the
+    /// target's barrier opens, so they see what the join waited for.
+    route: Vec<(String, usize)>,
+    /// `target` is the head of a recognised loop back-edge.
+    reentry: bool,
+    /// Recorded by an earlier drive as the walk `target` is waiting for. Ends
+    /// when the walk moves on: at the next step it is a new arrival.
+    parked: bool,
+}
+
+/// Where the skip route recorded on `holder` leads: a step, or `end`. `None`
+/// if the orchestrator cannot have recorded it: it must run from a source
+/// through at least one skipped step to `holder`, along arcs of the playbook
+/// and over steps this execution has reached.
+///
+/// Logs written before [`SKIP_ROUTE_KEY`] existed hold a step's `args` as the
+/// playbook gives them, so a value the playbook itself passes to `holder`
+/// under that key is not taken for a route either.
+fn route_target<'a>(
+    holder: &str,
+    route: &[(String, usize)],
+    steps: &'a HashMap<&'a str, &'a Step>,
+    state: &WorkflowState,
+) -> Option<&'a str> {
+    if route.len() < 2 || route.last()?.0 != holder {
+        return None;
+    }
+    let from_args = steps.values().any(|step| match &step.next {
+        Some(NextSpec::Targets(targets)) => targets.iter().any(|t| {
+            t.step == holder
+                && t.args.as_ref().and_then(|args| args.get(SKIP_ROUTE_KEY))
+                    == Some(&serde_json::json!(route))
+        }),
+        _ => false,
+    });
+    if from_args {
+        return None;
+    }
+    let mut next: Option<String> = None;
+    for (name, arc) in route {
+        if next.is_some_and(|n| n != *name) || state.steps.get(name)?.entered_at.is_none() {
+            return None;
+        }
+        next = EvaluationResult::taken(steps.get(name.as_str())?, *arc)?.next_step;
+    }
+    match next?.as_str() {
+        "end" => Some("end"),
+        name => steps.get_key_value(name).map(|(k, _)| *k),
+    }
 }
 
 /// Collect every target step-name referenced by a step's `next`
@@ -636,6 +693,7 @@ impl WorkflowOrchestrator {
                     // Process completed steps and determine next steps
                     self.process_in_progress(
                         &mut *state,
+                        &playbook.workflow,
                         &steps,
                         &context,
                         trigger_event_type,
@@ -721,6 +779,7 @@ impl WorkflowOrchestrator {
     fn process_in_progress(
         &self,
         state: &mut WorkflowState,
+        workflow: &[Step],
         steps: &HashMap<&str, &Step>,
         context: &HashMap<String, serde_json::Value>,
         trigger_event_type: Option<&str>,
@@ -1109,27 +1168,16 @@ impl WorkflowOrchestrator {
             }
         }
 
-        // #67: pre-compute the per-completed-step eval_results so
-        // we can do TWO ordered passes:
-        //   pass 1 — emit step.skipped for unmatched arc targets,
-        //            so `in_pass_skipped` is fully populated before
-        //            any barrier check;
-        //   pass 2 — dispatch matched arc targets, with the barrier
-        //            able to see every same-pass skip via the
-        //            collected in_pass_skipped set.
-        // Without this two-pass ordering, HashMap iteration order
-        // determined whether `summarize` got dispatched in the same
-        // pass as `start`'s step.skipped for `process_low`.
-        let mut per_step_evals: Vec<(String, &Step, Vec<crate::evaluator::EvaluationResult>)> =
-            Vec::new();
-        for step_name in state.steps.keys() {
+        // #67: evaluate every completed step before emitting anything, so the
+        // skips and the barriers below see all of this drive's routing.
+        // Playbook order, not HashMap order: with several arcs into one
+        // target, the winner (and its args / `set:`) must be reproducible.
+        let mut per_step_evals: Vec<(String, Vec<EvaluationResult>)> = Vec::new();
+        for step in workflow {
+            let step_name = &step.step;
             if !state.is_step_completed(step_name) {
                 continue;
             }
-            let step = match steps.get(step_name.as_str()) {
-                Some(s) => *s,
-                None => continue,
-            };
             let mut shimmed = with_ctx_shims(context);
             // noetl/ai-meta#100 (PFT parity): expose the producing step's
             // result as `output` so arc `when:` conditions like
@@ -1162,8 +1210,22 @@ impl WorkflowOrchestrator {
                     serde_json::json!({ "name": "loop.done" }),
                 );
             }
-            let eval_results = self.evaluator.evaluate_next(step, &shimmed)?;
-            per_step_evals.push((step_name.clone(), step, eval_results));
+            // A recorded decision stands: an arc left then must not be taken
+            // now because its condition has come to hold.
+            let routed = state.steps.get(step_name);
+            let eval_results = match routed.and_then(|info| info.routed_arcs.as_ref()) {
+                Some(taken) => collect_arc_targets(step)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, target)| {
+                        EvaluationResult::taken(step, i)
+                            .filter(|_| taken.contains(&i))
+                            .unwrap_or_else(|| EvaluationResult::not_matched_with_target(target))
+                    })
+                    .collect(),
+                None => self.evaluator.evaluate_next(step, &shimmed)?,
+            };
+            per_step_evals.push((step_name.clone(), eval_results));
         }
 
         // noetl/ai-meta#85: workflow-arc loop re-entry.
@@ -1209,7 +1271,7 @@ impl WorkflowOrchestrator {
         // longer matches.
         let mut loop_back_arcs: HashSet<(String, String)> = HashSet::new();
         let mut loop_branch_points: HashSet<String> = HashSet::new();
-        for (src_name, _src, eval_results) in &per_step_evals {
+        for (src_name, eval_results) in &per_step_evals {
             for result in eval_results {
                 if !result.matched {
                     continue;
@@ -1291,593 +1353,387 @@ impl WorkflowOrchestrator {
             })
             .collect();
 
-        // Pass 1: emit step.skipped for every unmatched arc target
-        // across ALL completed steps, before any dispatch barrier
-        // check.  Under `mode: exclusive`, the untaken sibling
-        // arc's target never runs; without step.skipped it would
-        // stay Pending forever and the R4 fan-in barrier on
-        // downstream merge points would deadlock.
-        for (completed_step_name, _completed_step, eval_results) in &per_step_evals {
-            // noetl/ai-meta#85: a loop branch point is iterating, not
-            // terminally routing.  Its unmatched arcs (the loop's exit
-            // branch, e.g. `validate_results` while `has_more == true`)
-            // are "not this iteration", not permanently dead — emitting
-            // `step.skipped` for them would make the exit branch
-            // terminal and the final iteration's exit dispatch would then
-            // be suppressed by the `is_step_done` guard, hanging the loop
-            // at exit.  Leave them Pending until the loop exits.  Use the
-            // structural set so this holds on body-completion passes too,
-            // not only on the branch point's own completion pass.
-            if loop_branch_points.contains(completed_step_name)
-                || structural_loop_branch_points.contains(completed_step_name.as_str())
-            {
+        // Every matched arc that still has somewhere to go, in priority order:
+        // walks an earlier drive parked behind a skipped step, then this
+        // drive's matched arcs. The first walk to enter a target wins; the
+        // others are dropped and their args / `set:` never merged in.
+        let running: HashSet<&str> = state.running_steps().into_iter().collect();
+        let mut walks: Vec<ArcWalk> = Vec::new();
+        for step in workflow {
+            let Some(route) = state
+                .steps
+                .get(&step.step)
+                .filter(|info| info.state == StepState::Skipped)
+                .and_then(|info| info.skip_route.as_ref())
+            else {
+                continue;
+            };
+            // The route is followed as recorded, its `when`s are not evaluated
+            // again: the skip is already in the log, so the choice is made.
+            let Some(target) = route_target(&step.step, route, steps, state) else {
+                warn!(
+                    "Step '{}': recorded skip route does not fit this execution, ignoring it",
+                    step.step
+                );
+                continue;
+            };
+            if target == "end" {
+                reached_end = true;
                 continue;
             }
-            for result in eval_results {
-                if result.matched {
-                    continue;
-                }
-                let Some(target_name) = &result.next_step else {
-                    continue;
-                };
-                // Skip if already terminal / running / dispatched
-                // (already emitted in this loop).
-                if state.is_step_done(target_name)
-                    || state.running_steps().contains(&target_name.as_str())
-                    || dispatched_in_pass.contains(target_name)
-                {
-                    continue;
-                }
-                if !steps.contains_key(target_name.as_str()) {
-                    continue;
-                }
-                info!(
-                    "Step '{}' skipped (exclusive routing chose a sibling)",
-                    target_name
-                );
-                events_to_emit.push(EventToEmit {
-                    event_type: "step.skipped".to_string(),
-                    node_name: Some(target_name.clone()),
-                    status: "SKIPPED".to_string(),
-                    context: None,
-                    result: None,
-                    error: None,
+            if !state.is_step_done(target) && !running.contains(target) {
+                walks.push(ArcWalk {
+                    target,
+                    route: route.clone(),
+                    reentry: false,
+                    parked: true,
                 });
-                dispatched_in_pass.insert(target_name.clone());
             }
         }
-
-        // Pass 2: dispatch matched arc targets.
-        for (step_name, _step, eval_results) in per_step_evals {
-            let _ = step_name; // kept for parity with old log shape if needed
-            for result in eval_results {
+        for (src_name, eval_results) in &per_step_evals {
+            for (arc_idx, result) in eval_results.iter().enumerate() {
                 if !result.matched {
                     continue;
                 }
-
-                if let Some(next_step_name) = &result.next_step {
-                    // R3c parallel-branch completion: hitting `end`
-                    // no longer short-circuits the per-result loop.
-                    // We mark `reached_end` and continue so that
-                    // sibling matched arcs in the SAME completion
-                    // round (and other parallel branches in flight)
-                    // are still considered.  The final
-                    // should_complete decision happens after the
-                    // loops finish, gated on no remaining commands
-                    // queued and no other steps still running.
-                    if next_step_name == "end" {
-                        debug!("Branch reached 'end'; deferring completion decision");
-                        reached_end = true;
-
-                        // If `end` is defined as a real step in the
-                        // workflow (the canonical v10 shape — an
-                        // aggregator that may carry its own cleanup
-                        // tool), fall through to the normal dispatch
-                        // path below so the end step's action runs.
-                        // Without this, every `end:` step with a
-                        // `tool:` block (e.g. `test_end_with_action`'s
-                        // cleanup Python) was silently skipped — the
-                        // orchestrator went straight to
-                        // `playbook.completed` without executing the
-                        // end step.
-                        //
-                        // Skip dispatch only when `end` is not a
-                        // defined step (legacy "pure terminal" case);
-                        // `reached_end_quiescent` then handles the
-                        // completion transition.
-                        if !steps.contains_key("end") {
-                            continue;
-                        }
+                let Some(next_step_name) = result.next_step.as_deref() else {
+                    continue;
+                };
+                // R3c parallel-branch completion: hitting `end` does not
+                // complete the playbook here; sibling branches may still have
+                // work. The decision is made at the end of this function.
+                //
+                // If `end` is a defined step (the canonical v10 shape, an
+                // aggregator that may carry its own cleanup tool) it is also
+                // dispatched like any other step.
+                if next_step_name == "end" {
+                    debug!("Branch reached 'end'; deferring completion decision");
+                    reached_end = true;
+                    if !steps.contains_key("end") {
+                        continue;
                     }
+                }
+                let Some((&target, _)) = steps.get_key_value(next_step_name) else {
+                    warn!("Next step '{}' not found in workflow", next_step_name);
+                    continue;
+                };
+                // noetl/ai-meta#85: a recognized loop back-edge re-enters an
+                // already-`Completed` target, so it bypasses the done-guard.
+                // The step is re-run, not reset: its prior result stays
+                // available to context assembly until the new iteration's
+                // `call.done` overwrites it, so loop variables carried by
+                // step results survive the iteration.
+                let reentry =
+                    loop_back_arcs.contains(&(src_name.clone(), next_step_name.to_string()));
+                if (state.is_step_done(target) && !reentry) || running.contains(target) {
+                    debug!("Step '{}' already done or running, skipping", target);
+                    continue;
+                }
+                walks.push(ArcWalk {
+                    target,
+                    route: vec![(src_name.clone(), arc_idx)],
+                    reentry,
+                    parked: false,
+                });
+            }
+        }
 
-                    // Get next step definition
-                    let next_step = match steps.get(next_step_name.as_str()) {
-                        Some(s) => *s,
-                        None => {
-                            warn!("Next step '{}' not found in workflow", next_step_name);
-                            continue;
-                        }
+        // Advance the walks until none can move. Every hop, including one
+        // that follows a skipped step, passes the same barrier before the
+        // target's `when` is read, and reserves the target by name.
+        //
+        // A skip changes what can still run, so it restarts the sweep: that
+        // may open a barrier for an earlier walk, which has priority.
+        // Entering a step changes nothing here (the target was already live).
+        let mut skipped_in_pass: HashSet<String> = HashSet::new();
+        // Route of the first walk that got to `end` through a skip.
+        let mut route_to_end: Option<Vec<(String, usize)>> = None;
+        'advance: loop {
+            // #120: what can still run on the taken path: steps in flight and
+            // everything reachable from them or from a walk. An upstream
+            // outside this set (an untaken route, a severed open-loop
+            // predecessor) never runs, so waiting for it would deadlock.
+            // Completed sources are not seeds: their chosen arcs are walks,
+            // and their other arcs are dead.
+            let mut live_seeds: Vec<&str> = running.iter().copied().collect();
+            live_seeds.extend(
+                events_to_emit
+                    .iter()
+                    .filter(|e| e.event_type == "step.enter")
+                    .filter_map(|e| e.node_name.as_deref())
+                    .filter_map(|n| steps.get_key_value(n).map(|(k, _)| *k)),
+            );
+            live_seeds.extend(walks.iter().map(|w| w.target));
+            let live = live_reachable(&live_seeds, steps);
+
+            // #67: emit step.skipped for every unmatched arc target. Under
+            // `mode: exclusive` the untaken sibling's target never runs, and
+            // the skip makes it terminal. A target that a live branch can
+            // still reach is left alone: a later drive decides.
+            for (completed_step_name, eval_results) in &per_step_evals {
+                // noetl/ai-meta#85: a loop branch point is iterating, not
+                // terminally routing.  Its unmatched arcs (the loop's exit
+                // branch, e.g. `validate_results` while `has_more == true`)
+                // are "not this iteration", not permanently dead — emitting
+                // `step.skipped` for them would make the exit branch
+                // terminal and the final iteration's exit dispatch would then
+                // be suppressed by the `is_step_done` guard, hanging the loop
+                // at exit.  Leave them Pending until the loop exits.  Use the
+                // structural set so this holds on body-completion passes too,
+                // not only on the branch point's own completion pass.
+                if loop_branch_points.contains(completed_step_name)
+                    || structural_loop_branch_points.contains(completed_step_name.as_str())
+                {
+                    continue;
+                }
+                for result in eval_results {
+                    if result.matched {
+                        continue;
+                    }
+                    let Some(target_name) = &result.next_step else {
+                        continue;
                     };
-
-                    // noetl/ai-meta#85: a recognized loop back-edge
-                    // re-enters an already-`Completed` target.  Bypass
-                    // the done-guard so the re-dispatch goes through:
-                    // the dispatch below emits a fresh `step.enter` +
-                    // `command.issued` for the target, and on the next
-                    // reconstruction those later lifecycle events move
-                    // the step out of `Completed` (the step is re-run,
-                    // not reset — its prior result stays available to
-                    // context assembly until the new iteration's
-                    // `call.done` overwrites it, so loop variables
-                    // carried by step results survive the iteration).
-                    let is_loop_reentry =
-                        loop_back_arcs.contains(&(step_name.clone(), next_step_name.clone()));
-
-                    // Skip if already completed or running
-                    if state.is_step_done(next_step_name) && !is_loop_reentry {
-                        debug!("Step '{}' already done, skipping", next_step_name);
+                    // `live` covers running steps and walk targets.
+                    if state.is_step_done(target_name)
+                        || live.contains(target_name.as_str())
+                        || dispatched_in_pass.contains(target_name)
+                        || !steps.contains_key(target_name.as_str())
+                    {
                         continue;
                     }
+                    info!(
+                        "Step '{}' skipped (exclusive routing chose a sibling)",
+                        target_name
+                    );
+                    events_to_emit.push(EventToEmit {
+                        event_type: "step.skipped".to_string(),
+                        node_name: Some(target_name.clone()),
+                        status: "SKIPPED".to_string(),
+                        context: None,
+                        result: None,
+                        error: None,
+                    });
+                    dispatched_in_pass.insert(target_name.clone());
+                    skipped_in_pass.insert(target_name.clone());
+                }
+            }
 
-                    if state.running_steps().contains(&next_step_name.as_str()) {
-                        debug!("Step '{}' already running, skipping", next_step_name);
-                        continue;
+            let mut idx = 0;
+            while idx < walks.len() {
+                // R4 fan-in / reduce barrier (noetl/ai-meta#49 Phase D R4,
+                // noetl/server#142): a target with more than one upstream
+                // waits until each is terminal or can no longer run. A skip
+                // emitted in this drive counts as terminal (#67).
+                //
+                // `finished`: a walk through a skip came to a step an earlier
+                // loop iteration finished. The walk may skip it again and go
+                // on, but not enter it, so there is nothing to wait for.
+                let target = walks[idx].target;
+                let finished = state.is_step_done(target) && !walks[idx].reentry;
+                let pending: Vec<&str> = incoming_arcs
+                    .get(target)
+                    .filter(|upstreams| upstreams.len() > 1 && !finished)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|up| {
+                        !state.is_step_done(up)
+                            && !skipped_in_pass.contains(*up)
+                            && live.contains(up)
+                    })
+                    .collect();
+                if !pending.is_empty() {
+                    debug!(
+                        "Reduce step '{}' deferring dispatch — upstream(s) still pending: {:?}",
+                        target, pending,
+                    );
+                    idx += 1;
+                    continue;
+                }
+
+                // Reserve the target before anything below can `continue`.
+                let mut walk = walks.remove(idx);
+                walks.retain(|other| other.target != target);
+                dispatched_in_pass.insert(target.to_string());
+
+                let current_step: &Step = steps[target];
+                let current_step_name = target.to_string();
+                let (current_ctx, current_with_params) =
+                    self.apply_route(&walk.route, steps, context);
+
+                // `step.when` enable-guard. When it is false, emit
+                // `step.skipped` instead of `step.enter` and follow the
+                // step's own first matched arc. This happens in the same
+                // drive because `step.skipped` has no `command.completed` to
+                // trigger the next one.
+                let shimmed_ctx = with_ctx_shims(&current_ctx);
+                if !self
+                    .evaluator
+                    .evaluate_step_when(current_step, &shimmed_ctx)?
+                {
+                    info!("Step '{}' skipped (when guard false)", current_step_name);
+                    let mut skip_ctx = current_with_params;
+                    if let Some(serde_json::Value::Object(params)) = &mut skip_ctx {
+                        // Orchestrator-owned key: drop a user-supplied value.
+                        params.remove(SKIP_ROUTE_KEY);
                     }
+                    events_to_emit.push(EventToEmit {
+                        event_type: "step.skipped".to_string(),
+                        node_name: Some(current_step_name.clone()),
+                        status: "SKIPPED".to_string(),
+                        context: skip_ctx,
+                        result: None,
+                        error: None,
+                    });
+                    skipped_in_pass.insert(current_step_name.clone());
 
-                    // Same-pass dedup: a sibling arc may have just
-                    // queued a command for this step in this round.
-                    if dispatched_in_pass.contains(next_step_name) {
-                        debug!(
-                            "Step '{}' already dispatched in this pass, skipping",
-                            next_step_name
-                        );
-                        continue;
-                    }
-
-                    // R4 fan-in / reduce barrier
-                    // (noetl/ai-meta#49 Phase D R4, noetl/server#142).
-                    // If the target step has more than one upstream
-                    // arc, defer dispatch until every upstream is
-                    // terminal.  `is_step_done` treats Skipped (the
-                    // step.when guard-false path) and Failed as done
-                    // for barrier purposes; the failure gate at the top
-                    // of this function owns terminal-status-on-failure,
-                    // so reaching this branch with any upstream Failed is
-                    // structurally impossible (we'd have returned first).
-                    if let Some(upstreams) = incoming_arcs.get(next_step_name.as_str()) {
-                        if upstreams.len() > 1 {
-                            // #67: also treat upstreams that this
-                            // same pass just emitted `step.skipped`
-                            // for as terminal.  Without this, the
-                            // skip event lands in `events_to_emit`
-                            // but `state.is_step_done` won't see it
-                            // until the next orchestrator pass (when
-                            // trigger_orchestrator persists the
-                            // events and re-triggers).  Letting
-                            // `summarize` dispatch in the SAME pass
-                            // is structurally fine — the worker
-                            // pulls commands from NATS after the
-                            // events are persisted, by which point
-                            // the skip event is already durable.
-                            let in_pass_skipped: std::collections::HashSet<&str> = events_to_emit
-                                .iter()
-                                .filter(|e| e.event_type == "step.skipped")
-                                .filter_map(|e| e.node_name.as_deref())
-                                .collect();
-                            // #120: an upstream only blocks the barrier
-                            // if it can still run on the taken path.
-                            // Seed the live frontier with the in-flight
-                            // (entered, not-yet-terminal) steps, the
-                            // step driving this pass (`step_name`, whose
-                            // forward wave we're now expanding), and the
-                            // steps entered earlier in this same pass
-                            // (their `step.enter` is queued but not yet
-                            // applied to `state`).  An upstream that is
-                            // neither done, skipped, in-flight, nor
-                            // reachable from that frontier is a severed
-                            // open / asymmetric loop predecessor — it
-                            // never runs, so counting it would deadlock
-                            // dispatch forever (`commands=0`).  Genuine
-                            // fan-in (a live parallel branch still
-                            // running or reachable from one) and closed
-                            // loops are unaffected.
-                            let mut live_seeds: Vec<&str> = state.running_steps();
-                            live_seeds.push(step_name.as_str());
-                            for ev in events_to_emit
-                                .iter()
-                                .filter(|e| e.event_type == "step.enter")
-                            {
-                                if let Some(n) = ev.node_name.as_deref() {
-                                    live_seeds.push(n);
-                                }
-                            }
-                            let live = live_reachable(&live_seeds, steps);
-                            let pending: Vec<&str> = upstreams
-                                .iter()
-                                .copied()
-                                .filter(|up| {
-                                    !state.is_step_done(up)
-                                        && !in_pass_skipped.contains(up)
-                                        && live.contains(up)
-                                })
-                                .collect();
-                            if !pending.is_empty() {
-                                debug!(
-                                    "Reduce step '{}' deferring dispatch — {} of {} upstream(s) still pending: {:?}",
-                                    next_step_name,
-                                    pending.len(),
-                                    upstreams.len(),
-                                    pending,
-                                );
-                                continue;
-                            }
-                        }
-                    }
-
-                    // Build context for next step with additional params.
-                    // Two sources:
-                    //
-                    // 1. Legacy `with_params` (Targets path, plain merge — no
-                    //    rendering, no scope-stripping).
-                    // 2. `arc_set_vars` (Router/NextArc path): render each
-                    //    template value against the producing step's completion
-                    //    context, then apply scope-prefix stripping via
-                    //    `apply_set_mutations`.  Mirrors Python's arc-level
-                    //    `set:` semantics in transitions.py:786-791.
-                    //
-                    // ⚠ noetl/server#595 (follow-up): arc-level `set:` sees only
-                    // the reference summary of an externalised result.
-                    let mut step_context = context.clone();
-                    if let Some(serde_json::Value::Object(params)) = &result.with_params {
-                        for (k, v) in params {
-                            step_context.insert(k.clone(), v.clone());
-                        }
-                    }
-                    if let Some(set_vars) = &result.arc_set_vars {
-                        // Render template values against the current context
-                        // (which includes the producing step's result fields),
-                        // then apply scope-stripping.  Add ctx/workload shims
-                        // so {{ ctx.X }} templates resolve during set rendering.
-                        let shimmed_set = with_ctx_shims(&step_context);
-                        let mut rendered: HashMap<String, serde_json::Value> =
-                            HashMap::with_capacity(set_vars.len());
-                        for (key, val) in set_vars {
-                            let rendered_val = match self.renderer.render_value(val, &shimmed_set) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    warn!(
-                                        "arc set: template render error for key '{}': {}",
-                                        key, e
-                                    );
-                                    val.clone()
-                                }
-                            };
-                            rendered.insert(key.clone(), rendered_val);
-                        }
-                        apply_set_mutations(&mut step_context, &rendered);
-                    }
-
-                    // Iterative `step.when` enable-guard chain.  When a
-                    // step's `when` expression evaluates false we emit
-                    // `step.skipped` instead of `step.enter`, then walk
-                    // forward to that step's own `next` arcs and try
-                    // again — repeats until we land on either a step
-                    // whose guard passes (emit step.enter + command) or
-                    // a terminal/end transition (mark completion).
-                    //
-                    // Doing this inline in the same orchestrator pass
-                    // avoids the re-trigger gymnastics that would
-                    // otherwise be needed: `step.skipped` has no
-                    // `command.completed` to fire the next round on.
-                    let mut current_step: &Step = next_step;
-                    let mut current_step_name: String = next_step_name.clone();
-                    let mut current_with_params = result.with_params.clone();
-                    let mut current_ctx = step_context;
-                    let mut should_dispatch = true;
-                    let mut hit_end = false;
-                    let mut completion: Option<CompletionStatus> = None;
-
-                    loop {
-                        let shimmed_ctx = with_ctx_shims(&current_ctx);
-                        let guard_ok = self
-                            .evaluator
-                            .evaluate_step_when(current_step, &shimmed_ctx)?;
-                        if guard_ok {
-                            break;
-                        }
-
-                        info!("Step '{}' skipped (when guard false)", current_step_name);
-                        events_to_emit.push(EventToEmit {
-                            event_type: "step.skipped".to_string(),
-                            node_name: Some(current_step_name.clone()),
-                            status: "SKIPPED".to_string(),
-                            context: current_with_params.clone(),
-                            result: None,
-                            error: None,
-                        });
-
-                        // Follow the skipped step's transitions.  Pick
-                        // the first matched arc — once we've decided
-                        // to skip, we've already committed to the
-                        // single-path chain.
-                        let chained = self.evaluator.evaluate_next(current_step, &shimmed_ctx)?;
-                        let next_after_skip = chained
-                            .into_iter()
-                            .find(|r| r.matched && r.next_step.is_some());
-
-                        let Some(arc) = next_after_skip else {
-                            // No further transition.  Treat the skipped
-                            // step as terminal — workflow ends here
-                            // unless another step is still running.
-                            should_dispatch = false;
-                            break;
-                        };
-                        let target_name = arc.next_step.expect("matched arc has next_step");
-
-                        if target_name == "end" {
-                            hit_end = true;
-                            should_dispatch = false;
-                            completion = Some(CompletionStatus {
-                                status: "COMPLETED".to_string(),
-                                error: None,
-                                failed_steps: None,
-                            });
-                            break;
-                        }
-
-                        let Some(target_step) = steps.get(target_name.as_str()) else {
-                            warn!("Chained next step '{}' not found in workflow", target_name);
-                            should_dispatch = false;
-                            break;
-                        };
-
-                        // Merge any with_params / arc_set_vars from the
-                        // chained arc into the context for the next
-                        // iteration.
-                        if let Some(serde_json::Value::Object(params)) = &arc.with_params {
-                            for (k, v) in params {
-                                current_ctx.insert(k.clone(), v.clone());
-                            }
-                        }
-                        if let Some(set_vars) = &arc.arc_set_vars {
-                            let shimmed_arc = with_ctx_shims(&current_ctx);
-                            let mut rendered: HashMap<String, serde_json::Value> =
-                                HashMap::with_capacity(set_vars.len());
-                            for (key, val) in set_vars {
-                                let rendered_val =
-                                    match self.renderer.render_value(val, &shimmed_arc) {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            warn!(
-                                                "chained arc set: render error for key '{}': {}",
-                                                key, e
-                                            );
-                                            val.clone()
-                                        }
-                                    };
-                                rendered.insert(key.clone(), rendered_val);
-                            }
-                            apply_set_mutations(&mut current_ctx, &rendered);
-                        }
-
-                        current_step = *target_step;
-                        current_step_name = target_name;
-                        current_with_params = arc.with_params.clone();
-                    }
-
-                    if hit_end {
-                        // R3c: defer completion same as the direct
-                        // `end` arc above — sibling branches in this
-                        // same pass (or parallel branches in flight)
-                        // may still need to run.  Note the completion
-                        // status from the skip-chain (the caller
-                        // may have set it from a chained arc); if so,
-                        // remember it for the final decision.
-                        if reached_end {
-                            // Keep the existing reached_end flag.
-                        } else {
+                    let taken = self
+                        .evaluator
+                        .evaluate_next(current_step, &shimmed_ctx)?
+                        .into_iter()
+                        .enumerate()
+                        .find_map(|(i, r)| r.next_step.filter(|_| r.matched).map(|n| (i, n)));
+                    // Without a matched arc the walk ends here.
+                    if let Some((arc_idx, next_name)) = taken {
+                        if next_name == "end" {
                             reached_end = true;
-                        }
-                        let _ = completion;
-                        continue;
-                    }
-
-                    if !should_dispatch {
-                        continue;
-                    }
-
-                    // R3a skip-chain re-entry guard: after walking
-                    // forward through one or more skipped steps, the
-                    // chain target may itself already be Completed
-                    // or running.  Without this guard, every
-                    // subsequent command.completed event for any
-                    // later step in the workflow re-triggers the
-                    // orchestrator, which re-evaluates `start`'s
-                    // transitions, walks the skip chain again, and
-                    // emits a fresh step.enter + command.issued for
-                    // the chain target.  Surfaced by Phase D R3a
-                    // re-validation after noetl/ai-meta#53 unblocked
-                    // multi-trigger paths — the chain target was
-                    // `tail`, which got re-issued on every
-                    // tail.command.completed.
-                    // noetl/ai-meta#85: when the matched arc is a loop
-                    // re-entry and we landed directly on the back-edge
-                    // target (no `when`-guard skip chain walked, the
-                    // common loop-head case), bypass this done-guard too
-                    // — the fresh step.enter + command.issued emitted
-                    // below re-activate the target on the next
-                    // reconstruction.  If a skip chain WAS walked
-                    // (`current_step_name` moved off the re-entry
-                    // target), the normal guard applies to the chain
-                    // target.
-                    let reentry_head = is_loop_reentry && current_step_name == *next_step_name;
-                    if state.is_step_done(&current_step_name) && !reentry_head {
-                        debug!(
-                            "Skip-chain target '{}' already done, suppressing re-dispatch",
-                            current_step_name
-                        );
-                        continue;
-                    }
-                    if state.running_steps().contains(&current_step_name.as_str()) {
-                        debug!(
-                            "Skip-chain target '{}' already running, suppressing re-dispatch",
-                            current_step_name
-                        );
-                        continue;
-                    }
-
-                    // R3b iterator fan-out: if the landed step
-                    // declares `step.loop`, evaluate the loop
-                    // expression and emit commands.  The single
-                    // `step.enter` event carries `iterations_expected`
-                    // in its context so state reconstruction can
-                    // aggregate per-iteration `command.completed`
-                    // events into one step-level completion (see
-                    // `state.rs::apply_event`).
-                    //
-                    // #76: Parallel mode dispatches ALL items at
-                    // once.  Sequential mode (the default) dispatches
-                    // only iteration 0; the sequential-next-dispatch
-                    // block above handles subsequent iterations when
-                    // each command.completed arrives.
-                    if let Some(loop_cfg) = current_step.r#loop.as_ref() {
-                        // noetl/ai-meta#100: `mode: cursor` — claim-based work
-                        // loop.  On entry, emit a `step.enter` carrying the
-                        // `__cursor_loop` marker (so claim/body completions
-                        // don't complete the step) and dispatch the first
-                        // claim command.  The cursor-drive block then fans out
-                        // the body per claimed row, re-claims, and drains.
-                        if loop_cfg.mode() == LoopMode::Cursor {
-                            if let Some(cursor) = loop_cfg.cursor.as_ref() {
-                                // Resolved once, here, against the entry
-                                // context (transition args, arc set), and
-                                // carried on the step.enter so every drive
-                                // pass uses the same values (noetl/server#617).
-                                // A bad template fails on entry, not mid-loop.
-                                let (max_rows, row_concurrency) = cursor_frame_limits(
-                                    &self.renderer,
-                                    &current_step_name,
-                                    loop_cfg,
-                                    &current_ctx,
-                                )?;
-                                let mut enter_obj = match current_with_params.clone() {
-                                    Some(serde_json::Value::Object(m)) => m,
-                                    _ => serde_json::Map::new(),
-                                };
-                                enter_obj
-                                    .insert("__cursor_loop".to_string(), serde_json::json!(true));
-                                // Recorded only for templated limits: a
-                                // literal re-resolves to the same value on
-                                // every pass, and leaving it out keeps a
-                                // literal-limit loop's step.enter and state
-                                // (digest) exactly as before #617. The key is
-                                // orchestrator-owned: a user-supplied value
-                                // under the same name (from `next[].args`) is
-                                // dropped first (review r5).
-                                enter_obj.remove(CURSOR_FRAME_LIMITS_KEY);
-                                if cursor_frame_limits_templated(loop_cfg) {
-                                    enter_obj.insert(
-                                        CURSOR_FRAME_LIMITS_KEY.to_string(),
-                                        serde_json::json!({
-                                            "max_rows": max_rows,
-                                            "row_concurrency": row_concurrency,
-                                        }),
-                                    );
-                                }
-                                events_to_emit.push(EventToEmit {
-                                    event_type: "step.enter".to_string(),
-                                    node_name: Some(current_step_name.clone()),
-                                    status: "ENTERED".to_string(),
-                                    context: Some(serde_json::Value::Object(enter_obj)),
-                                    result: None,
-                                    error: None,
-                                });
-                                let claim_cmd = self.command_builder.build_cursor_claim_command(
-                                    state.execution_id,
-                                    state.catalog_id,
-                                    current_step,
-                                    cursor,
-                                    &current_ctx,
-                                    0,
-                                    max_rows,
-                                )?;
-                                commands.push(claim_cmd);
-                                info!(
-                                    "Cursor loop '{}' entered — claiming frame 0 (max_rows={})",
-                                    current_step_name, max_rows
-                                );
-                                continue;
+                            walk.route.push((current_step_name, arc_idx));
+                            route_to_end.get_or_insert(walk.route);
+                        } else if let Some((&next, _)) = steps.get_key_value(next_name.as_str()) {
+                            // A back-edge into `next` may enter it even if it
+                            // is finished; this walk may not, so it gives way.
+                            let reentered = walks.iter().any(|w| w.target == next && w.reentry);
+                            if !running.contains(next)
+                                && !dispatched_in_pass.contains(next)
+                                && !reentered
+                            {
+                                walk.route.push((current_step_name, arc_idx));
+                                walk.target = next;
+                                walk.reentry = false;
+                                walk.parked = false;
+                                // Keeps its place, but behind a walk `next`
+                                // was already waiting for.
+                                let parked =
+                                    walks.iter().position(|w| w.target == next && w.parked);
+                                walks.insert(parked.map_or(idx, |p| idx.max(p + 1)), walk);
                             }
+                        } else {
+                            warn!("Chained next step '{}' not found in workflow", next_name);
                         }
+                    }
+                    continue 'advance;
+                }
 
-                        let shimmed_loop = with_ctx_shims(&current_ctx);
-                        // noetl/ai-meta#123: prepend the offending step name so the
-                        // surfaced `playbook.failed` names *which* loop step's `in:`
-                        // failed (a non-iterable here returns Err, which the caller
-                        // turns into a terminal FAILED — not a silent commands=0).
-                        let items = self
-                            .evaluator
-                            .evaluate_loop(loop_cfg.in_expr.as_deref().unwrap_or(""), &shimmed_loop)
-                            .map_err(|e| prefix_loop_step_error(&current_step_name, e))?;
-                        let total: usize = items.len();
+                // The dropped walk may have been what another one waited for.
+                if finished {
+                    continue 'advance;
+                }
 
-                        if total == 0 {
-                            // Empty collection — emit step.enter with
-                            // total=0 + a synthetic step.exit so
-                            // downstream transitions still fire.  No
-                            // command dispatched.
-                            info!(
-                                "Iterator step '{}' produced empty collection — short-circuiting",
-                                current_step_name
-                            );
-                            let enter_ctx = merge_iteration_context(
-                                current_with_params.clone(),
-                                0i32,
-                                &loop_cfg.iterator,
-                            );
+                // R3b iterator fan-out: if the landed step
+                // declares `step.loop`, evaluate the loop
+                // expression and emit commands.  The single
+                // `step.enter` event carries `iterations_expected`
+                // in its context so state reconstruction can
+                // aggregate per-iteration `command.completed`
+                // events into one step-level completion (see
+                // `state.rs::apply_event`).
+                //
+                // #76: Parallel mode dispatches ALL items at
+                // once.  Sequential mode (the default) dispatches
+                // only iteration 0; the sequential-next-dispatch
+                // block above handles subsequent iterations when
+                // each command.completed arrives.
+                if let Some(loop_cfg) = current_step.r#loop.as_ref() {
+                    // noetl/ai-meta#100: `mode: cursor` — claim-based work
+                    // loop.  On entry, emit a `step.enter` carrying the
+                    // `__cursor_loop` marker (so claim/body completions
+                    // don't complete the step) and dispatch the first
+                    // claim command.  The cursor-drive block then fans out
+                    // the body per claimed row, re-claims, and drains.
+                    if loop_cfg.mode() == LoopMode::Cursor {
+                        if let Some(cursor) = loop_cfg.cursor.as_ref() {
+                            // Resolved once, here, against the entry
+                            // context (transition args, arc set), and
+                            // carried on the step.enter so every drive
+                            // pass uses the same values (noetl/server#617).
+                            // A bad template fails on entry, not mid-loop.
+                            let (max_rows, row_concurrency) = cursor_frame_limits(
+                                &self.renderer,
+                                &current_step_name,
+                                loop_cfg,
+                                &current_ctx,
+                            )?;
+                            let mut enter_obj = match current_with_params.clone() {
+                                Some(serde_json::Value::Object(m)) => m,
+                                _ => serde_json::Map::new(),
+                            };
+                            enter_obj.insert("__cursor_loop".to_string(), serde_json::json!(true));
+                            // Recorded only for templated limits: a
+                            // literal re-resolves to the same value on
+                            // every pass, and leaving it out keeps a
+                            // literal-limit loop's step.enter and state
+                            // (digest) exactly as before #617. The key is
+                            // orchestrator-owned: a user-supplied value
+                            // under the same name (from `next[].args`) is
+                            // dropped first (review r5).
+                            enter_obj.remove(CURSOR_FRAME_LIMITS_KEY);
+                            if cursor_frame_limits_templated(loop_cfg) {
+                                enter_obj.insert(
+                                    CURSOR_FRAME_LIMITS_KEY.to_string(),
+                                    serde_json::json!({
+                                        "max_rows": max_rows,
+                                        "row_concurrency": row_concurrency,
+                                    }),
+                                );
+                            }
                             events_to_emit.push(EventToEmit {
                                 event_type: "step.enter".to_string(),
                                 node_name: Some(current_step_name.clone()),
                                 status: "ENTERED".to_string(),
-                                context: Some(enter_ctx),
+                                context: Some(serde_json::Value::Object(enter_obj)),
                                 result: None,
                                 error: None,
                             });
-                            events_to_emit.push(EventToEmit {
-                                event_type: "step.exit".to_string(),
-                                node_name: Some(current_step_name.clone()),
-                                status: "COMPLETED".to_string(),
-                                context: None,
-                                result: Some(serde_json::Value::Array(vec![])),
-                                error: None,
-                            });
+                            let claim_cmd = self.command_builder.build_cursor_claim_command(
+                                state.execution_id,
+                                state.catalog_id,
+                                current_step,
+                                cursor,
+                                &current_ctx,
+                                0,
+                                max_rows,
+                            )?;
+                            commands.push(claim_cmd);
+                            info!(
+                                "Cursor loop '{}' entered — claiming frame 0 (max_rows={})",
+                                current_step_name, max_rows
+                            );
                             continue;
                         }
+                    }
 
-                        let is_parallel = loop_cfg
-                            .spec
-                            .as_ref()
-                            .map(|s| s.mode == LoopMode::Parallel)
-                            .unwrap_or(false);
+                    let shimmed_loop = with_ctx_shims(&current_ctx);
+                    // noetl/ai-meta#123: prepend the offending step name so the
+                    // surfaced `playbook.failed` names *which* loop step's `in:`
+                    // failed (a non-iterable here returns Err, which the caller
+                    // turns into a terminal FAILED — not a silent commands=0).
+                    let items = self
+                        .evaluator
+                        .evaluate_loop(loop_cfg.in_expr.as_deref().unwrap_or(""), &shimmed_loop)
+                        .map_err(|e| prefix_loop_step_error(&current_step_name, e))?;
+                    let total: usize = items.len();
 
+                    if total == 0 {
+                        // Empty collection — emit step.enter with
+                        // total=0 + a synthetic step.exit so
+                        // downstream transitions still fire.  No
+                        // command dispatched.
                         info!(
-                            "Fanning out {} iterations for step '{}' (iterator='{}', mode={})",
-                            total,
-                            current_step_name,
-                            loop_cfg.iterator,
-                            if is_parallel {
-                                "parallel"
-                            } else {
-                                "sequential"
-                            },
+                            "Iterator step '{}' produced empty collection — short-circuiting",
+                            current_step_name
                         );
-
-                        // One `step.enter` carries the total so
-                        // state.apply_event can stamp
-                        // iterations_expected onto the StepInfo.
                         let enter_ctx = merge_iteration_context(
                             current_with_params.clone(),
-                            total as i32,
+                            0i32,
                             &loop_cfg.iterator,
                         );
                         events_to_emit.push(EventToEmit {
@@ -1888,64 +1744,108 @@ impl WorkflowOrchestrator {
                             result: None,
                             error: None,
                         });
-
-                        // #76: parallel = all items; sequential =
-                        // only iteration 0 (the rest are dispatched
-                        // one-at-a-time by the sequential-next-
-                        // dispatch block).
-                        let dispatch_count = if is_parallel { total } else { 1 };
-                        for (idx, item) in items.into_iter().take(dispatch_count).enumerate() {
-                            let iter_meta = IteratorMetadata {
-                                parent_execution_id: state.execution_id,
-                                iterator_step: current_step_name.clone(),
-                                item_var: loop_cfg.iterator.clone(),
-                                item,
-                                index: idx,
-                                total,
-                            };
-                            let command = self.command_builder.build_iteration_command(
-                                0,
-                                state.execution_id,
-                                state.catalog_id,
-                                0,
-                                current_step,
-                                &current_ctx,
-                                iter_meta,
-                            )?;
-                            commands.push(command);
-                        }
-
+                        events_to_emit.push(EventToEmit {
+                            event_type: "step.exit".to_string(),
+                            node_name: Some(current_step_name.clone()),
+                            status: "COMPLETED".to_string(),
+                            context: None,
+                            result: Some(serde_json::Value::Array(vec![])),
+                            error: None,
+                        });
                         continue;
                     }
 
-                    info!("Transitioning to step: {}", current_step_name);
+                    let is_parallel = loop_cfg
+                        .spec
+                        .as_ref()
+                        .map(|s| s.mode == LoopMode::Parallel)
+                        .unwrap_or(false);
 
-                    // Create step.enter event for the step we landed
-                    // on (after walking the skip chain, if any).
+                    info!(
+                        "Fanning out {} iterations for step '{}' (iterator='{}', mode={})",
+                        total,
+                        current_step_name,
+                        loop_cfg.iterator,
+                        if is_parallel {
+                            "parallel"
+                        } else {
+                            "sequential"
+                        },
+                    );
+
+                    // One `step.enter` carries the total so
+                    // state.apply_event can stamp
+                    // iterations_expected onto the StepInfo.
+                    let enter_ctx = merge_iteration_context(
+                        current_with_params.clone(),
+                        total as i32,
+                        &loop_cfg.iterator,
+                    );
                     events_to_emit.push(EventToEmit {
                         event_type: "step.enter".to_string(),
                         node_name: Some(current_step_name.clone()),
                         status: "ENTERED".to_string(),
-                        context: current_with_params,
+                        context: Some(enter_ctx),
                         result: None,
                         error: None,
                     });
 
-                    // Build command
-                    let command = self.command_builder.build_command(
-                        0,
-                        state.execution_id,
-                        state.catalog_id,
-                        0,
-                        current_step,
-                        &current_ctx,
-                        None,
-                    )?;
+                    // #76: parallel = all items; sequential =
+                    // only iteration 0 (the rest are dispatched
+                    // one-at-a-time by the sequential-next-
+                    // dispatch block).
+                    let dispatch_count = if is_parallel { total } else { 1 };
+                    for (idx, item) in items.into_iter().take(dispatch_count).enumerate() {
+                        let iter_meta = IteratorMetadata {
+                            parent_execution_id: state.execution_id,
+                            iterator_step: current_step_name.clone(),
+                            item_var: loop_cfg.iterator.clone(),
+                            item,
+                            index: idx,
+                            total,
+                        };
+                        let command = self.command_builder.build_iteration_command(
+                            0,
+                            state.execution_id,
+                            state.catalog_id,
+                            0,
+                            current_step,
+                            &current_ctx,
+                            iter_meta,
+                        )?;
+                        commands.push(command);
+                    }
 
-                    commands.push(command);
-                    dispatched_in_pass.insert(current_step_name.clone());
+                    continue;
                 }
+
+                info!("Transitioning to step: {}", current_step_name);
+
+                // Create step.enter event for the step we landed
+                // on (after walking the skip chain, if any).
+                events_to_emit.push(EventToEmit {
+                    event_type: "step.enter".to_string(),
+                    node_name: Some(current_step_name.clone()),
+                    status: "ENTERED".to_string(),
+                    context: current_with_params,
+                    result: None,
+                    error: None,
+                });
+
+                // Build command
+                let command = self.command_builder.build_command(
+                    0,
+                    state.execution_id,
+                    state.catalog_id,
+                    0,
+                    current_step,
+                    &current_ctx,
+                    None,
+                )?;
+
+                commands.push(command);
             }
+            break;
         }
 
         // R3c parallel-branch completion: complete when EITHER
@@ -1959,10 +1859,88 @@ impl WorkflowOrchestrator {
         // the workflow.  The early-return that used to fire on the
         // FIRST branch to hit `end` would have falsely completed the
         // workflow while sibling branches were still in flight.
-        let check_says_done = self.check_completion(state, steps)?;
-        let reached_end_quiescent =
-            reached_end && commands.is_empty() && !state.has_running_steps();
-        let should_complete = check_says_done || reached_end_quiescent;
+        //
+        // Neither applies to a drive that starts work: a terminal step may
+        // have finished long ago while this drive releases a join. An empty
+        // loop entered now issues no command, but its successors still have to
+        // run.
+        let entered_with_successor = events_to_emit.iter().any(|e| {
+            e.event_type == "step.enter"
+                && e.node_name
+                    .as_deref()
+                    .and_then(|n| steps.get(n))
+                    .is_some_and(|step| step.next.is_some())
+        });
+        let quiet = commands.is_empty() && !entered_with_successor;
+
+        // A walk still parked behind a skipped step has no completed source to
+        // start it again, so record its route on that skip. One route per
+        // target: the first one wins now and in every later drive.
+        let mut recorded: HashSet<&str> = HashSet::new();
+        let mut routes: Vec<&Vec<(String, usize)>> = walks
+            .iter()
+            .filter(|walk| walk.route.len() > 1 && recorded.insert(walk.target))
+            .map(|walk| &walk.route)
+            .collect();
+        // Likewise for a skip to `end`, if only an empty loop's successors keep
+        // the playbook open: they may all turn out to be skipped.
+        if commands.is_empty() && entered_with_successor && !state.has_running_steps() {
+            routes.extend(&route_to_end);
+        }
+        for route in routes {
+            let holder = route.last().map(|(name, _)| name.as_str());
+            let Some(event) = events_to_emit
+                .iter_mut()
+                .find(|e| e.event_type == "step.skipped" && e.node_name.as_deref() == holder)
+            else {
+                continue; // recorded by an earlier drive
+            };
+            let mut ctx = match event.context.take() {
+                Some(serde_json::Value::Object(params)) => params,
+                _ => serde_json::Map::new(),
+            };
+            ctx.insert(SKIP_ROUTE_KEY.to_string(), serde_json::json!(route));
+            event.context = Some(serde_json::Value::Object(ctx));
+        }
+
+        // An unmatched arc whose skip was put off leaves no trace in the log,
+        // and its condition may hold by the next drive. Record what its source
+        // chose. Loop branch points do decide again, see above.
+        for (step_name, eval_results) in &per_step_evals {
+            let put_off = eval_results
+                .iter()
+                .filter(|r| !r.matched)
+                .filter_map(|r| r.next_step.as_deref())
+                .any(|t| {
+                    steps.contains_key(t)
+                        && !state.is_step_done(t)
+                        && !running.contains(t)
+                        && !dispatched_in_pass.contains(t)
+                });
+            if !put_off
+                || structural_loop_branch_points.contains(step_name.as_str())
+                || state.steps[step_name].routed_arcs.is_some()
+            {
+                continue;
+            }
+            let taken: Vec<usize> = (0..eval_results.len())
+                .filter(|&i| eval_results[i].matched)
+                .collect();
+            events_to_emit.push(EventToEmit {
+                event_type: "ctx.updated".to_string(),
+                node_name: None,
+                status: "CONTEXT".to_string(),
+                context: Some(serde_json::json!({
+                    ROUTED_KEY: { "step": step_name, "arcs": taken },
+                })),
+                result: None,
+                error: None,
+            });
+        }
+
+        let should_complete = quiet
+            && (self.check_completion(state, steps)?
+                || (reached_end && !state.has_running_steps()));
 
         let completion_status = if should_complete {
             // Check for failures
@@ -1997,6 +1975,62 @@ impl WorkflowOrchestrator {
             completion_status,
             events_to_emit,
         })
+    }
+
+    /// The context a route's target starts from: every arc's `args` and
+    /// rendered `set:` applied in order over `context`. Also returns the last
+    /// arc's `args`.
+    ///
+    /// - legacy `args` (Targets) are merged as written, no rendering and no
+    ///   scope-stripping;
+    /// - arc-level `set:` (Router) is rendered, then scope-stripped by
+    ///   `apply_set_mutations`. Mirrors Python's transitions.py:786-791.
+    ///
+    /// ⚠ noetl/server#595 (follow-up): arc-level `set:` sees only the
+    /// reference summary of an externalised result.
+    fn apply_route(
+        &self,
+        route: &[(String, usize)],
+        steps: &HashMap<&str, &Step>,
+        context: &HashMap<String, serde_json::Value>,
+    ) -> (
+        HashMap<String, serde_json::Value>,
+        Option<serde_json::Value>,
+    ) {
+        let mut ctx = context.clone();
+        let mut with_params = None;
+        for (name, arc_idx) in route {
+            let Some(arc) = steps
+                .get(name.as_str())
+                .and_then(|step| EvaluationResult::taken(step, *arc_idx))
+            else {
+                continue; // routes are checked when the walk is created
+            };
+            if let Some(serde_json::Value::Object(params)) = &arc.with_params {
+                for (k, v) in params {
+                    ctx.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(set_vars) = &arc.arc_set_vars {
+                // ctx/workload shims so {{ ctx.X }} templates resolve.
+                let shimmed = with_ctx_shims(&ctx);
+                let mut rendered: HashMap<String, serde_json::Value> =
+                    HashMap::with_capacity(set_vars.len());
+                for (key, val) in set_vars {
+                    let rendered_val = match self.renderer.render_value(val, &shimmed) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!("arc set: template render error for key '{}': {}", key, e);
+                            val.clone()
+                        }
+                    };
+                    rendered.insert(key.clone(), rendered_val);
+                }
+                apply_set_mutations(&mut ctx, &rendered);
+            }
+            with_params = arc.with_params;
+        }
+        (ctx, with_params)
     }
 
     /// Check if the execution should complete.
@@ -3406,7 +3440,11 @@ workflow:
                 WorkflowOrchestrator::with_options(false, strict),
                 serde_json::json!("02134"),
             ),
-            ("default", WorkflowOrchestrator::new(), serde_json::json!(2134)),
+            (
+                "default",
+                WorkflowOrchestrator::new(),
+                serde_json::json!(2134),
+            ),
         ] {
             let r = orch
                 .evaluate(&events, &playbook, Some("command.completed"))
@@ -3421,7 +3459,11 @@ workflow:
                 .map(|c| c["values"].clone())
                 .unwrap_or_else(|| panic!("{mode}: no ctx.updated: {:?}", r.events_to_emit));
             assert_eq!(values["zip"], want_zip, "{mode}: step set: {values}");
-            assert_eq!(values["sn"], serde_json::json!(7), "{mode}: step set: {values}");
+            assert_eq!(
+                values["sn"],
+                serde_json::json!(7),
+                "{mode}: step set: {values}"
+            );
 
             // Arc `set:` lands in the dispatched command's context.
             let cmd = r

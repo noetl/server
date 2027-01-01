@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::playbook::{NextSpec, Step};
+use crate::playbook::{CanonicalNextTarget, NextSpec, Step};
 use crate::template::TemplateRenderer;
 
 /// Result of evaluating a condition.
@@ -41,6 +41,33 @@ pub struct EvaluationResult {
 }
 
 impl EvaluationResult {
+    /// The result for arc `index` of `step` as if it had matched, without
+    /// evaluating its `when`. Positions are those of the results returned by
+    /// [`ConditionEvaluator::evaluate_next`]. `None` if there is no such arc.
+    pub(crate) fn taken(step: &Step, index: usize) -> Option<Self> {
+        Some(match step.next.as_ref()? {
+            NextSpec::Single(name) if index == 0 => Self::matched(name, None),
+            NextSpec::Single(_) => return None,
+            NextSpec::List(names) => Self::matched(names.get(index)?, None),
+            NextSpec::Router(router) => {
+                let arc = router.arcs.get(index)?;
+                Self::matched_with_set(&arc.step, arc.set_vars.clone())
+            }
+            NextSpec::Targets(targets) => Self::matched_target(targets.get(index)?),
+        })
+    }
+
+    /// Matched result for a legacy target. `args` are a plain pass-through (no
+    /// rendering, no scope-stripping) for back-compat with fixtures that use
+    /// the Targets format; new playbooks use `NextArc.set_vars` (`set:`).
+    fn matched_target(target: &CanonicalNextTarget) -> Self {
+        let args = target
+            .args
+            .as_ref()
+            .map(|args| serde_json::to_value(args).unwrap_or(serde_json::Value::Null));
+        Self::matched(&target.step, args)
+    }
+
     /// Create a matched result (legacy Targets path, plain with_params).
     pub fn matched(next_step: &str, with_params: Option<serde_json::Value>) -> Self {
         Self {
@@ -280,14 +307,7 @@ impl ConditionEvaluator {
                     };
 
                     if should_transition {
-                        let with_params = target.args.as_ref().map(|args| {
-                            serde_json::to_value(args).unwrap_or(serde_json::Value::Null)
-                        });
-                        // NOTE: legacy CanonicalNextTarget.args is retained as a plain
-                        // pass-through (no scope-stripping) for back-compat with any
-                        // existing fixtures that use the Targets format.  New playbooks
-                        // use NextArc.set_vars (YAML key: `set:`).
-                        results.push(EvaluationResult::matched(&target.step, with_params));
+                        results.push(EvaluationResult::matched_target(target));
 
                         // In exclusive mode, first match wins — but
                         // continue iterating to surface the unmatched

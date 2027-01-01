@@ -333,7 +333,34 @@ pub struct StepInfo {
     /// value, so the digest still matches the live state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_frame_limits: Option<(i64, usize)>,
+    /// Set only when the orchestrator skipped this step by its `when` guard
+    /// and the join behind it was still waiting when that drive ended: every
+    /// arc taken, as (step, position in its `next`), from the completed source
+    /// to this step's own arc into the join (or to `end`, if an empty loop
+    /// kept the playbook open). Read from the `step.skipped`
+    /// context under [`SKIP_ROUTE_KEY`]; later drives resume from it. Inert
+    /// once the join is running or done. Omitted when `None`, so other
+    /// executions keep their state JSON and digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_route: Option<Vec<(String, usize)>>,
+    /// Positions of the `next` arcs this step took when it completed. Set only
+    /// when it left an arc whose target another branch could still reach, so
+    /// that the target was not skipped yet: later drives keep to this decision.
+    /// Read from a `ctx.updated` event under [`ROUTED_KEY`]; cleared when the
+    /// step is entered again. Omitted when `None`, like `skip_route`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_arcs: Option<Vec<usize>>,
 }
+
+/// The `ctx.updated` context key carrying [`StepInfo::routed_arcs`],
+/// `{"step": "<step>", "arcs": [<position>, ...]}`. Every top-level key of that
+/// context is the orchestrator's own, so a playbook cannot supply it.
+pub(crate) const ROUTED_KEY: &str = "routed";
+
+/// The `step.skipped` context key carrying [`StepInfo::skip_route`]. Owned by
+/// the orchestrator: a user-supplied value under this name (from
+/// `next[].args`) is dropped before the event is written.
+pub(crate) const SKIP_ROUTE_KEY: &str = "__skip_route";
 
 /// The `step.enter` context key carrying a cursor loop's entry-resolved frame
 /// limits, `{"max_rows": N, "row_concurrency": M}` (noetl/server#617).
@@ -417,6 +444,8 @@ impl StepInfo {
             cursor_completed: std::collections::BTreeSet::new(),
             cursor_frames: std::collections::BTreeMap::new(),
             cursor_frame_limits: None,
+            skip_route: None,
+            routed_arcs: None,
         }
     }
 
@@ -1060,6 +1089,14 @@ impl WorkflowState {
                     .and_then(|r| r.get("context"))
                     .or(event.context.as_ref());
                 if let Some(payload) = payload {
+                    if let Some(routed) = payload.get(ROUTED_KEY) {
+                        let step = routed.get("step").and_then(|v| v.as_str());
+                        if let Some(step) = step.and_then(|name| self.steps.get_mut(name)) {
+                            step.routed_arcs = routed
+                                .get("arcs")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        }
+                    }
                     if let Some(serde_json::Value::Object(values)) = payload.get("values") {
                         // Latest-wins fold: a later iteration's value
                         // overwrites the earlier one.  `start`'s
@@ -1090,6 +1127,8 @@ impl WorkflowState {
                         return;
                     }
                     step.entered_at = Some(event.timestamp);
+                    step.skip_route = None;
+                    step.routed_arcs = None;
                     // R3b iterator fan-out: orchestrator stamps the
                     // iteration total onto the step.enter event so
                     // state reconstruction knows how many
@@ -1252,6 +1291,15 @@ impl WorkflowState {
                         return;
                     }
                     step.state = StepState::Skipped;
+                    // Stored under `result.context`; the `context` column is
+                    // accepted too, as in the `step.enter` arm.
+                    step.skip_route = event
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.get("context"))
+                        .or(event.context.as_ref())
+                        .and_then(|c| c.get(SKIP_ROUTE_KEY))
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
                     step.entered_at = Some(event.timestamp);
                     step.completed_at = Some(event.timestamp);
                 }
