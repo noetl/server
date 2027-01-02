@@ -17,7 +17,8 @@ use noetl_orchestrate_core::EngineMeta;
 
 use crate::error::{AppError, AppResult};
 use crate::sanitize::sanitize_sensitive_data;
-use crate::state::{AppState, DriveReply, Fenced};
+use crate::services::drive_fence;
+use crate::state::{AppState, DriveReply};
 
 /// Deserialize a snowflake-id field that may arrive on the wire as
 /// either a JSON string (the historical browser-facing shape) or a
@@ -847,6 +848,15 @@ async fn after_event_persisted(
         if request.event_type == "call.done" {
             let dispatched =
                 get_command_id(request).and_then(|id| orchestrate_dispatch_id(execution_id, &id));
+            let Some(dispatched) = dispatched else {
+                // It cannot be told from an old one, so it is never applied.
+                crate::metrics::record_orchestrate_drive("superseded");
+                warn!(
+                    execution_id,
+                    "worker-driven: result names no drive of this execution; dropped"
+                );
+                return commands_generated;
+            };
             match apply_worker_orchestration(
                 state,
                 execution_id,
@@ -2580,6 +2590,10 @@ const REBUILD_STRAGGLER_MARGIN_SECS: i64 = 30;
 /// claim has `claim_ref` set + empty `claim_rows` (the sync `apply_event` can't
 /// resolve); this async pass fills the rows so the cursor fans out instead of
 /// wrongly draining.  No-op unless the flag kept a claim reference.
+///
+/// A claim that turns out to have found nothing keeps its reference and is
+/// marked: the loop may end, and its exit names what was read. One that cannot
+/// be read stays unresolved, which the drive reports as an error.
 async fn resolve_cursor_claim_refs(
     ws: &mut crate::engine::state::WorkflowState,
     result_store: &crate::services::result_store::ResultStoreService,
@@ -2590,7 +2604,7 @@ async fn resolve_cursor_claim_refs(
             continue;
         }
         for frame in step.cursor_frames.values_mut() {
-            if !frame.claim_rows.is_empty() {
+            if !frame.claim_rows.is_empty() || frame.claim_empty {
                 continue;
             }
             let Some(uri) = frame.claim_ref.clone() else {
@@ -2599,23 +2613,37 @@ async fn resolve_cursor_claim_refs(
             let parsed = match parse_noetl_ref(&uri) {
                 Ok(p) => p,
                 Err(e) => {
-                    warn!(uri, %e, "cursor claim reference unparseable; left as drain");
+                    warn!(uri, %e, "cursor claim reference unparseable");
                     continue;
                 }
             };
             match result_store.resolve(&parsed).await {
-                Ok(Some(data)) => match extract_claim_rows(&data) {
-                    Some(rows) => {
-                        frame.claim_rows = rows;
-                        frame.claim_ref = None;
-                    }
-                    None => warn!(
-                        uri,
-                        "cursor claim reference resolved but no rows array found"
-                    ),
-                },
+                Ok(Some(data)) => resolve_found(frame, &uri, &data),
                 Ok(None) => warn!(uri, "cursor claim reference not found in store"),
                 Err(e) => warn!(uri, %e, "cursor claim reference resolve failed"),
+            }
+        }
+    }
+}
+
+/// The payload a claim's reference names has been read.
+fn resolve_found(
+    frame: &mut crate::engine::state::CursorFrame,
+    uri: &str,
+    data: &serde_json::Value,
+) {
+    match extract_claim_rows(data) {
+        Some(rows) if !rows.is_empty() => {
+            frame.claim_rows = rows;
+            frame.claim_ref = None;
+        }
+        rows => {
+            frame.claim_empty = true;
+            if rows.is_none() {
+                warn!(
+                    uri,
+                    "cursor claim reference resolved but no rows array found"
+                );
             }
         }
     }
@@ -3950,9 +3978,7 @@ async fn dispatch_offserver_stateless_drive(
         &routing,
     )
     .await?;
-    cache.issue_ticket(dispatch_id, None);
-    cache.orchestrate_in_flight = true;
-    cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
+    cache.await_drive(dispatch_id);
     crate::metrics::record_orchestrate_drive("dispatched_offserver_stateless");
     debug!(
         execution_id,
@@ -3961,14 +3987,60 @@ async fn dispatch_offserver_stateless_drive(
     Ok(0)
 }
 
-/// How long a server-side drive waits for the rows that the recorded control
-/// flow builds on, before it gives the execution up. A stream delivers them
-/// within seconds.
+/// How long an execution waits for the rows that the recorded control flow
+/// builds on, before it is given up. A stream delivers them within seconds.
 const FLOW_FAULT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Why the cached state's recorded control flow cannot be trusted, if so.
-fn flow_fault(cache: &crate::state::ExecOrchState) -> Option<&str> {
+fn flow_fault(cache: &crate::state::ExecOrchState) -> Option<String> {
     cache.state.as_ref()?.flow_fault()
+}
+
+/// Something is missing that should arrive by itself. Is there still time?
+/// The first call starts the clock; a drive that got through resets it.
+fn is_within_grace(cache: &mut crate::state::ExecOrchState) -> bool {
+    let since = cache
+        .flow_fault_since
+        .get_or_insert_with(std::time::Instant::now);
+    since.elapsed() < FLOW_FAULT_GRACE
+}
+
+/// Did the drive fail only because of rows that may still arrive? Then it is
+/// not over: the reconcile poller drives again.
+fn is_worth_waiting(cache: &mut crate::state::ExecOrchState, drive_error: &str) -> bool {
+    noetl_orchestrate_core::state::may_pass(drive_error) && is_within_grace(cache)
+}
+
+/// Does the event log hold the end of this execution?
+async fn has_ended(pool: &crate::db::DbPool, execution_id: i64) -> AppResult<bool> {
+    let finished = [
+        "playbook.completed",
+        "playbook_completed",
+        "playbook.failed",
+        "playbook_failed",
+    ];
+    let terminal = [
+        &finished[..],
+        &crate::db::queries::event::CANCELLED_EVENT_TYPES[..],
+    ]
+    .concat();
+    let ended = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM noetl.event \
+         WHERE execution_id = $1 AND event_type = ANY($2))",
+    )
+    .bind(execution_id)
+    .bind(terminal)
+    .fetch_one(pool)
+    .await?;
+    Ok(ended)
+}
+
+/// Free everything kept in memory for an execution that is over.
+async fn evict_execution(state: &AppState, execution_id: i64) {
+    state.orch_cache.evict(execution_id);
+    state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
+    state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
+    state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
 }
 
 /// Orchestrator trigger.  `force_count` is set by the background reconcile
@@ -4330,10 +4402,7 @@ pub(crate) async fn trigger_orchestrator_inner(
     {
         let st = cache.state.as_ref().map(|ws| ws.state);
         drop(cache);
-        state.orch_cache.evict(execution_id);
-        state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
-        state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
-        state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
+        evict_execution(state, execution_id).await;
         debug!(
             execution_id,
             state = ?st,
@@ -4355,11 +4424,8 @@ pub(crate) async fn trigger_orchestrator_inner(
     // A row the recorded control flow builds on may still be on its way from the
     // stream to the table. Wait for it: the reconcile poller comes back. Past
     // the grace period the drive below fails the execution with the reason.
-    if let Some(reason) = flow_fault(&cache).map(str::to_string) {
-        let since = *cache
-            .flow_fault_since
-            .get_or_insert_with(std::time::Instant::now);
-        if since.elapsed() < FLOW_FAULT_GRACE {
+    if let Some(reason) = flow_fault(&cache) {
+        if is_within_grace(&mut cache) {
             warn!(
                 execution_id,
                 reason, "recorded control flow is incomplete; waiting for the missing events"
@@ -4367,7 +4433,6 @@ pub(crate) async fn trigger_orchestrator_inner(
             return Ok(0);
         }
     } else {
-        cache.flow_fault_since = None;
         // What this server wrote last is not in the table yet. Driving now
         // would issue it again. Every row that lands, and the reconcile
         // poller, come back here.
@@ -4597,9 +4662,7 @@ pub(crate) async fn trigger_orchestrator_inner(
             &routing,
         )
         .await?;
-        cache.issue_ticket(dispatch_id, None);
-        cache.orchestrate_in_flight = true;
-        cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
+        cache.await_drive(dispatch_id);
         crate::metrics::record_orchestrate_drive(if offserver {
             "dispatched_offserver"
         } else {
@@ -4622,6 +4685,7 @@ pub(crate) async fn trigger_orchestrator_inner(
     );
     let ws = cache.state.as_mut().unwrap();
     let input = ws.progress();
+    let fence = drive_fence::PgLedgers { pool, catalog_id };
     let result = match orchestrator.evaluate_state(
         ws,
         latest_ts,
@@ -4629,6 +4693,10 @@ pub(crate) async fn trigger_orchestrator_inner(
         Some(trigger_event_type.as_str()),
     ) {
         Ok(r) => r,
+        Err(e) if is_worth_waiting(&mut cache, &e.to_string()) => {
+            warn!(execution_id, error = %e, "drive lacks something that may still arrive; waiting");
+            return Ok(0);
+        }
         Err(e) => {
             // A deterministic orchestrator evaluate failure (invalid
             // template in a step body, unknown step in a `next` arc,
@@ -4653,10 +4721,21 @@ pub(crate) async fn trigger_orchestrator_inner(
                 error = %msg,
                 "Orchestrator evaluate error is deterministic — terminating execution as FAILED"
             );
-            emit_playbook_failed(state, execution_id, catalog_id, trigger_event_id, &msg).await?;
+            let claim = drive_fence::Claim {
+                id: state.snowflake.generate()?,
+                origin: drive_fence::Origin::Here,
+                input: Some(input),
+                first_seq: None,
+            };
+            let failure = write_failure(state, execution_id, catalog_id, trigger_event_id, &msg);
+            let outcome = drive_fence::apply_once(&fence, execution_id, claim, failure).await?;
+            if let drive_fence::Outcome::Behind(on_record) = outcome {
+                note_behind(&mut cache, execution_id, on_record);
+            }
             return Ok(0);
         }
     };
+    cache.flow_fault_since = None;
 
     info!(
         execution_id,
@@ -4689,7 +4768,16 @@ pub(crate) async fn trigger_orchestrator_inner(
     // 4-6. Apply the orchestration result — emit pure events, issue commands,
     // write the terminal event. Extracted (noetl/ai-meta#108) so the
     // worker-driven drive can apply a result computed on a worker identically.
-    let commands_generated = apply_orchestration_result(
+    if !has_effects(&result) {
+        return Ok(0);
+    }
+    let claim = drive_fence::Claim {
+        id: state.snowflake.generate()?,
+        origin: drive_fence::Origin::Here,
+        input: Some(input),
+        first_seq: stamped_range(&result).map(|(first, _)| first),
+    };
+    let write = write_result(
         state,
         execution_id,
         catalog_id,
@@ -4697,27 +4785,104 @@ pub(crate) async fn trigger_orchestrator_inner(
         &result,
         &playbook,
         &routing,
-    )
-    .await?;
+    );
+    let commands_generated =
+        match drive_fence::apply_once(&fence, execution_id, claim, write).await? {
+            drive_fence::Outcome::Done(commands, on_record) => {
+                cache.applied = on_record;
+                commands
+            }
+            drive_fence::Outcome::Behind(on_record) => {
+                note_behind(&mut cache, execution_id, on_record);
+                return Ok(0);
+            }
+            drive_fence::Outcome::Void => return Ok(0),
+            drive_fence::Outcome::Ended => {
+                drop(cache);
+                evict_execution(state, execution_id).await;
+                return Ok(0);
+            }
+        };
 
     // Free the cached state for a terminal execution (noetl/ai-meta#100). The
     // caller owns the cache guard, so the evict lives here, not in the apply fn.
     if result.should_complete {
         drop(cache);
-        state.orch_cache.evict(execution_id);
-        state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
-        state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
-        state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
+        evict_execution(state, execution_id).await;
         return Ok(commands_generated);
     }
 
-    let last_seq = stamped_range(&result).map(|(_, last)| last);
-    cache.note_applied(input, last_seq, commands_generated);
     drop(cache);
     if ends_a_loop(&result) {
         spawn_redrive(state, execution_id);
     }
     Ok(commands_generated)
+}
+
+/// Would applying this result write anything?
+fn has_effects(result: &noetl_orchestrate_core::orchestrator::OrchestrationResult) -> bool {
+    result.should_complete || !result.commands.is_empty() || !result.events_to_emit.is_empty()
+}
+
+/// Another result is on record that this drive did not see. Nothing is driven
+/// from a state that lacks it ([`crate::state::ExecOrchState::is_behind`]).
+fn note_behind(
+    cache: &mut crate::state::ExecOrchState,
+    execution_id: i64,
+    on_record: crate::engine::state::Progress,
+) {
+    cache.applied = cache.applied.merge(on_record);
+    crate::metrics::record_orchestrate_drive("stale");
+    warn!(
+        execution_id,
+        "drive was computed without rows that are, or are being, written; dropped, \
+         reconcile will re-drive"
+    );
+}
+
+/// [`apply_orchestration_result`] in the terms of the fence.
+async fn write_result(
+    state: &AppState,
+    execution_id: i64,
+    catalog_id: i64,
+    trigger_event_id: i64,
+    result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
+    playbook: &crate::playbook::types::Playbook,
+    routing: &crate::handlers::execute::CommandRouting,
+) -> AppResult<(i32, drive_fence::Written)> {
+    let commands = apply_orchestration_result(
+        state,
+        execution_id,
+        catalog_id,
+        trigger_event_id,
+        result,
+        playbook,
+        routing,
+    )
+    .await?;
+    let written = drive_fence::Written {
+        last_seq: stamped_range(result).map(|(_, last)| last),
+        commands,
+        ended: result.should_complete,
+    };
+    Ok((commands, written))
+}
+
+/// [`emit_playbook_failed`] in the terms of the fence.
+async fn write_failure(
+    state: &AppState,
+    execution_id: i64,
+    catalog_id: i64,
+    trigger_event_id: i64,
+    error: &str,
+) -> AppResult<((), drive_fence::Written)> {
+    let ended =
+        emit_playbook_failed(state, execution_id, catalog_id, trigger_event_id, error).await?;
+    let written = drive_fence::Written {
+        ended,
+        ..Default::default()
+    };
+    Ok(((), written))
 }
 
 /// Apply an [`OrchestrationResult`](noetl_orchestrate_core::orchestrator::OrchestrationResult)
@@ -4882,43 +5047,6 @@ fn orchestrate_dispatch_id(execution_id: i64, command_id: &str) -> Option<i64> {
     let is_own = owner.parse() == Ok(execution_id)
         && step == noetl_orchestrate_core::state::WorkflowState::ORCHESTRATE_META_STEP;
     id.parse().ok().filter(|_| is_own)
-}
-
-/// What the database says about a drive this slot knows nothing of.
-struct WrittenSince {
-    /// Another drive was dispatched or applied after it.
-    superseded: bool,
-    /// Control-flow facts on record.
-    facts: u64,
-}
-
-/// Everything a drive writes has a higher id than its dispatch. The command
-/// table is written at once, also where events reach their table through the
-/// stream; it holds later drives and the commands they issued. The event table
-/// adds what has no command: routing decisions and the end of the playbook.
-const WRITTEN_SINCE_SQL: &str = r#"
-    SELECT EXISTS (SELECT 1 FROM noetl.command WHERE execution_id = $1 AND event_id > $2)
-        OR EXISTS (SELECT 1 FROM noetl.event WHERE execution_id = $1 AND event_id > $2
-            AND (meta->>'emitted_by' = 'orchestrator'
-                OR event_type IN ('command.issued', 'playbook.completed', 'playbook.failed',
-                    'playbook.cancelled', 'playbook_cancelled'))),
-      (SELECT COALESCE(MAX((meta->'flow'->>'seq')::BIGINT), 0) FROM noetl.event
-        WHERE execution_id = $1 AND meta->>'emitted_by' = 'orchestrator')"#;
-
-async fn written_since(
-    pool: &crate::db::DbPool,
-    execution_id: i64,
-    dispatch_id: i64,
-) -> AppResult<WrittenSince> {
-    let (superseded, facts): (bool, i64) = sqlx::query_as(WRITTEN_SINCE_SQL)
-        .bind(execution_id)
-        .bind(dispatch_id)
-        .fetch_one(pool)
-        .await?;
-    Ok(WrittenSince {
-        superseded,
-        facts: facts.max(0) as u64,
-    })
 }
 
 /// Does the result end a loop itself (drained cursor, empty list)? The next
@@ -5096,8 +5224,11 @@ fn decode_orchestrate_error(b64: Option<&str>) -> Option<String> {
 /// Apply the `OrchestrationResult` a worker computed for the worker-driven drive
 /// (noetl/ai-meta#108 slice 3): decode it from the `system/orchestrate`
 /// completion, then emit events + issue commands via `apply_orchestration_result`
-/// — the same emission the in-process drive uses. Always clears the per-execution
-/// in-flight guard so the next trigger can dispatch again.
+/// — the same emission the in-process drive uses.
+///
+/// Whether it may be applied is settled by [`drive_fence`], across all
+/// replicas. An answer that would write nothing is not put before it: it
+/// neither uses up its drive nor voids another one.
 pub(crate) async fn apply_worker_orchestration(
     state: &AppState,
     execution_id: i64,
@@ -5108,52 +5239,14 @@ pub(crate) async fn apply_worker_orchestration(
     let cache_slot = state.orch_cache.entry(execution_id);
     let mut cache = cache_slot.lock().await;
 
-    // Is this the result we wait for? Asked first, and whatever it contains: a
-    // late reply must neither be applied nor fail the execution nor release the
-    // guard of the drive that replaced it.
-    let verdict = cache.judge(reply);
-    let unknown = match verdict {
-        Fenced::Unknown(id) => Some(id),
-        _ => None,
-    };
-    let mut durable_facts = 0;
-    let is_stale = match unknown {
-        None => verdict == Fenced::Stale,
-        Some(id) => {
-            let pool = state.pools.pool_for(execution_id);
-            match written_since(pool, execution_id, id).await {
-                Ok(written) => {
-                    durable_facts = written.facts;
-                    written.superseded
-                }
-                Err(e) => {
-                    crate::metrics::record_orchestrate_drive("fence_check_failed");
-                    warn!(
-                        execution_id, %e,
-                        "worker-driven: cannot tell whether this drive is outdated; not applied, \
-                         reconcile will re-drive"
-                    );
-                    return Ok(0);
-                }
-            }
-        }
-    };
-    if is_stale {
-        crate::metrics::record_orchestrate_drive("superseded");
-        warn!(
-            execution_id,
-            ?reply,
-            "worker-driven: result of a drive that was answered or replaced already; dropped"
-        );
-        return Ok(0);
-    }
-    let input = cache.close_ticket(unknown);
-    cache.applied.facts = cache.applied.facts.max(durable_facts);
-
-    // Clear the in-flight guard next (the drive completed, success or not) so a
+    // The drive is over, success or not. Clear its in-flight guard first, so a
     // decode failure doesn't wedge the execution — the reconcile can re-drive.
-    cache.orchestrate_in_flight = false;
-    cache.orchestrate_in_flight_since = None;
+    // A late answer leaves the guard of the drive that is out now alone.
+    let is_awaited = cache.drive_over(reply.id());
+    let origin = match reply {
+        DriveReply::Command(id) => drive_fence::Origin::Command(id),
+        DriveReply::Local { begun, .. } => drive_fence::Origin::Begun(begun),
+    };
 
     // Stateless off-server retry (RFC #115 Phase 4 remainder): a stateless drive
     // whose WAL chain was still incomplete after the worker's bounded retry
@@ -5259,6 +5352,16 @@ pub(crate) async fn apply_worker_orchestration(
         // (the `evaluate_state` Err arm in `trigger_orchestrator_inner`); the
         // off-server drive must do the same so a malformed playbook fails loudly.
         if let Some(err_msg) = decode_orchestrate_error(find_output_b64(payload)) {
+            if is_worth_waiting(&mut cache, &err_msg) {
+                crate::metrics::record_orchestrate_drive("drive_waits");
+                warn!(
+                    execution_id,
+                    error = %err_msg,
+                    "worker-driven: drive lacks something that may still arrive; \
+                     reconcile will re-drive"
+                );
+                return Ok(0);
+            }
             // catalog_id for the terminal event: prefer the warm execute-time
             // descriptor (off-server apply path), else 0 — `emit_playbook_failed`
             // then resolves the real id, or refuses to emit if it cannot.
@@ -5267,8 +5370,13 @@ pub(crate) async fn apply_worker_orchestration(
                 .get(execution_id)
                 .await
                 .map(|d| d.catalog_id)
-                .filter(|c| *c != 0)
-                .unwrap_or(0);
+                .filter(|c| *c != 0);
+            let catalog_id = match catalog_id {
+                Some(id) => id,
+                None => get_catalog_id(state, execution_id, "playbook_failed")
+                    .await?
+                    .unwrap_or(0),
+            };
             let msg = format!("Orchestrator drive failed (off-server): {err_msg}");
             warn!(
                 execution_id,
@@ -5277,7 +5385,29 @@ pub(crate) async fn apply_worker_orchestration(
                  terminating execution as FAILED"
             );
             crate::metrics::record_orchestrate_drive("drive_error");
-            emit_playbook_failed(state, execution_id, catalog_id, trigger_event_id, &msg).await?;
+            let pool = state.pools.pool_for(execution_id);
+            if has_ended(pool, execution_id).await? {
+                drop(cache);
+                evict_execution(state, execution_id).await;
+                return Ok(0);
+            }
+            if catalog_id == 0 {
+                // Nothing can be written for it; this says so.
+                emit_playbook_failed(state, execution_id, 0, trigger_event_id, &msg).await?;
+                return Ok(0);
+            }
+            let fence = drive_fence::PgLedgers { pool, catalog_id };
+            let claim = drive_fence::Claim {
+                id: state.snowflake.generate()?,
+                origin,
+                input: None,
+                first_seq: None,
+            };
+            let failure = write_failure(state, execution_id, catalog_id, trigger_event_id, &msg);
+            let outcome = drive_fence::apply_once(&fence, execution_id, claim, failure).await?;
+            if !matches!(outcome, drive_fence::Outcome::Done(..)) {
+                refused(state, cache, execution_id, is_awaited, outcome).await;
+            }
             return Ok(0);
         }
         warn!(
@@ -5297,6 +5427,7 @@ pub(crate) async fn apply_worker_orchestration(
         });
         return Ok(0);
     };
+    cache.flow_fault_since = None;
 
     if is_stale_drive(cache.applied.facts, &result) {
         crate::metrics::record_orchestrate_drive("stale");
@@ -5430,16 +5561,57 @@ pub(crate) async fn apply_worker_orchestration(
     // Phase F R4-3: noetl.catalog is a cluster-wide table.
     let playbook = load_playbook_for_drive(state, catalog_id).await?;
 
-    let commands_generated = apply_orchestration_result(
-        state,
-        execution_id,
-        catalog_id,
-        trigger_event_id,
-        &result,
-        &playbook,
-        &routing,
-    )
-    .await?;
+    // Cancelled or finished while the drive was out: nothing more is written.
+    let is_over = state
+        .exec_descriptors
+        .get(execution_id)
+        .await
+        .is_some_and(|d| d.terminal)
+        || cache
+            .state
+            .as_ref()
+            .is_some_and(|ws| ws.state.is_terminal());
+    if is_over {
+        crate::metrics::record_orchestrate_drive("superseded");
+        drop(cache);
+        evict_execution(state, execution_id).await;
+        return Ok(0);
+    }
+
+    let mut commands_generated = 0;
+    if has_effects(&result) {
+        let fence = drive_fence::PgLedgers {
+            pool: state.pools.pool_for(execution_id),
+            catalog_id,
+        };
+        let claim = drive_fence::Claim {
+            id: state.snowflake.generate()?,
+            origin,
+            input: result.input,
+            first_seq: stamped_range(&result).map(|(first, _)| first),
+        };
+        let write = write_result(
+            state,
+            execution_id,
+            catalog_id,
+            trigger_event_id,
+            &result,
+            &playbook,
+            &routing,
+        );
+        match drive_fence::apply_once(&fence, execution_id, claim, write).await? {
+            drive_fence::Outcome::Done(commands, on_record) => {
+                cache.applied = on_record;
+                commands_generated = commands;
+            }
+            outcome => {
+                refused(state, cache, execution_id, is_awaited, outcome).await;
+                return Ok(0);
+            }
+        }
+    } else if !is_awaited {
+        return Ok(0);
+    }
     crate::metrics::record_orchestrate_drive("applied");
 
     // Evict on a terminal outcome.  `should_complete` covers the normal
@@ -5450,17 +5622,16 @@ pub(crate) async fn apply_worker_orchestration(
     // no-op with `state: Cancelled`) so the slot is freed and not re-driven.
     if result.should_complete || result.state.is_terminal() {
         drop(cache);
-        state.orch_cache.evict(execution_id);
-        state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
-        state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
-        state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
-                                                          // Terminal: nothing left to re-drive, and the slot is gone.  Any pending
-                                                          // flag dies with it.
+        // Terminal: nothing left to re-drive.  Any pending flag dies with the
+        // slot.
+        evict_execution(state, execution_id).await;
         return Ok(commands_generated);
     }
 
-    let last_seq = stamped_range(&result).map(|(_, last)| last);
-    cache.note_applied(input, last_seq, commands_generated);
+    // This answer came late, and a newer drive is out. It was dispatched
+    // before this one was accepted, so its result is void already: drive again
+    // now instead of when it reports.
+    let is_replaced = !is_awaited && cache.stop_waiting();
 
     // noetl/ai-meta#155 — a trigger was dropped while this drive held the
     // in-flight guard.  The guard is now clear and this drive's result has been
@@ -5481,13 +5652,49 @@ pub(crate) async fn apply_worker_orchestration(
             "stateless drive: re-driving on in-flight clear (dropped trigger)"
         );
     }
-    // One re-drive covers both reasons. Not recursive:
+    // One re-drive covers all reasons. Not recursive:
     // `trigger_orchestrator_inner` dispatches a command and returns; it never
     // calls back into this function.
-    if owed || ends_a_loop(&result) {
+    if owed || is_replaced || ends_a_loop(&result) {
         spawn_redrive(state, execution_id);
     }
     Ok(commands_generated)
+}
+
+/// The fence refused the result of a worker.
+async fn refused<T>(
+    state: &AppState,
+    mut cache: tokio::sync::MutexGuard<'_, crate::state::ExecOrchState>,
+    execution_id: i64,
+    is_awaited: bool,
+    outcome: drive_fence::Outcome<T>,
+) {
+    match outcome {
+        drive_fence::Outcome::Done(..) => {}
+        // The poller comes back; by then the missing rows may have landed.
+        drive_fence::Outcome::Behind(on_record) => {
+            note_behind(&mut cache, execution_id, on_record);
+        }
+        drive_fence::Outcome::Void => {
+            crate::metrics::record_orchestrate_drive("superseded");
+            warn!(
+                execution_id,
+                "worker-driven: another result was accepted since this drive was dispatched; \
+                 dropped"
+            );
+            // The one that was accepted may not have seen what this drive was
+            // dispatched for. If this is an old answer, somebody else knows.
+            if is_awaited {
+                cache.orchestrate_retrigger_pending = false;
+                spawn_redrive(state, execution_id);
+            }
+        }
+        drive_fence::Outcome::Ended => {
+            crate::metrics::record_orchestrate_drive("superseded");
+            drop(cache);
+            evict_execution(state, execution_id).await;
+        }
+    }
 }
 
 /// Claim the owed re-drive, if one is owed and the feature is on.
@@ -5543,13 +5750,15 @@ fn terminal_catalog_id(passed: i64, resolved: Option<i64>) -> Option<i64> {
 /// maps `playbook.failed` -> FAILED, so writing this event resolves the
 /// run and surfaces `error` to API readers.  Parented on the trigger
 /// event so the causal chain stays intact.
+///
+/// Returns whether the event was written.
 async fn emit_playbook_failed(
     state: &AppState,
     execution_id: i64,
     catalog_id: i64,
     trigger_event_id: i64,
     error: &str,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     // `noetl.event.catalog_id` is `NOT NULL REFERENCES noetl.catalog(catalog_id)`
     // and there is no `catalog_id = 0` row, so a zero here writes an event that
     // can NEVER be inserted.  Under the publish-only gate that event still
@@ -5587,7 +5796,7 @@ async fn emit_playbook_failed(
                  event_catalog_id_fkey — such an event is un-insertable and parks the \
                  materializer's ordered drain for the whole cluster."
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     let event_id = state.snowflake.generate()?;
@@ -5614,7 +5823,7 @@ async fn emit_playbook_failed(
         terminal_event = "playbook.failed",
         "Orchestrator evaluate error → execution terminated as FAILED"
     );
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -8208,9 +8417,13 @@ mod engine_event_meta_tests {
     //! both write modes, and nobody else may write them.
     use super::{
         decode_orchestration_result, ends_a_loop, engine_event_row, fold_after_snapshot,
-        is_stale_drive, orchestrate_dispatch_id, stamped_range, WRITTEN_SINCE_SQL,
+        has_effects, is_stale_drive, is_worth_waiting, orchestrate_dispatch_id, resolve_found,
+        stamped_range, FLOW_FAULT_GRACE,
     };
-    use crate::state::{DriveReply, ExecOrchState, Fenced};
+    use crate::services::drive_fence::{
+        apply_once, Claim, MemoryLedgers, Origin, Outcome, Written,
+    };
+    use crate::state::ExecOrchState;
     use noetl_orchestrate_core::event::Event;
     use noetl_orchestrate_core::orchestrator::{OrchestrationResult, WorkflowOrchestrator};
     use noetl_orchestrate_core::state::WorkflowState;
@@ -8349,7 +8562,7 @@ workflow:
         assert!(is_stale_drive(last, &result));
 
         // A result without decisions only issues commands. This check cannot
-        // tell; the dispatch fence does (`ExecOrchState::judge`).
+        // tell; the fence can (`drive_fence`).
         let mut unstamped = result;
         unstamped.events_to_emit.clear();
         assert!(!is_stale_drive(last, &unstamped));
@@ -8390,92 +8603,215 @@ workflow:
         (result, cache, log)
     }
 
-    /// What `apply_worker_orchestration` does with a reply, without the I/O.
-    /// Returns the commands it issues.
-    fn answer(cache: &mut ExecOrchState, id: i64, result: &OrchestrationResult) -> usize {
-        if cache.judge(DriveReply::Command(Some(id))) != Fenced::Current {
+    /// What `apply_worker_orchestration` does with a reply, without writing
+    /// anything. Returns the commands it would issue.
+    async fn answer(
+        cache: &mut ExecOrchState,
+        ledgers: &MemoryLedgers,
+        id: i64,
+        result: &OrchestrationResult,
+    ) -> usize {
+        cache.drive_over(id);
+        if is_stale_drive(cache.applied.facts, result) || !has_effects(result) {
             return 0;
         }
-        let input = cache.close_ticket(None);
-        if is_stale_drive(cache.applied.facts, result) {
-            return 0;
+        static ATTEMPTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        let range = stamped_range(result);
+        let claim = Claim {
+            id: ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            origin: Origin::Command(id),
+            input: result.input,
+            first_seq: range.map(|(first, _)| first),
+        };
+        let written = Written {
+            last_seq: range.map(|(_, last)| last),
+            commands: result.commands.len() as i32,
+            ended: result.should_complete,
+        };
+        let write = async {
+            tokio::task::yield_now().await;
+            Ok(((), written))
+        };
+        match apply_once(ledgers, 7, claim, write).await.unwrap() {
+            Outcome::Done((), on_record) => {
+                cache.applied = on_record;
+                result.commands.len()
+            }
+            Outcome::Behind(on_record) => {
+                cache.applied = cache.applied.merge(on_record);
+                0
+            }
+            Outcome::Void | Outcome::Ended => 0,
         }
-        let last = stamped_range(result).map(|(_, last)| last);
-        cache.note_applied(input, last, result.commands.len() as i32);
-        result.commands.len()
+    }
+
+    fn send(cache: &mut ExecOrchState, ledgers: &MemoryLedgers, id: i64) {
+        ledgers.dispatch(id);
+        cache.await_drive(id);
     }
 
     /// The guard of drive 100 expired and drive 200 replaced it. Both computed
     /// the same continuation; it is issued once, whoever reports first and
-    /// however often.
-    #[test]
-    fn overlapping_replies_with_only_commands_are_applied_once() {
-        for order in [[100, 200, 200], [200, 100, 200], [200, 200, 100]] {
+    /// however often, and the first answer is as good as any.
+    #[tokio::test]
+    async fn overlapping_replies_with_only_commands_are_applied_once() {
+        for order in [
+            [100, 200, 200],
+            [200, 100, 200],
+            [200, 200, 100],
+            [100, 100, 200],
+        ] {
             let (result, mut cache, _) = continuation();
             assert!(!is_stale_drive(u64::MAX, &result), "nothing to compare");
-            cache.issue_ticket(100, None);
-            cache.issue_ticket(200, None);
-            let issued = order.map(|id| answer(&mut cache, id, &result));
-            assert_eq!(issued.iter().sum::<usize>(), 1, "{order:?}");
+            let ledgers = MemoryLedgers::default();
+            send(&mut cache, &ledgers, 100);
+            send(&mut cache, &ledgers, 200);
+            let mut issued = vec![];
+            for id in order {
+                issued.push(answer(&mut cache, &ledgers, id, &result).await);
+            }
+            assert_eq!(issued, [1, 0, 0], "{order:?}");
         }
     }
 
-    /// A guard that expired without a replacement costs nothing.
-    #[test]
-    fn a_late_reply_nobody_replaced_is_applied() {
+    /// Two replicas, each with its own slot, and nothing in common but the
+    /// database. They get the two replies at the same moment.
+    #[tokio::test]
+    async fn two_replicas_issue_a_continuation_once() {
+        for (ours, theirs) in [(100, 200), (200, 100), (100, 100), (200, 200)] {
+            for knows_its_input in [true, false] {
+                let (mut result, mut a, mut log) = continuation();
+                let (_, mut b, _) = continuation();
+                if !knows_its_input {
+                    result.input = None; // the plug-in of an older release
+                }
+                let ledgers = MemoryLedgers::default();
+                send(&mut a, &ledgers, 100);
+                send(&mut b, &ledgers, 200);
+                let issued = tokio::join!(
+                    answer(&mut a, &ledgers, ours, &result),
+                    answer(&mut b, &ledgers, theirs, &result),
+                );
+                assert_eq!(issued.0 + issued.1, 1, "{ours} {theirs}");
+
+                // One replica goes on and applies a replacement; the old reply
+                // is delivered to the other one, and to one that just started.
+                let second =
+                    json!({"command_id": "c2", "iteration_index": 1, "iteration_total": 2});
+                log.push(event(
+                    5,
+                    "command.issued",
+                    Some("start"),
+                    json!({}),
+                    second.clone(),
+                ));
+                log.push(event(
+                    6,
+                    "command.completed",
+                    Some("start"),
+                    json!({}),
+                    second,
+                ));
+                let playbook = serde_yaml::from_str(SEQUENTIAL).unwrap();
+                let next = WorkflowOrchestrator::new()
+                    .evaluate(&log, &playbook, Some("command.completed"))
+                    .unwrap();
+                assert!(has_effects(&next));
+                send(&mut a, &ledgers, 300);
+                answer(&mut a, &ledgers, 300, &next).await;
+                let mut cold = ExecOrchState::default();
+                for id in [100, 200] {
+                    assert_eq!(answer(&mut b, &ledgers, id, &result).await, 0);
+                    assert_eq!(answer(&mut cold, &ledgers, id, &result).await, 0);
+                }
+            }
+        }
+    }
+
+    /// Every drive takes longer than the guard. The one that is late is still
+    /// the one that counts.
+    #[tokio::test]
+    async fn a_drive_slower_than_its_guard_is_applied() {
         let (result, mut cache, _) = continuation();
-        cache.issue_ticket(100, None);
-        cache.orchestrate_in_flight = true;
+        let ledgers = MemoryLedgers::default();
+        send(&mut cache, &ledgers, 100);
+        ledgers.pass(41);
         super::expire_in_flight_guard(&mut cache, 7);
-        assert_eq!(answer(&mut cache, 100, &result), 1);
-        assert_eq!(answer(&mut cache, 100, &result), 0, "redelivered");
+        send(&mut cache, &ledgers, 200);
+        ledgers.pass(20);
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 1);
+        // The guard is that of drive 200, which is void now.
+        assert!(cache.orchestrate_in_flight);
+        assert!(cache.stop_waiting());
+        assert_eq!(answer(&mut cache, &ledgers, 200, &result).await, 0);
+
+        // Without a replacement, too.
+        let (result, mut cache, _) = continuation();
+        let ledgers = MemoryLedgers::default();
+        send(&mut cache, &ledgers, 100);
+        super::expire_in_flight_guard(&mut cache, 7);
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 1);
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 0);
     }
 
-    /// Only worker rows came in between, so the sequence numbers still fit.
-    /// The drive that saw those rows is the one that counts.
+    /// An old answer says nothing about the drive that is out.
     #[test]
-    fn a_reply_superseded_by_worker_rows_is_dropped() {
-        let old = drive(&started());
+    fn a_late_reply_leaves_the_guard_of_the_next_drive() {
         let mut cache = ExecOrchState::default();
-        cache.issue_ticket(100, None);
-        cache.issue_ticket(200, None);
-        assert!(!is_stale_drive(cache.applied.facts, &old));
-        assert_eq!(cache.judge(DriveReply::Command(Some(100))), Fenced::Stale);
-        assert_eq!(cache.judge(DriveReply::Command(Some(200))), Fenced::Current);
+        cache.await_drive(100);
+        cache.await_drive(200);
+        assert!(!cache.drive_over(100));
+        assert!(cache.orchestrate_in_flight);
+        assert!(cache.drive_over(200));
+        assert!(!cache.orchestrate_in_flight && !cache.stop_waiting());
     }
 
-    /// After a restart the slot is empty, and only the database can tell.
+    /// The worker builds the state itself and may find a row missing. That is
+    /// no reason to end the execution, for as long as it can still arrive.
     #[test]
-    fn a_cold_slot_asks_the_database_once() {
-        let mut cold = ExecOrchState::default();
-        let late = DriveReply::Command(Some(100));
-        assert_eq!(cold.judge(late), Fenced::Unknown(100));
-        cold.close_ticket(Some(100));
-        assert_eq!(cold.judge(late), Fenced::Stale, "redelivered");
-
-        // The restarted server has dispatched already.
-        let mut driving = ExecOrchState::default();
-        driving.issue_ticket(200, None);
-        assert_eq!(driving.judge(late), Fenced::Stale);
-        // Another replica dispatched later: that drive replaces ours.
-        let theirs = DriveReply::Command(Some(300));
-        assert_eq!(driving.judge(theirs), Fenced::Unknown(300));
-        driving.close_ticket(Some(300));
-        assert_eq!(driving.judge(DriveReply::Command(Some(200))), Fenced::Stale);
-        // A result that does not say where it comes from cannot be fenced.
-        assert_eq!(driving.judge(DriveReply::Command(None)), Fenced::Stale);
-    }
-
-    #[test]
-    fn local_and_dispatched_drives_fence_each_other() {
+    fn a_drive_that_lacks_a_row_is_repeated_before_it_is_an_error() {
+        let mut log = started();
+        log.remove(1); // the issue
+        let playbook = serde_yaml::from_str(PLAYBOOK).unwrap();
+        let lacking = WorkflowOrchestrator::new()
+            .evaluate(&log, &playbook, Some("command.completed"))
+            .unwrap_err()
+            .to_string();
         let mut cache = ExecOrchState::default();
-        assert_eq!(cache.judge(DriveReply::Local(5)), Fenced::Stale);
-        cache.issue_ticket(100, Some(5));
-        assert_eq!(cache.judge(DriveReply::Local(5)), Fenced::Current);
-        assert_eq!(cache.judge(DriveReply::Local(6)), Fenced::Stale);
-        assert_eq!(cache.judge(DriveReply::Command(Some(100))), Fenced::Stale);
-        cache.issue_ticket(200, None);
-        assert_eq!(cache.judge(DriveReply::Local(5)), Fenced::Stale);
+        assert!(is_worth_waiting(&mut cache, &lacking), "{lacking}");
+        assert!(is_worth_waiting(&mut cache, &lacking));
+        cache.flow_fault_since = std::time::Instant::now().checked_sub(FLOW_FAULT_GRACE);
+        assert!(!is_worth_waiting(&mut cache, &lacking), "not for ever");
+
+        let mut cache = ExecOrchState::default();
+        assert!(!is_worth_waiting(
+            &mut cache,
+            "Validation error: no step 'x'"
+        ));
+        assert!(cache.flow_fault_since.is_none());
+    }
+
+    /// What a stored claim turns out to hold.
+    #[test]
+    fn a_claim_that_was_read_is_resolved() {
+        use noetl_orchestrate_core::state::CursorFrame;
+        let unread = CursorFrame {
+            claim_ref: Some("noetl://rows".into()),
+            ..Default::default()
+        };
+        assert!(unread.is_unresolved());
+        for (data, rows) in [
+            (json!({"rows": [{"id": 1}]}), 1),
+            (json!({"rows": []}), 0),
+            (json!({"status": "ok"}), 0),
+        ] {
+            let mut frame = unread.clone();
+            resolve_found(&mut frame, "noetl://rows", &data);
+            assert!(!frame.is_unresolved(), "{data}");
+            assert_eq!(frame.claim_rows.len(), rows);
+            assert_eq!(frame.claim_empty, rows == 0);
+            assert_eq!(frame.claim_ref.is_some(), rows == 0, "named by the exit");
+        }
     }
 
     #[test]
@@ -8495,12 +8831,13 @@ workflow:
 
     /// The table lags behind the stream: no drive until the command this
     /// server issued shows up, or it would be issued again.
-    #[test]
-    fn a_state_without_our_own_rows_is_not_driven() {
+    #[tokio::test]
+    async fn a_state_without_our_own_rows_is_not_driven() {
         let (result, mut cache, mut log) = continuation();
-        cache.issue_ticket(100, None);
+        let ledgers = MemoryLedgers::default();
+        send(&mut cache, &ledgers, 100);
         assert!(!cache.is_behind());
-        assert_eq!(answer(&mut cache, 100, &result), 1);
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 1);
         assert!(cache.is_behind());
 
         // An unrelated row does not help, the issue does.
@@ -8526,8 +8863,9 @@ workflow:
 
     /// The two counts in `Progress` match what a drive writes, exactly: one
     /// too many would stop the execution for good.
-    #[test]
-    fn progress_counts_what_a_drive_writes() {
+    #[tokio::test]
+    async fn progress_counts_what_a_drive_writes() {
+        let ledgers = MemoryLedgers::default();
         let playbook = serde_yaml::from_str(PLAYBOOK).unwrap();
         let mut log = started();
         let mut cache = ExecOrchState::default();
@@ -8539,8 +8877,10 @@ workflow:
             let result = WorkflowOrchestrator::new()
                 .evaluate(&log, &playbook, Some("command.completed"))
                 .unwrap();
-            let last = stamped_range(&result).map(|(_, last)| last);
-            cache.note_applied(input, last, result.commands.len() as i32);
+            assert_eq!(result.input, Some(input));
+            send(&mut cache, &ledgers, round);
+            let issued = answer(&mut cache, &ledgers, round, &result).await;
+            assert_eq!(issued, result.commands.len());
             if result.should_complete {
                 return;
             }
@@ -8569,43 +8909,39 @@ workflow:
         panic!("the playbook did not end");
     }
 
-    /// The fence comes before anything a reply can cause, and both ways in
-    /// say which drive they answer.
+    /// CI has no database: read from source that nothing is written but
+    /// through the fence, and that every dispatch raises the guard.
     #[test]
-    fn every_reply_is_fenced_first() {
+    fn every_result_passes_the_fence() {
         let src = include_str!("events.rs");
-        let apply = code(src, "async fn apply_worker_orchestration(", "\n}\n");
-        let fence = apply.find("cache.judge(reply)").expect("the fence");
-        let dropped = apply.find("if is_stale {").expect("stale replies end here");
-        assert!(fence < dropped);
-        for effect in [
-            "cache.orchestrate_in_flight = false",
-            "__offserver_retry__",
-            "decode_orchestration_result(",
-            "emit_playbook_failed(",
-            "apply_orchestration_result(",
-        ] {
-            assert!(dropped < apply.find(effect).expect(effect), "{effect}");
-        }
-        assert!(apply.find("written_since(").unwrap() < dropped);
-        for table in ["noetl.command", "noetl.event"] {
-            assert!(WRITTEN_SINCE_SQL.contains(table));
-        }
+        // Up to the tests that follow the last of the functions below.
+        let last = src.find("\nasync fn emit_playbook_failed(").unwrap();
+        let end = last + src[last..].find("\n#[cfg(test)]").unwrap();
+        let production = code(&format!("{}\n<end>", &src[..end]), "", "\n<end>");
+        let calls = |name: &str| production.matches(&format!("{name}(")).count();
+        // The definition and the one use, in `write_result`.
+        assert_eq!(calls("apply_orchestration_result"), 2);
+        // The same, and the refusal when the catalog is unknown.
+        assert_eq!(calls("emit_playbook_failed"), 3);
+        // The definition; each call is handed to `apply_once`.
+        assert_eq!(calls("write_result"), 3);
+        assert_eq!(calls("write_failure"), 3);
+        assert_eq!(calls("drive_fence::apply_once"), 4);
 
+        let apply = code(src, "async fn apply_worker_orchestration(", "\n}\n");
+        assert!(apply.contains("DriveReply::Command(id) => drive_fence::Origin::Command(id)"));
+        assert!(apply.contains("drive_fence::Origin::Begun(begun)"));
+        assert!(apply.contains("input: result.input"));
         let ingest = code(src, "\nasync fn after_event_persisted(", "\n}\n");
         assert!(ingest.contains("DriveReply::Command(dispatched)"));
-        let local = code(include_str!("advance.rs"), "\nasync fn apply(", "\n}\n");
-        assert!(local.contains("DriveReply::Local(trigger_event_id)"));
 
         let trigger = code(src, "async fn trigger_orchestrator_inner(", "\n}\n");
         let behind = trigger.rfind("cache.is_behind()").unwrap();
         assert!(behind < trigger.find("dispatch_orchestrate_command(").unwrap());
         assert!(behind < trigger.find("evaluate_state(").unwrap());
-        // Each dispatch issues a ticket.
-        let production = &src[..src.find("mod engine_event_meta_tests").unwrap()];
         let dispatches = production.matches("let dispatch_id = crate::handlers::execute::");
-        let tickets = production.matches("cache.issue_ticket(dispatch_id, None)");
-        assert_eq!((dispatches.count(), tickets.count()), (2, 2));
+        let awaited = production.matches("cache.await_drive(dispatch_id)");
+        assert_eq!((dispatches.count(), awaited.count()), (2, 2));
     }
 
     #[test]

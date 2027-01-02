@@ -17,6 +17,7 @@ use noetl_orchestrate_core::{
 use serde_json::{json, Value};
 
 const RUNS: usize = 50;
+const PATH: &str = "tests/skip_join";
 const SKIP: &str = "    when: \"{{ false }}\"\n";
 
 /// An issued command: step, command id, `command.issued` meta.
@@ -40,7 +41,7 @@ impl Sim {
     /// `step.enter`, only a command.
     fn new(workflow: &str) -> Self {
         let yaml = format!(
-            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{name: t, path: t}}\nworkflow:\n{workflow}"
+            "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{name: t, path: {PATH}}}\nworkflow:\n{workflow}"
         );
         let mut sim = Sim {
             playbook: serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{e}\n{yaml}")),
@@ -51,7 +52,8 @@ impl Sim {
             terminal: false,
             cached: None,
         };
-        sim.push("playbook_started", None, Value::Null, Value::Null);
+        // The server names the row after the playbook's path.
+        sim.push("playbook_started", Some(PATH), Value::Null, Value::Null);
         sim.issue("start", Value::Null);
         sim
     }
@@ -2968,4 +2970,577 @@ fn a_failure_between_a_completion_and_its_decision_keeps_its_reason() {
         format!("{status:?}").contains("Failed steps: a"),
         "{status:?}"
     );
+}
+
+// ---- review round 2 ----
+
+use noetl_orchestrate_core::state::{may_pass, StepState};
+
+/// A copy of `sim` with another log.
+fn with_events(sim: &Sim, events: Vec<Event>) -> Sim {
+    Sim {
+        playbook: sim.playbook.clone(),
+        events,
+        running: vec![],
+        log: vec![],
+        contexts: vec![],
+        terminal: false,
+        cached: None,
+    }
+}
+
+/// Fold row by row, with a JSON round trip after the first `cut` rows.
+fn fold_from_snapshot(events: &[Event], cut: usize) -> WorkflowState {
+    let mut state = WorkflowState::new(1, 1);
+    events[..cut].iter().for_each(|e| state.apply_event(e));
+    let wire = serde_json::to_string(&state).unwrap();
+    let mut state: WorkflowState = serde_json::from_str(&wire).unwrap();
+    events[cut..].iter().for_each(|e| state.apply_event(e));
+    state
+}
+
+fn commands_of(sim: &Sim, state: &mut WorkflowState) -> Vec<String> {
+    let trigger = Some("command.completed");
+    let pass = WorkflowOrchestrator::new().evaluate_state(state, None, &sim.playbook, trigger);
+    let commands = pass.unwrap().commands;
+    commands.into_iter().map(|c| c.step_name).collect()
+}
+
+/// The end of an execution stands, however often and in whatever way the log is
+/// folded, although the rows about the execution name something like a step.
+#[test]
+fn a_terminated_log_stays_terminated_when_it_is_folded_again() {
+    for (kind, of_row) in [
+        ("playbook_cancelled", PATH),
+        ("playbook.cancelled", PATH),
+        ("playbook.failed", "playbook"),
+        ("playbook_failed", "playbook"),
+        ("playbook.completed", "playbook"),
+        ("playbook_completed", "playbook"),
+    ] {
+        let mut sim = Sim::new(&chain());
+        sim.done("start");
+        assert_eq!(sim.events[0].node_name.as_deref(), Some(PATH));
+        sim.push(kind, Some(of_row), Value::Null, Value::Null);
+        let ended = sim.state().state;
+        assert!(ended.is_terminal(), "{kind}");
+        sim.settle("a", "command.completed");
+
+        let whole = canonical_state_digest(&sim.state());
+        for cut in 0..=sim.events.len() {
+            let state = fold_from_snapshot(&sim.events, cut);
+            assert_eq!(state.state, ended, "{kind} {cut}");
+            assert_eq!(canonical_state_digest(&state), whole, "{kind} {cut}");
+        }
+        assert_eq!(sim.state().state, ended, "{kind}");
+        assert_eq!(sim.state().flow_fault(), None, "{kind}");
+        let pass = sim.evaluate(Some("command.completed")).unwrap();
+        assert!(pass.commands.is_empty() && pass.events_to_emit.is_empty());
+
+        // The start sorts last: another machine's clock.
+        let mut late = sim.events.clone();
+        late.rotate_left(1);
+        assert_eq!(with_events(&sim, late).state().state, ended, "{kind}");
+    }
+}
+
+/// `x` is in the loop of `h` but was reached beside it, and `p` is the normal
+/// way back. Both lead to the second run of `h`.
+fn side_branch_and_return(x: &str) -> String {
+    let arcs = "{step: p, when: \"{{ n | int < 2 }}\"}, \
+                {step: x, when: \"{{ false }}\"}, {step: z}";
+    step("start", &to(&["h", "b"]))
+        + &*step("h", &counting(&router("exclusive", arcs)))
+        + &*step("b", &to(&["x"]))
+        + x
+        + &*step("p", &to(&["h"]))
+        + &*step("z", "")
+}
+
+#[test]
+fn a_side_branch_and_a_return_start_the_next_turn_together() {
+    let plain = step("x", &to(&["h"]));
+    let through_a_skip = step("x", &to(&["s"])) + &*skipped("s", &to(&["h"]));
+    for (x, hops) in [(plain, 1), (through_a_skip, 2)] {
+        let wf = side_branch_and_return(&x);
+        let orders = [
+            ["start", "h", "b", "p", "x", "h"],
+            ["start", "h", "b", "x", "p", "h"],
+            ["start", "h", "p", "b", "x", "h"],
+            ["start", "b", "h", "p", "x", "h"],
+            ["start", "b", "h", "x", "p", "h"],
+        ];
+        for order in orders {
+            for _ in 0..3 {
+                let sim = Sim::new(&wf).finish(&order);
+                assert_eq!(sim.count("run(h)"), 2, "{order:?}: {:?}", sim.log);
+                sim.ran_once_after("z", &["p", "x"]);
+                let again = sim.log.iter().rposition(|l| l == "run(h)").unwrap();
+                assert!(sim.at("done(p)") < again && sim.at("done(x)") < again);
+                let inputs = &sim.stamps("step.enter", Some("h"))[1]["op"]["data"]["inputs"];
+                assert_eq!(inputs.as_array().unwrap().len(), 2, "{order:?} {hops}");
+            }
+        }
+    }
+}
+
+/// A log that says `h` began again while `x` was still at work.
+#[test]
+fn a_recorded_turn_that_began_beside_a_live_side_branch_is_refused() {
+    let wf = side_branch_and_return(&step("x", &to(&["h"])));
+    let mut sim = Sim::new(&wf);
+    for name in ["start", "h", "b", "p"] {
+        sim.done(name);
+    }
+    assert!(sim.evaluate(None).is_ok());
+    let flow = sim.state().flow.unwrap();
+    let back = |f: &noetl_orchestrate_core::Fact| {
+        let routed = f.routed.as_ref().filter(|r| r.step == "p");
+        routed.map(|r| r.visit)
+    };
+    let p = flow.facts.iter().find_map(back).unwrap();
+    let enter = json!({"kind": "enter", "data": {"step": "h", "inputs": [[p, 0]]}});
+    let stamp = json!({"v": 1, "seq": flow.facts.len() + 1, "op": enter});
+    let meta = json!({"emitted_by": "orchestrator", "flow": stamp});
+    sim.push("step.enter", Some("h"), json!({"status": "ENTERED"}), meta);
+    let refused = sim.evaluate(None).unwrap_err();
+    assert!(refused.contains("another branch could still"), "{refused}");
+}
+
+/// The second run of `start` completes. Its worker's clock is far behind, and
+/// the row arrives before the issue of its command.
+#[test]
+fn a_new_command_of_start_is_not_taken_for_an_old_one() {
+    let wf = step("start", &to(&["a"])) + &*step("a", &to(&["start"]));
+    let mut sim = Sim::new(&wf);
+    sim.done("start");
+    sim.done("a");
+    sim.settle("start", "command.completed");
+    let mut outcome = sim.events.pop().unwrap();
+    outcome.event_id = 0;
+    let issue = sim.events.pop().unwrap();
+    assert_eq!(issue.event_type, "command.issued");
+
+    let wire = serde_json::to_string(&sim.state()).unwrap();
+    let mut restored: WorkflowState = serde_json::from_str(&wire).unwrap();
+    restored.apply_event(&outcome);
+    restored.apply_event(&outcome);
+    let gap = restored.flow_fault().expect("the issue is missing");
+    assert!(may_pass(&gap), "{gap}");
+    // A gap outlives another snapshot.
+    let wire = serde_json::to_string(&restored).unwrap();
+    let mut restored: WorkflowState = serde_json::from_str(&wire).unwrap();
+    assert_eq!(restored.flow_fault(), Some(gap));
+    restored.apply_event(&issue);
+    assert_eq!(restored.flow_fault(), None);
+
+    sim.events.insert(0, outcome);
+    sim.events.push(issue);
+    let mut whole = sim.state();
+    assert_eq!(whole.flow_fault(), None);
+    assert_eq!(
+        canonical_state_digest(&whole),
+        canonical_state_digest(&restored)
+    );
+    assert_eq!(commands_of(&sim, &mut whole), ["a"]);
+    assert_eq!(commands_of(&sim, &mut restored), ["a"]);
+}
+
+/// Nobody issued the command that is said to have completed `start`.
+#[test]
+fn a_correlated_outcome_of_start_needs_its_issue() {
+    // Before any decision, and with all of them on record.
+    for done in [1, 2] {
+        let mut sim = Sim::new(&chain());
+        for name in ["start", "a"].iter().take(done) {
+            sim.settle(name, "command.completed");
+            if *name == "start" && done == 2 {
+                sim.drive();
+            }
+        }
+        let issue = sim.events.remove(1);
+        assert_eq!(issue.event_type, "command.issued");
+        sim.is_refused("start completed without an issue");
+        for cut in 0..=sim.events.len() {
+            let mut state = fold_from_snapshot(&sim.events, cut);
+            assert!(may_pass(&state.flow_fault().unwrap()), "{cut}");
+            // The issue heals it.
+            state.apply_event(&issue);
+            assert_eq!(state.flow_fault(), None, "{done} {cut}");
+            let next = if done == 1 { "a" } else { "z" };
+            assert_eq!(commands_of(&sim, &mut state), [next], "{done} {cut}");
+        }
+    }
+
+    // One of two items.
+    let looped = "    loop: {in: \"[1, 2]\", iterator: n, spec: {mode: parallel}}\n";
+    let wf = step("start", &format!("{looped}{}", to(&["z"]))) + &*step("z", "");
+    let item = json!({"iteration_index": 0, "iteration_total": 2});
+    let mut sim = Sim::looping_start(&wf, json!({"iterations_expected": 2}), &[item]);
+    sim.settle("start", "command.completed");
+    let other = json!({"command_id": "nobody"});
+    sim.push("command.completed", Some("start"), json!({"ok": 1}), other);
+    sim.is_refused("an item that was never issued");
+    assert!(sim.cached.as_ref().unwrap().flow_fault().is_some());
+
+    // Rows that name no command are as good as ever.
+    let mut sim = Sim::new(&chain());
+    let uncorrelated = json!({"worker": 1});
+    sim.push("command.started", Some("start"), json!({}), Value::Null);
+    sim.push("command.completed", Some("start"), json!({}), uncorrelated);
+    sim.events.remove(1);
+    assert_eq!(sim.state().flow_fault(), None);
+    assert_eq!(commands_of(&sim, &mut sim.state()), ["a"]);
+
+    // Nor does it matter if only the issue does not.
+    let mut sim = Sim::new(&chain());
+    sim.settle("start", "command.completed");
+    sim.events[1].meta = None;
+    assert_eq!(sim.events[1].event_type, "command.issued");
+    let whole = canonical_state_digest(&sim.state());
+    sim.events.swap(1, 2);
+    for cut in 0..=sim.events.len() {
+        let mut state = fold_from_snapshot(&sim.events, cut);
+        assert_eq!(canonical_state_digest(&state), whole, "{cut}");
+        assert_eq!(commands_of(&sim, &mut state), ["a"], "{cut}");
+    }
+}
+
+/// A worker's row about `a` is stored before the decision that started `a`.
+/// That is a log still on its way, not one of an older server.
+#[test]
+fn a_worker_row_before_the_first_decision_waits_for_it() {
+    for kind in [
+        "step.enter",
+        "command.started",
+        "call.done",
+        "command.failed",
+        "command.completed",
+    ] {
+        let mut sim = Sim::new(&chain());
+        sim.done("start");
+        let meta = sim.running[0].2.clone();
+        sim.push(kind, Some("a"), json!({"ok": true}), meta);
+        let whole = canonical_state_digest(&sim.state());
+        let outcome = sim.events.pop().unwrap();
+        let first = sim
+            .events
+            .iter()
+            .position(|e| e.event_type == "ctx.updated");
+        let decided = sim.events.split_off(first.unwrap());
+
+        // The decisions land one after another.
+        sim.events.push(outcome);
+        let mut state = fold_from_snapshot(&sim.events, sim.events.len());
+        for row in &decided {
+            let cold = sim.state().flow_fault().expect(kind);
+            assert!(may_pass(&cold), "{kind}: {cold}");
+            let refused = sim.evaluate(Some("command.completed")).unwrap_err();
+            assert!(!refused.contains("older server"), "{kind}: {refused}");
+            assert!(may_pass(&refused), "{kind}: {refused}");
+            assert!(state.flow_fault().is_some(), "{kind}");
+            sim.events.push(row.clone());
+            state.apply_event(row);
+        }
+        assert_eq!(sim.state().flow_fault(), None, "{kind}");
+        assert_eq!(state.flow_fault(), None, "{kind}");
+        assert_eq!(canonical_state_digest(&sim.state()), whole, "{kind}");
+        assert_eq!(canonical_state_digest(&state), whole, "{kind}");
+    }
+
+    // An older server wrote the issue, but no decision.
+    let mut sim = Sim::new(&chain());
+    sim.settle("start", "command.completed");
+    sim.issue("a", Value::Null);
+    sim.settle("a", "command.completed");
+    assert_eq!(sim.state().flow_fault(), None);
+    let refused = sim.evaluate(None).unwrap_err();
+    assert!(refused.contains("older server"), "{refused}");
+}
+
+/// `start -> cur -> z`, and the claim of frame 0 is out.
+fn claiming() -> Sim {
+    let wf = step("start", &to(&["cur"]))
+        + &*step("cur", &format!("{CURSOR}{}", to(&["z"])))
+        + &*step("z", "");
+    let mut sim = Sim::new(&wf);
+    sim.done("start");
+    sim
+}
+
+fn claimed(rows: Value) -> Value {
+    json!({"context": {"data": {"rows": rows}}})
+}
+
+/// The exit was recorded when the claim had completed but not yet reported what
+/// it found. It found something.
+#[test]
+fn rows_that_arrive_after_the_exit_of_their_cursor_refuse_it() {
+    let stored = json!({"reference": {"ref": "noetl://rows"}});
+    for report in [claimed(json!([{"id": 1}])), stored] {
+        let mut sim = claiming();
+        let meta = sim.running[0].2.clone();
+        sim.settle("cur", "command.completed");
+        let pass = sim.evaluate(Some("command.completed")).unwrap();
+        assert_eq!(pass.events_to_emit[0].event_type, "step.exit");
+        sim.store(&pass.events_to_emit[0]);
+        assert_eq!(sim.state().flow_fault(), None, "as far as is known");
+        sim.push("call.done", Some("cur"), report, meta);
+
+        // In every place from the claim's completion on.
+        for earlier in 0..=2 {
+            let mut events = sim.events.clone();
+            let row = events.pop().unwrap();
+            events.insert(events.len() - earlier, row);
+            let moved = with_events(&sim, events);
+            moved.is_refused("an exit over a claim that found rows");
+            for cut in 0..=moved.events.len() {
+                let state = fold_from_snapshot(&moved.events, cut);
+                assert!(state.flow_fault().is_some(), "{earlier} {cut}");
+            }
+        }
+        // Also when the exit has been routed already.
+        let row = sim.events.pop().unwrap();
+        sim.cached = Some(sim.state());
+        sim.drive();
+        assert_eq!(sim.count("run(z)"), 1);
+        sim.events.push(row);
+        sim.is_refused("a routed exit over a claim that found rows");
+    }
+}
+
+/// An empty claim that says so settles the matter, before the exit or after it.
+#[test]
+fn an_empty_claim_confirms_the_exit_of_its_cursor() {
+    for reported_late in [false, true] {
+        let mut sim = claiming();
+        let meta = sim.running[0].2.clone();
+        if !reported_late {
+            sim.push("call.done", Some("cur"), claimed(json!([])), meta.clone());
+        }
+        sim.settle("cur", "command.completed");
+        let pass = sim.evaluate(Some("command.completed")).unwrap();
+        sim.store(&pass.events_to_emit[0]);
+        if reported_late {
+            sim.push("call.done", Some("cur"), claimed(json!([])), meta);
+        }
+        let state = sim.state();
+        assert_eq!(state.flow_fault(), None);
+        assert!(state.steps["cur"].cursor_frames[&0].claim_empty);
+        assert_eq!(commands_of(&sim, &mut sim.state()), ["z"]);
+    }
+}
+
+/// Rows that are stored elsewhere have to be read before the loop may end.
+#[test]
+fn a_cursor_does_not_end_on_rows_it_has_not_read() {
+    let mut sim = claiming();
+    let meta = sim.running[0].2.clone();
+    let stored = json!({"reference": {"ref": "noetl://rows"}});
+    sim.push("call.done", Some("cur"), stored, meta);
+    sim.settle("cur", "command.completed");
+    let unread = sim.evaluate(Some("command.completed")).unwrap_err();
+    assert!(may_pass(&unread), "{unread}");
+
+    // The server read them, and there were none: the exit says which it read.
+    let mut state = sim.state();
+    let cursor = state.steps.get_mut("cur").unwrap();
+    cursor.cursor_frames.get_mut(&0).unwrap().claim_empty = true;
+    let pass = WorkflowOrchestrator::new()
+        .evaluate_state(&mut state, None, &sim.playbook, Some("command.completed"))
+        .unwrap();
+    sim.store(&pass.events_to_emit[0]);
+    assert_eq!(sim.state().flow_fault(), None);
+    let exit = sim.events.last_mut().unwrap().result.as_mut().unwrap();
+    assert_eq!(exit["context"]["claim_ref"], json!("noetl://rows"));
+    exit["context"].as_object_mut().unwrap().remove("claim_ref");
+    sim.is_refused("an exit over rows nobody read");
+}
+
+/// Two frames: rows, then nothing. The exit needs all of the first one.
+#[test]
+fn a_cursor_exit_needs_the_work_of_every_frame() {
+    let mut sim = claiming();
+    let meta = sim.running[0].2.clone();
+    let rows = claimed(json!([{"id": 1}, {"id": 2}]));
+    sim.push("call.done", Some("cur"), rows, meta);
+    for _ in 0..3 {
+        sim.done("cur"); // the claim, and both rows
+    }
+    let meta = sim.running[0].2.clone();
+    assert_eq!(meta["cursor"]["frame"], json!(1));
+    sim.push("call.done", Some("cur"), claimed(json!([])), meta);
+    sim.done("cur");
+    assert_eq!(sim.count("run(z)"), 1, "{:?}", sim.log);
+    assert_eq!(sim.state().flow_fault(), None);
+
+    let of = |e: &Event, what: &str| {
+        let cursor = e.meta.as_ref().and_then(|m| m.get("cursor"));
+        e.node_name.as_deref() == Some("cur")
+            && cursor.is_some_and(|c| c["phase"] == what && c["frame"] == 0)
+    };
+    let whole = canonical_state_digest(&sim.state());
+    let bodies: Vec<Value> = sim
+        .events
+        .iter()
+        .filter(|e| of(e, "body") && e.event_type == "command.issued")
+        .map(|e| e.meta.as_ref().unwrap()["command_id"].clone())
+        .collect();
+    assert_eq!(bodies.len(), 2);
+    let mut without: Vec<Vec<Event>> = vec![];
+    for id in &bodies {
+        // A whole body command is missing, and nothing else shows it.
+        let is_it = |e: &Event| {
+            let meta = e.meta.as_ref().and_then(|m| m.get("command_id"));
+            meta == Some(id)
+        };
+        without.push(sim.events.iter().filter(|e| !is_it(e)).cloned().collect());
+    }
+    let report = |e: &&Event| !(of(e, "claim") && e.event_type == "call.done");
+    without.push(sim.events.iter().filter(report).cloned().collect());
+    for events in without {
+        let missing: Vec<Event> = sim
+            .events
+            .iter()
+            .filter(|e| !events.contains(e))
+            .cloned()
+            .collect();
+        let mut short = with_events(&sim, events);
+        short.is_refused("an exit over an unfinished frame");
+        assert!(may_pass(&short.state().flow_fault().unwrap()));
+        short.events.extend(missing);
+        assert_eq!(canonical_state_digest(&short.state()), whole);
+    }
+}
+
+/// `start -> it -> z`, with two items at a time.
+fn two_items(mode: &str) -> Sim {
+    let looped = format!("    loop: {{in: \"[1, 2]\", iterator: n, spec: {{mode: {mode}}}}}\n");
+    let wf = step("start", &to(&["it"]))
+        + &*step("it", &format!("{looped}{}", to(&["z"])))
+        + &*step("z", "");
+    let mut sim = Sim::new(&wf);
+    sim.done("start");
+    sim
+}
+
+/// Let the decision of `it` name another event.
+fn rename_route(sim: &mut Sim, gen: i64) {
+    let routes = |e: &&mut Event| {
+        let context = e.result.as_ref().map(|r| &r["context"]);
+        e.event_type == "ctx.updated" && context.is_some_and(|c| c["step"] == "it")
+    };
+    let route = sim.events.iter_mut().find(routes).unwrap();
+    let context = &mut route.result.as_mut().unwrap()["context"];
+    context["gen"] = json!(gen);
+    context["routed"]["gen"] = json!(gen);
+}
+
+/// The decision of a loop names what completed the loop, not one of its items.
+#[test]
+fn a_decision_of_a_loop_names_its_last_item() {
+    for mode in ["parallel", "sequential"] {
+        let mut sim = two_items(mode);
+        let metas = |sim: &Sim| sim.running[0].2.clone();
+        let first = metas(&sim);
+        sim.done("it");
+        let of_first = sim.event("command.completed", "it");
+        let of_first = sim.events[of_first].event_id;
+        // The first item is reported twice, before the loop has finished.
+        sim.push("command.completed", Some("it"), json!({"ok": 1}), first);
+        let echo_of_first = sim.events.last().unwrap().event_id;
+        let last = metas(&sim);
+        sim.settle("it", "command.completed");
+        let of_last = sim.events.last().unwrap().event_id;
+        let pass = sim.evaluate(Some("command.completed")).unwrap();
+        // So is the last one, before the decision is stored.
+        sim.push("command.completed", Some("it"), json!({"ok": 1}), last);
+        let echo_of_last = sim.events.last().unwrap().event_id;
+        sim.store(&pass.events_to_emit[0]);
+        assert_eq!(sim.state().flow_fault(), None);
+        assert_eq!(sim.state().steps["it"].completed_event_id, Some(of_last));
+
+        rename_route(&mut sim, echo_of_last);
+        assert_eq!(sim.state().flow_fault(), None, "{mode}: the same item");
+        for other in [of_first, echo_of_first] {
+            rename_route(&mut sim, other);
+            sim.is_refused("a decision of an item that did not finish the loop");
+            let state = sim.state();
+            assert_eq!(state.steps["it"].completed_event_id, Some(of_last));
+        }
+    }
+}
+
+/// The same with items that wait for a callback.
+#[test]
+fn a_decision_of_a_loop_with_callbacks_names_its_last_item() {
+    let parked = json!({"context": {"pending_callback": true}});
+    let mut sim = two_items("parallel");
+    let (first, last) = (sim.running[0].2.clone(), sim.running[1].2.clone());
+    let resumed = |meta: &Value| {
+        let mut meta = meta.clone();
+        meta["resumed_by"] = json!("await_park");
+        meta
+    };
+    sim.push(
+        "command.completed",
+        Some("it"),
+        parked.clone(),
+        first.clone(),
+    );
+    sim.push("command.completed", Some("it"), parked, last.clone());
+    let rows = sim.events.len();
+    sim.push("call.done", Some("it"), json!({"ok": 1}), resumed(&last));
+    sim.push("call.done", Some("it"), json!({"ok": 1}), resumed(&first));
+    sim.running.clear();
+    let ids: Vec<i64> = sim.events[rows - 2..].iter().map(|e| e.event_id).collect();
+    let pass = sim.evaluate(Some("call.done")).unwrap();
+    sim.store(&pass.events_to_emit[0]);
+    let state = sim.state();
+    assert_eq!(state.flow_fault(), None);
+    assert_eq!(state.steps["it"].completed_event_id, Some(ids[3]));
+    // Neither event of the item that was resumed first.
+    for other in [ids[1], ids[2]] {
+        rename_route(&mut sim, other);
+        sim.is_refused("a decision of the item that was resumed first");
+    }
+}
+
+/// The server folds rows as they arrive, which is not the order of their ids.
+/// What the decision then names must hold in a fold of the sorted log.
+#[test]
+fn a_loop_is_completed_by_the_same_item_in_every_order_of_arrival() {
+    let mut sim = two_items("parallel");
+    let prefix = sim.events.len();
+    sim.settle("it", "command.completed");
+    sim.settle("it", "command.completed");
+    let (first, second) = (sim.events[prefix].clone(), sim.events[prefix + 1].clone());
+    for arrival in [[&first, &second], [&second, &first]] {
+        let mut state = fold_from_snapshot(&sim.events[..prefix], prefix);
+        arrival.iter().for_each(|e| state.apply_event(e));
+        assert_eq!(state.steps["it"].completed_event_id, Some(second.event_id));
+        let pass = WorkflowOrchestrator::new()
+            .evaluate_state(&mut state, None, &sim.playbook, Some("command.completed"))
+            .unwrap();
+        let mut stored = with_events(&sim, sim.events.clone());
+        for event in &pass.events_to_emit {
+            stored.store(event);
+        }
+        assert_eq!(stored.state().flow_fault(), None);
+    }
+    assert_eq!(sim.state().steps["it"].state, StepState::Completed);
+}
+
+/// Every result says what it was decided from.
+#[test]
+fn a_result_carries_the_progress_of_its_input() {
+    let mut sim = Sim::new(&chain());
+    sim.done("start");
+    sim.settle("a", "command.completed");
+    let state = sim.state();
+    let result = sim.evaluate(Some("command.completed")).unwrap();
+    assert_eq!(result.input, Some(state.progress()));
+    assert_eq!((state.progress().facts, state.progress().commands), (2, 2));
+    let wire = serde_json::to_value(&result).unwrap();
+    assert_eq!(wire["input"], json!({"facts": 2, "commands": 2}));
 }

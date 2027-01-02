@@ -171,6 +171,80 @@ pub struct Fact {
     pub routed: Option<Routed>,
 }
 
+/// What workers reported about the commands of one visit, by event id.
+///
+/// The decision of the visit names the event that completed it. Rows can reach
+/// a server in another order than their ids, and two workers can report one
+/// command. So that every fold agrees, a loop over a list is completed by the
+/// command whose own completion has the highest id, and any report of that
+/// command will do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outcomes {
+    /// Command (or the callback that ended it) -> the events that reported it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reports: BTreeMap<String, BTreeSet<i64>>,
+    /// The command that completed the visit, once one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+    /// The callback that ended it, if it was parked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_by: Option<String>,
+}
+
+impl Outcomes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reports.is_empty() && self.last.is_none()
+    }
+
+    pub(crate) fn report(&mut self, by: String, event_id: i64) {
+        self.reports.entry(by).or_default().insert(event_id);
+    }
+
+    /// Is this one of the reports?
+    pub(crate) fn has(&self, event_id: i64) -> bool {
+        self.reports.values().any(|ids| ids.contains(&event_id))
+    }
+
+    /// Could this event have completed the visit?
+    pub(crate) fn names(&self, event_id: i64) -> bool {
+        let mut by = self.last.iter().chain(&self.resumed_by);
+        by.any(|by| {
+            self.reports
+                .get(by)
+                .is_some_and(|ids| ids.contains(&event_id))
+        })
+    }
+
+    /// Every item of the loop has finished: find the last one. `callback` gives
+    /// the callback that ended a parked command. Returns the event that
+    /// completed the loop.
+    pub(crate) fn settle<'a>(
+        &mut self,
+        commands: impl Iterator<Item = &'a String>,
+        callback: impl Fn(&str) -> Option<&'a String>,
+    ) -> Option<i64> {
+        let reported = |by: &str| self.reports.get(by);
+        // A command that finished by itself did so with its first report. A
+        // parked one needs both its own row and the callback.
+        let done = commands.filter_map(|cid| {
+            let by = callback(cid);
+            let own = reported(cid);
+            let id = match by {
+                None => own?.first(),
+                Some(by) => {
+                    let end = reported(by).and_then(BTreeSet::first);
+                    end.max(own.and_then(BTreeSet::first))
+                }
+            };
+            Some((*id?, cid, by))
+        });
+        let (id, cid, by) = done.max()?;
+        (self.last, self.resumed_by) = (Some(cid.clone()), by.cloned());
+        Some(id)
+    }
+}
+
 /// The fold over the stamped events of an execution.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,10 +258,9 @@ pub struct Flow {
     /// Which visit each issued command belongs to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub owners: BTreeMap<String, Vid>,
-    /// The events that may have completed a visit which has not routed yet.
-    /// Two workers can report one command; the drive saw either first.
+    /// What completed the visits which have not routed yet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub outcomes: BTreeMap<Vid, BTreeSet<i64>>,
+    pub outcomes: BTreeMap<Vid, Outcomes>,
     /// Why the recorded control flow cannot be trusted. Nothing is dispatched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<String>,
@@ -1114,29 +1187,31 @@ impl<'g> Plan<'g> {
     /// Could something at `from` still choose an arc into `to`, in the turns
     /// `to` is in?
     ///
-    /// Arcs back to the pivots of the loops around `to` are not followed: they
-    /// lead to a later turn. The exception is `to` itself as the next turn of
-    /// its own loop. Every sibling that descends from the same pivot visit may
-    /// still ask for that turn. Other loops may go on turning on the way.
+    /// An arc arrives as in [`Self::arrive`], by when every turn so far may be
+    /// over. So a sibling that descends from the same pivot visit as `to`, and
+    /// a branch that came into the loop beside the pivot, can both still ask
+    /// for the turn `to` is. Any other arc back to the pivot of a loop around
+    /// `to` is not followed: it leads to a later turn. Nor does the pivot's
+    /// first turn wait for branches inside its loop, they would wait for each
+    /// other. Other loops may go on turning on the way.
     fn can_reach(&self, from: &Line, to: &Line) -> bool {
         let mut seen = HashSet::new();
         let mut todo = vec![from.clone()];
         while let Some(line) = todo.pop() {
             for next in &self.graph.succ[line.key.0] {
                 let mut sent = self.send(&line, *next);
+                self.catch_up(&mut sent, |_| true);
                 if sent.is_pivot() {
                     let own = sent.regions.len() - 1;
                     let around_both =
                         |all: &[(Region, Node)]| all.get(own) == Some(&sent.regions[own]);
                     if around_both(&to.regions) && around_both(&line.regions) {
-                        let turn = to.key.1[own];
-                        if *next != to.key.0 || turn.is_none() || line.via[own] != turn {
-                            continue;
+                        if sent.key == to.key && to.key.1[own].is_some() {
+                            return true;
                         }
+                        continue;
                     }
                 }
-                // By the time it gets there, every turn so far may be over.
-                self.catch_up(&mut sent, |_| true);
                 if sent.key == to.key {
                     return true;
                 }

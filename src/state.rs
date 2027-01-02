@@ -174,97 +174,55 @@ pub struct AppState {
     pub ehdb_event_publisher: Option<Arc<crate::event_bus::EhdbEventPublisher>>,
 }
 
-/// A drive handed to a worker whose result is still awaited.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DriveTicket {
-    /// Snowflake id of the dispatch. Everything a later drive writes has a
-    /// higher one.
-    pub id: i64,
-    /// The completion a worker-local drive was begun for. `None` for an
-    /// `__orchestrate__` command.
-    pub local_trigger: Option<i64>,
-    /// What the state the drive was given had folded, as far as the server
-    /// knows: nothing if the worker builds the state itself.
-    pub input: crate::engine::state::Progress,
-}
-
-/// Which drive a result claims to come from.
+/// Which drive a worker's result answers. Both kinds are named by a snowflake
+/// id, so no two drives share one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveReply {
-    /// The `__orchestrate__` command with this dispatch id, if it named one.
-    Command(Option<i64>),
-    /// The worker-local drive begun for this completion.
-    Local(i64),
+    /// The `__orchestrate__` command with this dispatch id.
+    Command(i64),
+    /// The worker-local drive for the completion `trigger`, begun at this time
+    /// of the database's clock.
+    Local {
+        trigger: i64,
+        begun: chrono::DateTime<chrono::Utc>,
+    },
 }
 
-/// What the slot alone says about a [`DriveReply`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fenced {
-    /// The awaited one.
-    Current,
-    /// Answered, or replaced by a later drive. Nothing of it may be applied.
-    Stale,
-    /// Dispatched before a restart or by another replica: the database knows
-    /// whether anything was written after this dispatch id.
-    Unknown(i64),
+impl DriveReply {
+    /// The id [`ExecOrchState::await_drive`] was called with.
+    pub fn id(&self) -> i64 {
+        match *self {
+            Self::Command(id) => id,
+            Self::Local { trigger, .. } => trigger,
+        }
+    }
 }
 
 impl ExecOrchState {
-    /// A drive with this dispatch id goes out. It replaces every earlier one.
-    pub fn issue_ticket(&mut self, id: i64, local_trigger: Option<i64>) {
-        let input = self.state.as_ref().map(|s| s.progress());
-        self.ticket = Some(DriveTicket {
-            id,
-            local_trigger,
-            input: input.unwrap_or_default(),
-        });
-        self.fence = self.fence.max(id);
+    /// A drive goes out: the guard is up until it answers or takes too long.
+    /// Earlier ones may still answer. Which result may be written is not
+    /// decided here but by [`crate::services::drive_fence`].
+    pub fn await_drive(&mut self, id: i64) {
+        self.awaited = Some(id);
+        self.orchestrate_in_flight = true;
+        self.orchestrate_in_flight_since = Some(std::time::Instant::now());
     }
 
-    /// May the result of this drive be applied? Every result is asked this,
-    /// whatever it contains: one that only issues commands carries no sequence
-    /// number that could give it away, and applying it twice would issue the
-    /// same work twice.
-    pub fn judge(&self, reply: DriveReply) -> Fenced {
-        let awaited = self.ticket.as_ref();
-        match reply {
-            DriveReply::Local(trigger) => match awaited.and_then(|t| t.local_trigger) {
-                Some(begun) if begun == trigger => Fenced::Current,
-                _ => Fenced::Stale,
-            },
-            DriveReply::Command(None) => Fenced::Stale,
-            DriveReply::Command(Some(id)) => match awaited {
-                Some(t) if t.id == id && t.local_trigger.is_none() => Fenced::Current,
-                _ if id <= self.fence => Fenced::Stale,
-                _ => Fenced::Unknown(id),
-            },
+    /// The drive `id` is over. Lowers its guard, and only its own: a late
+    /// answer says nothing about the drive that is out now.
+    pub fn drive_over(&mut self, id: i64) -> bool {
+        let is_awaited = self.awaited == Some(id);
+        if is_awaited {
+            self.stop_waiting();
         }
+        is_awaited
     }
 
-    /// The drive a result came from is over. Returns what it was given.
-    pub fn close_ticket(&mut self, unknown: Option<i64>) -> crate::engine::state::Progress {
-        self.fence = self.fence.max(unknown.unwrap_or_default());
-        let closed = self.ticket.take().filter(|_| unknown.is_none());
-        closed.map(|t| t.input).unwrap_or_default()
-    }
-
-    /// Is the worker-local drive begun for `trigger` the awaited one?
-    pub fn awaits_local(&self, trigger: i64) -> bool {
-        self.judge(DriveReply::Local(trigger)) == Fenced::Current
-    }
-
-    /// Everything a drive decided on top of `input` has been written: its
-    /// control flow up to `last_seq`, and `commands` commands.
-    pub fn note_applied(
-        &mut self,
-        input: crate::engine::state::Progress,
-        last_seq: Option<u64>,
-        commands: i32,
-    ) {
-        let facts = self.applied.facts.max(input.facts);
-        self.applied.facts = facts.max(last_seq.unwrap_or_default());
-        self.applied.commands =
-            self.applied.commands.max(input.commands) + u64::try_from(commands).unwrap_or_default();
+    /// Lower the guard, whoever holds it. Returns whether a drive was out.
+    pub fn stop_waiting(&mut self) -> bool {
+        self.orchestrate_in_flight = false;
+        self.orchestrate_in_flight_since = None;
+        self.awaited.take().is_some()
     }
 
     /// Does the cached state lack something this server has written? The event
@@ -353,11 +311,8 @@ pub struct ExecOrchState {
     /// written. Nothing is decided from a state that lacks some of it.
     /// In-memory only, like the two fields below.
     pub applied: crate::engine::state::Progress,
-    /// The dispatched drive whose result may be applied.
-    pub ticket: Option<DriveTicket>,
-    /// Highest dispatch id seen. Results up to it are void, except that of
-    /// [`Self::ticket`].
-    pub fence: i64,
+    /// The drive this slot sent out last, until it answers.
+    pub awaited: Option<i64>,
     /// Since when `state` has lacked a row its recorded control flow needs.
     pub flow_fault_since: Option<std::time::Instant>,
     // ⚠ `consecutive_reconcile_noops` USED to live here and was removed on
@@ -753,6 +708,8 @@ pub struct LocalDriveClaims {
     map: std::sync::Mutex<
         std::collections::HashMap<i64, (i64, LocalDrivePhase, std::time::Instant)>,
     >,
+    /// When each `Driving` entry was begun, by the database's clock.
+    begun: std::sync::Mutex<std::collections::HashMap<i64, chrono::DateTime<chrono::Utc>>>,
 }
 
 impl LocalDriveClaims {
@@ -804,7 +761,31 @@ impl LocalDriveClaims {
         }
     }
 
-    /// The phase of an entry, if any (tests + `apply` validation).
+    /// Keep the time a drive was begun for [`Self::take_begun`].
+    pub fn note_begun(&self, trigger_event_id: i64, at: chrono::DateTime<chrono::Utc>) {
+        let map = self.map.lock().unwrap();
+        let mut begun = self.begun.lock().unwrap();
+        if begun.len() >= Self::SWEEP_AT {
+            begun.retain(|t, _| matches!(map.get(t), Some((_, LocalDrivePhase::Driving, _))));
+        }
+        begun.insert(trigger_event_id, at);
+    }
+
+    /// `apply`: finish a `Driving` entry. Returns when it was begun, or `None`
+    /// if it is not driving (never began, swept, or applied already).
+    pub fn take_begun(&self, trigger_event_id: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+        let mut map = self.map.lock().unwrap();
+        let begun = self.begun.lock().unwrap().remove(&trigger_event_id);
+        let entry = map.get_mut(&trigger_event_id)?;
+        if entry.1 != LocalDrivePhase::Driving {
+            return None;
+        }
+        entry.1 = LocalDrivePhase::Done;
+        entry.2 = std::time::Instant::now();
+        begun
+    }
+
+    /// The phase of an entry, if any (tests + `abort` validation).
     pub fn phase(&self, trigger_event_id: i64) -> Option<LocalDrivePhase> {
         self.map.lock().unwrap().get(&trigger_event_id).map(|e| e.1)
     }

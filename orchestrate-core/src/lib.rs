@@ -32,4 +32,6 @@ pub mod resource_model;
 pub mod state;
 pub mod template;
 
-pub use flow::{EngineMeta, Fact, Flow, Land, Op, Path, Pick, Port, Routed, Stamp, Vid, Walk};
+pub use flow::{
+    EngineMeta, Fact, Flow, Land, Op, Outcomes, Path, Pick, Port, Routed, Stamp, Vid, Walk,
+};

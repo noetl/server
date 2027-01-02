@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::event::Event;
-use crate::flow::{EngineMeta, Fact, Flow, Op, Routed, Stamp, Vid};
+use crate::flow::{EngineMeta, Fact, Flow, Op, Outcomes, Routed, Stamp, Vid};
 
 /// Serde skip predicate for `i32` fields that default to 0.
 pub fn is_zero(v: &i32) -> bool {
@@ -368,6 +368,57 @@ pub struct CursorFrame {
     /// common inline path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_ref: Option<String>,
+    /// The claim reported that it found nothing: an empty `rows` list, inline or
+    /// behind `claim_ref`. Without it, empty `claim_rows` only mean that no
+    /// rows have been seen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claim_empty: bool,
+}
+
+impl CursorFrame {
+    /// Is it known what the claim found, or at least where that is stored?
+    fn is_reported(&self) -> bool {
+        self.claim_empty || self.claim_ref.is_some() || !self.claim_rows.is_empty()
+    }
+
+    /// Do its rows still have to be read from [`Self::claim_ref`]?
+    pub fn is_unresolved(&self) -> bool {
+        self.claim_ref.is_some() && !self.claim_empty && self.claim_rows.is_empty()
+    }
+
+    /// Did the loop rightly go on to the next frame? `None` if something that
+    /// would say so is missing.
+    fn is_worked_off(&self) -> Option<bool> {
+        if self.claim_empty {
+            return Some(false);
+        }
+        // How many rows a reference stands for shows in what was issued.
+        let rows = match self.claim_rows.len() {
+            0 => self.body_issued.max(1),
+            rows => rows,
+        };
+        let done = self.claim_completed && self.is_reported() && self.body_completed >= rows;
+        done.then_some(true)
+    }
+}
+
+/// What the `call.done` of a cursor's claim says about its rows.
+enum ClaimReport {
+    Rows(Vec<serde_json::Value>),
+    /// They are stored under this URI.
+    Stored(String),
+}
+
+impl ClaimReport {
+    fn of(event: &Event) -> Option<Self> {
+        let result = event.result.as_ref()?;
+        let data = extract_user_data(result);
+        let rows = data.as_ref().and_then(|d| d.get("rows"));
+        match rows.and_then(|rows| rows.as_array()) {
+            Some(rows) => Some(Self::Rows(rows.clone())),
+            None => result_reference_uri(result).map(Self::Stored),
+        }
+    }
 }
 
 /// The outcome of a callback that arrived before its command parked; see
@@ -581,9 +632,12 @@ impl StepInfo {
             // last issued sibling reports.
             self.settle_loop_failure(event.timestamp);
         } else if self.iterations_completed() >= self.iterations_expected.unwrap_or(0) {
-            self.state = StepState::Completed;
-            self.completed_at = Some(event.timestamp);
-            self.completed_event_id = Some(event.event_id);
+            // A repeated report does not complete the loop again.
+            if self.state != StepState::Completed {
+                self.state = StepState::Completed;
+                self.completed_at = Some(event.timestamp);
+                self.completed_event_id = Some(event.event_id);
+            }
             // Aggregate result = list of per-iteration results in arrival
             // order (may not match dispatch index in parallel mode — see R3b
             // follow-up).
@@ -656,10 +710,7 @@ impl StepInfo {
     /// event id. One that finds no parked command is kept for the command that
     /// has yet to park. An ordinary mid-flight `call.done` changes nothing.
     fn receive_callback(&mut self, cid: Option<&str>, event: &Event) {
-        let callback = callback_context(event)
-            .and_then(|c| c.get("job_name"))
-            .and_then(|v| v.as_str())
-            .map_or_else(|| format!("event:{}", event.event_id), str::to_string);
+        let callback = callback_identity(event);
         if self.early_callbacks.contains_key(&callback)
             || self
                 .parked_commands
@@ -750,6 +801,31 @@ impl StepInfo {
         true
     }
 
+    /// Does this row show that the loop ended although its last claim had found
+    /// something? It had not reported when the exit was recorded.
+    fn reveals_rows_after_exit(&self, event: &Event, cid: Option<&str>) -> bool {
+        if !self.is_cursor
+            || self.state != StepState::Completed
+            || !matches!(event.event_type.as_str(), "call.done" | "action_done")
+        {
+            return false;
+        }
+        let issued = cid.and_then(|cid| self.cursor_issued.get(cid));
+        let Some((_, frame)) = issued.filter(|(phase, _)| phase == "claim") else {
+            return false;
+        };
+        let is_open = self
+            .cursor_frames
+            .get(frame)
+            .is_some_and(|f| !f.is_reported());
+        is_open
+            && match ClaimReport::of(event) {
+                Some(ClaimReport::Rows(rows)) => !rows.is_empty(),
+                Some(ClaimReport::Stored(_)) => true,
+                None => false,
+            }
+    }
+
     fn skip(&mut self, event: &Event) {
         self.state = StepState::Skipped;
         self.entered_at = Some(event.timestamp);
@@ -775,13 +851,16 @@ impl StepInfo {
 pub struct Opening {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub commands: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub outcomes: BTreeSet<i64>,
+    /// An issue did not say which command it is, so it may be that of any.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unnamed: bool,
+    #[serde(default, skip_serializing_if = "Outcomes::is_empty")]
+    pub outcomes: Outcomes,
 }
 
 impl Opening {
     fn is_empty(&self) -> bool {
-        self.commands.is_empty() && self.outcomes.is_empty()
+        self.commands.is_empty() && !self.unnamed && self.outcomes.is_empty()
     }
 
     /// The flow that begins after it.
@@ -789,14 +868,16 @@ impl Opening {
         let mut flow = Flow::default();
         let commands = self.commands.iter().cloned();
         flow.owners.extend(commands.map(|cid| (cid, 0)));
-        flow.outcomes.insert(0, self.outcomes.clone());
+        if !self.outcomes.is_empty() {
+            flow.outcomes.insert(0, self.outcomes.clone());
+        }
         flow
     }
 }
 
 /// How much of what the engine wrote itself a state has folded. Neither number
 /// ever goes down.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     /// Control-flow facts.
     pub facts: u64,
@@ -808,6 +889,14 @@ impl Progress {
     /// Does this include everything `other` does?
     pub fn covers(&self, other: &Progress) -> bool {
         self.facts >= other.facts && self.commands >= other.commands
+    }
+
+    /// Everything either of them includes.
+    pub fn merge(self, other: Progress) -> Progress {
+        Progress {
+            facts: self.facts.max(other.facts),
+            commands: self.commands.max(other.commands),
+        }
     }
 }
 
@@ -861,6 +950,10 @@ pub struct WorkflowState {
     /// begins before there is a flow. Empty once there is one.
     #[serde(default, skip_serializing_if = "Opening::is_empty")]
     pub opening: Opening,
+    /// Rows that depend on one which has not arrived. They are folded as soon
+    /// as it does; until then nothing may be decided, see [`Self::flow_fault`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Event>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -940,6 +1033,14 @@ pub fn is_callback_resume(event: &Event) -> bool {
 /// `result.context`, where a callback carries its outcome.
 fn callback_context(event: &Event) -> Option<&serde_json::Value> {
     event.result.as_ref().and_then(|r| r.get("context"))
+}
+
+/// What a callback is recognised by when it is delivered again.
+fn callback_identity(event: &Event) -> String {
+    callback_context(event)
+        .and_then(|c| c.get("job_name"))
+        .and_then(|v| v.as_str())
+        .map_or_else(|| format!("event:{}", event.event_id), str::to_string)
 }
 
 /// The error of a callback that reports a failure, `None` for a success.
@@ -1022,6 +1123,34 @@ fn ends_playbook(event: &Event) -> bool {
     )
 }
 
+/// Is this row about the execution as a whole? The server stores such rows with
+/// a node name too (the playbook's path, or "playbook"), which is not a step.
+fn is_execution_level(event: &Event) -> bool {
+    let scope = event.event_type.split(['.', '_']).next();
+    matches!(scope, Some("playbook" | "execution" | "workflow"))
+}
+
+/// Is this the `step.enter` of a loop, as the server writes it? A worker's own
+/// does not say what the loop is over.
+fn enters_loop(event: &Event) -> bool {
+    matches!(event.event_type.as_str(), "step.enter" | "step_enter")
+        && engine_context(event).is_some_and(|c| {
+            c.get("iterations_expected").is_some() || c.get("__cursor_loop").is_some()
+        })
+}
+
+const MISSING_EVENT: &str = "depends on an event missing from the log";
+/// See [`CursorFrame::is_unresolved`].
+pub(crate) const UNREAD_ROWS: &str = "the rows of its last claim could not be read";
+
+/// May the same drive succeed later, once a row has arrived or a stored result
+/// can be read? A drive error is text by the time the server gets it.
+pub fn may_pass(drive_error: &str) -> bool {
+    [MISSING_EVENT, UNREAD_ROWS]
+        .iter()
+        .any(|cause| drive_error.contains(cause))
+}
+
 /// The visit a `command.issued` belongs to, as its command was tagged.
 fn issuing_visit(event: &Event) -> Option<Vid> {
     let meta = event.meta.as_ref();
@@ -1038,6 +1167,22 @@ fn may_complete(event: &Event) -> bool {
     }
 }
 
+/// Under what the report of a step that is not a cursor loop is noted, see
+/// [`Outcomes`]. A plain step has only one command; whether a parked one of its
+/// own is done, only the callback says.
+fn report_key(step: &StepInfo, event: &Event) -> Option<String> {
+    if step.is_cursor {
+        return None;
+    }
+    if !step.is_iterator() {
+        return (!is_parked_on_callback(event)).then(String::new);
+    }
+    match is_callback_resume(event) {
+        true => Some(callback_identity(event)),
+        false => extract_command_id(event),
+    }
+}
+
 /// The context the engine gave a row, where it was stored.
 fn engine_context(event: &Event) -> Option<&serde_json::Value> {
     let result = event.result.as_ref();
@@ -1046,11 +1191,24 @@ fn engine_context(event: &Event) -> Option<&serde_json::Value> {
         .or(event.context.as_ref())
 }
 
-/// The frame of a cursor loop whose claim found nothing, from the loop's exit.
-fn drained_frame(event: &Event) -> Option<i64> {
-    let context = engine_context(event)?;
-    let is_drained = context.get("__cursor_drained")?.as_bool()?;
-    context.get("frame")?.as_i64().filter(|_| is_drained)
+/// The claim that found nothing, from the exit of a cursor loop.
+struct Drained {
+    frame: i64,
+    /// Where the empty result is stored, if the claim did not report it inline.
+    claim_ref: Option<String>,
+}
+
+impl Drained {
+    fn of(event: &Event) -> Option<Self> {
+        let context = engine_context(event)?;
+        let is_drained = context.get("__cursor_drained")?.as_bool()?;
+        let frame = context.get("frame")?.as_i64().filter(|_| is_drained)?;
+        let claim_ref = context.get("claim_ref").and_then(|v| v.as_str());
+        Some(Self {
+            frame,
+            claim_ref: claim_ref.map(str::to_string),
+        })
+    }
 }
 
 /// Is this a routing decision or a cursor's exit as only a stamping engine
@@ -1059,14 +1217,14 @@ fn lost_its_stamp(event: &Event) -> bool {
     EngineMeta::is_engine(event.meta.as_ref())
         && match event.event_type.as_str() {
             "ctx.updated" => engine_context(event).is_some_and(|c| c.get("routed").is_some()),
-            "step.exit" => drained_frame(event).is_some(),
+            "step.exit" => Drained::of(event).is_some(),
             _ => false,
         }
 }
 
 fn missing_cause(event: &Event) -> String {
     format!(
-        "event {} ({}) depends on an event missing from the log",
+        "event {} ({}) {MISSING_EVENT}",
         event.event_id, event.event_type
     )
 }
@@ -1083,6 +1241,7 @@ impl WorkflowState {
             ctx_set_marks: HashMap::new(),
             flow: None,
             opening: Opening::default(),
+            held: Vec::new(),
             workload: None,
             path: None,
             version: None,
@@ -1151,9 +1310,9 @@ impl WorkflowState {
                 || event.event_type == "command.issued"
                 || extract_command_id(event).is_some()
         };
-        match held.iter().find(is_gap) {
-            Some(event) => state.fault(missing_cause(event)),
-            None => held.iter().for_each(|event| state.apply_event(event)),
+        match held.iter().any(|event| is_gap(&event)) {
+            true => state.held = held.into_iter().cloned().collect(),
+            false => held.iter().for_each(|event| state.apply_event(event)),
         }
 
         // Perf logging — native only.  `Instant` isn't portable to
@@ -1199,18 +1358,35 @@ impl WorkflowState {
     /// would create a phantom step and corrupt the drive state.
     pub const ORCHESTRATE_META_STEP: &'static str = "__orchestrate__";
 
-    /// Fold one more event. Events must come in order: a gap in the recorded
-    /// control flow is a fault ([`Flow::fault`]), which a fold over the whole
-    /// log may resolve.
+    /// Fold one more event. One that depends on an event still to come is held
+    /// until that arrives; meanwhile the state has a [`Self::flow_fault`].
     pub fn apply_event(&mut self, event: &Event) {
+        if self.held.iter().any(|h| h.event_id == event.event_id) {
+            return;
+        }
         if !self.try_apply(event) {
-            self.fault(missing_cause(event));
+            self.held.push(event.clone());
+            return;
+        }
+        // Until a whole round changes nothing.
+        let mut waiting = self.held.len() + 1;
+        while self.held.len() < waiting {
+            waiting = self.held.len();
+            let held = std::mem::take(&mut self.held);
+            for event in held {
+                if !self.try_apply(&event) {
+                    self.held.push(event);
+                }
+            }
         }
     }
 
-    /// Why this state must not be acted on, if so.
-    pub fn flow_fault(&self) -> Option<&str> {
-        self.flow.as_ref()?.fault.as_deref()
+    /// Why this state must not be acted on, if so. The events that are missing
+    /// may still come ([`may_pass`]); a contradiction stays. A fold over
+    /// the whole log may resolve either.
+    pub fn flow_fault(&self) -> Option<String> {
+        let fault = self.flow.as_ref().and_then(|f| f.fault.clone());
+        fault.or_else(|| self.held.first().map(missing_cause))
     }
 
     fn fault(&mut self, reason: String) {
@@ -1236,7 +1412,7 @@ impl WorkflowState {
         !["start", Self::ORCHESTRATE_META_STEP].contains(&name)
             && !EngineMeta::is_engine(meta)
             && event.event_type != "command.issued"
-            && !ends_playbook(event)
+            && !is_execution_level(event)
             && self.steps.get(name).is_none_or(|s| s.visit.is_none())
     }
 
@@ -1249,7 +1425,8 @@ impl WorkflowState {
         if event.node_name.as_deref() == Some(Self::ORCHESTRATE_META_STEP) {
             return true;
         }
-        if self.flow_fault().is_some() && !ends_playbook(event) {
+        let has_fault = self.flow.as_ref().is_some_and(|f| f.fault.is_some());
+        if has_fault && !ends_playbook(event) {
             return true;
         }
         let gate = match EngineMeta::stamp(event.meta.as_ref()) {
@@ -1257,7 +1434,13 @@ impl WorkflowState {
             Some(stamp) => stamp.and_then(|stamp| self.fold_stamped(event, stamp)),
         };
         match gate {
-            Ok(Gate::Fold) => self.fold_lifecycle(event),
+            Ok(Gate::Fold) => {
+                let was_done = self.is_done_by_reports(event);
+                self.fold_lifecycle(event);
+                if !was_done && self.is_done_by_reports(event) {
+                    self.settle_outcomes(event);
+                }
+            }
             Ok(Gate::Ignore) => {}
             Ok(Gate::Hold) => return false,
             Err(reason) => self.fault(format!("event {}: {reason}", event.event_id)),
@@ -1265,62 +1448,123 @@ impl WorkflowState {
         true
     }
 
+    /// Is the step of this row, one that its workers complete, completed?
+    fn is_done_by_reports(&self, event: &Event) -> bool {
+        let step = event.node_name.as_ref().and_then(|n| self.steps.get(n));
+        step.is_some_and(|s| !s.is_cursor && s.state == StepState::Completed)
+    }
+
+    /// `event` completed its step: note which reports can stand for that.
+    fn settle_outcomes(&mut self, event: &Event) {
+        let step = event.node_name.as_ref();
+        let Some(step) = step.and_then(|name| self.steps.get_mut(name)) else {
+            return;
+        };
+        let outcomes = match (self.flow.as_mut(), step.visit) {
+            (Some(flow), Some(visit)) => flow.outcomes.get_mut(&visit),
+            (None, _) if step.name == "start" => Some(&mut self.opening.outcomes),
+            _ => None,
+        };
+        let Some(outcomes) = outcomes else {
+            return;
+        };
+        if !step.is_iterator() {
+            outcomes.last = Some(String::new()); // see `report_key`
+            return;
+        }
+        let parked = &step.parked_commands;
+        let callback = |cid: &str| parked.get(cid)?.as_ref();
+        if let Some(id) = outcomes.settle(step.iteration_command_ids.iter(), callback) {
+            step.completed_event_id = Some(id);
+        }
+    }
+
     /// What to do with a row that carries no stamp. Before the first routing
-    /// decision everything is folded as it comes. From then on each row counts
-    /// once, and only for the visit it belongs to: the one that issued its
-    /// command. Until that issue is folded, nobody can tell which that is.
+    /// decision only `start` can be at work, and everything is folded as it
+    /// comes. From then on each row counts once, and only for the visit it
+    /// belongs to: the one that issued its command. Until that issue is folded,
+    /// nobody can tell which that is, before the first decision or after.
     fn gate(&mut self, event: &Event) -> Result<Gate, String> {
         if lost_its_stamp(event) {
             return Err(format!("{} carries no flow stamp", event.event_type));
         }
+        if is_execution_level(event) {
+            let again = event.event_type == "playbook_started" && self.started_at.is_some();
+            return Ok(match again && self.flow.is_some() {
+                true => Gate::Ignore,
+                false => Gate::Fold,
+            });
+        }
         let tag = issuing_visit(event);
-        let cid = extract_command_id(event);
+        let cid = extract_command_id(event).filter(|cid| !cid.is_empty());
         let name = event.node_name.as_deref();
         let is_issue = event.event_type == "command.issued";
         let Some(flow) = self.flow.as_mut() else {
             if tag.is_some() {
                 return Ok(Gate::Hold);
             }
+            let step = name.and_then(|name| self.steps.get(name));
+            let of_command = cid.as_ref().filter(|_| !is_issue && !enters_loop(event));
+            match (name, of_command) {
+                (Some("start"), Some(cid)) if !self.opening.commands.contains(cid) => {
+                    if !self.opening.unnamed {
+                        return Ok(Gate::Hold);
+                    }
+                    self.opening.commands.insert(cid.clone());
+                }
+                // An older server wrote the entry or the issue of every step.
+                // If neither is there, they are still on their way.
+                (Some(name), Some(_)) if name != "start" && step.is_none() => {
+                    return Ok(Gate::Hold);
+                }
+                _ => {}
+            }
             if name == Some("start") {
-                let is_cursor = self.steps.get("start").is_some_and(|s| s.is_cursor);
                 if is_issue {
+                    self.opening.unnamed |= cid.is_none();
                     self.opening.commands.extend(cid);
-                } else if !is_cursor && may_complete(event) {
-                    self.opening.outcomes.insert(event.event_id);
+                } else if let Some(key) = step
+                    .map_or(Some(String::new()), |s| report_key(s, event))
+                    .filter(|_| may_complete(event))
+                {
+                    self.opening.outcomes.report(key, event.event_id);
                 }
             }
             return Ok(Gate::Fold);
         };
-        if ends_playbook(event) {
-            return Ok(Gate::Fold);
-        }
         if flow.seen.contains(&event.event_id) {
             return Ok(Gate::Ignore);
         }
         let owner = cid.as_ref().and_then(|cid| flow.owners.get(cid)).copied();
+        if name.is_some() && cid.is_some() && owner.is_none() && !is_issue {
+            return Ok(Gate::Hold);
+        }
+        let step = name.and_then(|name| self.steps.get(name));
+        if let Some(step) = step.filter(|s| owner.is_some() && owner == s.visit) {
+            if step.reveals_rows_after_exit(event, cid.as_deref()) {
+                return Err(format!(
+                    "'{}' ended, but its last claim had found rows",
+                    step.name
+                ));
+            }
+        }
         // Everything up to the first stamp was folded before it. Only `start`
         // can have been at work, and this is a repetition.
         let recorded_from = flow.seen.first().copied();
-        if matches!(owner.or(tag), None | Some(0))
+        let is_first_visit = match &cid {
+            Some(_) => owner == Some(0),
+            None => tag.unwrap_or_default() == 0,
+        };
+        if is_first_visit
             && matches!(name, None | Some("start"))
             && recorded_from.is_some_and(|first| event.event_id <= first)
         {
-            if let (true, Some(cid)) = (is_issue, cid) {
-                flow.owners.entry(cid).or_insert(0);
-            }
-            return Ok(Gate::Ignore);
-        }
-        if event.event_type == "playbook_started" && self.started_at.is_some() {
             return Ok(Gate::Ignore);
         }
         let Some(name) = name else {
             flow.seen.insert(event.event_id);
             return Ok(Gate::Fold);
         };
-        if cid.is_some() && owner.is_none() && !is_issue {
-            return Ok(Gate::Hold);
-        }
-        let step = self.steps.get(name);
         let visit = step.and_then(|s| s.visit);
         match tag.map(|tag| flow.step_of(tag)) {
             Some(None) => return Ok(Gate::Hold),
@@ -1332,9 +1576,10 @@ impl WorkflowState {
         flow.seen.insert(event.event_id);
         if let (Some(visit), Some(step)) = (visit, step) {
             let is_own = owner.is_none_or(|owner| owner == visit);
-            if is_own && !step.is_cursor && may_complete(event) && !flow.has_routed(visit) {
+            let key = report_key(step, event).filter(|_| is_own && may_complete(event));
+            if let Some(key) = key.filter(|_| !flow.has_routed(visit)) {
                 let outcomes = flow.outcomes.entry(visit).or_default();
-                outcomes.insert(event.event_id);
+                outcomes.report(key, event.event_id);
             }
         }
         let fold = match event.event_type.as_str() {
@@ -1424,7 +1669,7 @@ impl WorkflowState {
             if let Some(other) = self.steps.keys().find(|n| seq == 1 && *n != "start") {
                 return Err(format!("flow recorded only after '{other}' had begun"));
             }
-            if !self.is_due(&flow, &fact, drained_frame(event))? {
+            if !self.is_due(&flow, &fact, Drained::of(event))? {
                 return Ok(Gate::Hold);
             }
             flow.accept(fact.clone()).map(|_| Gate::Fold)
@@ -1448,8 +1693,8 @@ impl WorkflowState {
     }
 
     /// Has the work `fact` is about been folded? An error if it contradicts it.
-    /// `frame` is the one whose claim found nothing, for a cursor's exit.
-    fn is_due(&self, flow: &Flow, fact: &Fact, frame: Option<i64>) -> Result<bool, String> {
+    /// `drained` is what a cursor's exit says about the claim that found nothing.
+    fn is_due(&self, flow: &Flow, fact: &Fact, drained: Option<Drained>) -> Result<bool, String> {
         let current = |visit: Vid| {
             let step = flow.step_of(visit).and_then(|name| self.steps.get(name));
             step.filter(|s| s.visit.unwrap_or_default() == visit)
@@ -1466,11 +1711,12 @@ impl WorkflowState {
                 // Two completions may race. The one the drive saw first counts.
                 let others = flow.outcomes.get(&routed.visit);
                 if step.completed_event_id == Some(routed.gen)
-                    || others.is_some_and(|ids| ids.contains(&routed.gen))
+                    || others.is_some_and(|all| all.names(routed.gen))
                 {
                     return Ok(true);
                 }
-                match flow.seen.contains(&routed.gen) {
+                let reported = others.is_some_and(|all| all.has(routed.gen));
+                match reported || flow.seen.contains(&routed.gen) {
                     true => Err(format!(
                         "event {} did not complete '{}'",
                         routed.gen, step.name
@@ -1491,20 +1737,40 @@ impl WorkflowState {
                         _ => Err(format!("'{}' has work to finish", step.name)),
                     };
                 }
-                let Some(frame) = frame else {
+                let Some(drained) = drained else {
                     return Err(format!("'{}' exits without a drained frame", step.name));
                 };
-                let Some((last, claim)) = step.cursor_frames.last_key_value() else {
+                let Some((&last, claim)) = step.cursor_frames.last_key_value() else {
                     return Ok(false);
                 };
-                if *last > frame || !claim.claim_rows.is_empty() {
+                if last > drained.frame || !claim.claim_rows.is_empty() {
                     return Err(format!("'{}' has work to finish", step.name));
                 }
-                Ok(
-                    *last == frame
-                        && claim.claim_completed
-                        && step.cursor_commands_in_flight() == 0,
-                )
+                if last < drained.frame || !claim.claim_completed {
+                    return Ok(false);
+                }
+                // The claim may not have reported at all: that is what the
+                // engine saw then, and rows that turn up later are refused
+                // (`reveals_rows_after_exit`). If the result is stored
+                // elsewhere, the engine must have read that very one.
+                match (&claim.claim_ref, drained.claim_ref) {
+                    (None, Some(_)) => return Ok(false),
+                    (Some(known), read) if read.as_ref() != Some(known) => {
+                        return Err(format!("'{}' exits with an unread claim", step.name));
+                    }
+                    _ => {}
+                }
+                for frame in 0..last {
+                    let frame = step.cursor_frames.get(&frame);
+                    match frame.and_then(CursorFrame::is_worked_off) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return Err(format!("'{}' went on after an empty claim", step.name));
+                        }
+                        None => return Ok(false),
+                    }
+                }
+                Ok(step.cursor_commands_in_flight() == 0)
             }
             _ => Ok(true),
         }
@@ -1571,7 +1837,10 @@ impl WorkflowState {
     fn fold_lifecycle(&mut self, event: &Event) {
         match event.event_type.as_str() {
             "playbook_started" => {
-                self.state = ExecutionState::InProgress;
+                // Clocks differ: the end may have been folded first.
+                if !self.state.is_terminal() {
+                    self.state = ExecutionState::InProgress;
+                }
                 self.started_at = Some(event.timestamp);
                 self.parent_execution_id = event.parent_execution_id;
 
@@ -2053,27 +2322,7 @@ impl WorkflowState {
                 // (above) flips to Completed.  This event's purpose
                 // here is data attachment only.
                 if let Some(name) = &event.node_name {
-                    // The claim's RETURNING rows arrive on call.done (not
-                    // command.completed).  Capture them into the frame.
                     let cid = extract_command_id(event);
-                    let rows = event
-                        .result
-                        .as_ref()
-                        .and_then(extract_user_data)
-                        .as_ref()
-                        .and_then(|d| d.get("rows"))
-                        .and_then(|r| r.as_array())
-                        .cloned();
-                    // References-in-state (noetl/ai-meta#101 phase 2): when the
-                    // claim is over budget the orchestrator kept the reference,
-                    // so there are no inline `rows` here.  Capture the URI so the
-                    // async pre-drive pass can resolve it into `claim_rows` —
-                    // otherwise the cursor would see 0 rows and wrongly DRAIN.
-                    let claim_ref = if rows.is_none() {
-                        event.result.as_ref().and_then(result_reference_uri)
-                    } else {
-                        None
-                    };
                     let step = self
                         .steps
                         .entry(name.clone())
@@ -2087,12 +2336,21 @@ impl WorkflowState {
                     if step.is_cursor {
                         if let Some(cid) = &cid {
                             if let Some((phase, frame)) = step.cursor_issued.get(cid).cloned() {
-                                if phase == "claim" {
-                                    let f = step.cursor_frames.entry(frame).or_default();
-                                    if let Some(rows) = rows {
-                                        f.claim_rows = rows;
-                                    } else if let Some(cref) = claim_ref {
-                                        f.claim_ref = Some(cref);
+                                // The claim's RETURNING rows arrive on call.done
+                                // (not command.completed).  Over budget they are
+                                // a reference (noetl/ai-meta#101 phase 2): keep
+                                // the URI, an async pass before the drive
+                                // resolves it.  The first report counts; the
+                                // rows of a claim never change after that.
+                                let f = step.cursor_frames.entry(frame).or_default();
+                                if phase == "claim" && !f.is_reported() {
+                                    match ClaimReport::of(event) {
+                                        Some(ClaimReport::Rows(rows)) => {
+                                            f.claim_empty = rows.is_empty();
+                                            f.claim_rows = rows;
+                                        }
+                                        Some(ClaimReport::Stored(uri)) => f.claim_ref = Some(uri),
+                                        None => {}
                                     }
                                 }
                             }
@@ -2153,6 +2411,13 @@ impl WorkflowState {
                         // noetl/server#669: one iteration failed. Record it,
                         // and fail the step only when its issued siblings have
                         // settled; until then it stays running and drains.
+                        // One that was held until the loop's `step.enter` came
+                        // must outlast a second delivery of that, like one
+                        // that was folded before it.
+                        let is_early = step.entered_at.is_some_and(|at| event.timestamp < at);
+                        if is_early && step.visit.is_none() {
+                            step.failed_command_ids.insert(failed_id.clone());
+                        }
                         step.failed_iteration_command_ids.insert(failed_id);
                         step.settle_loop_failure(event.timestamp);
                     } else {

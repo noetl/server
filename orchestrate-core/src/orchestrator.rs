@@ -19,8 +19,8 @@ use crate::playbook::{LoopMode, Playbook, Step};
 use crate::commands::{Command, CommandBuilder, IteratorMetadata};
 use crate::evaluator::{ConditionEvaluator, EvaluationResult};
 use crate::state::{
-    apply_set_mutations, extract_user_data, ExecutionState, StepInfo, StepState, WorkflowState,
-    CURSOR_FRAME_LIMITS_KEY,
+    apply_set_mutations, extract_user_data, ExecutionState, Progress, StepInfo, StepState,
+    WorkflowState, CURSOR_FRAME_LIMITS_KEY, UNREAD_ROWS,
 };
 use crate::template::{TemplateOptions, TemplateRenderer};
 
@@ -277,6 +277,12 @@ pub struct OrchestrationResult {
     pub completion_status: Option<CompletionStatus>,
     /// Events to emit.
     pub events_to_emit: Vec<EventToEmit>,
+    /// What the state this was decided from had folded. The server compares it
+    /// with what has been written since: a result with only commands carries
+    /// nothing else that could show that it is outdated. `None` from a plug-in
+    /// built before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Progress>,
 }
 
 /// Completion status for a workflow.
@@ -394,6 +400,19 @@ impl WorkflowOrchestrator {
         playbook: &Playbook,
         trigger_event_type: Option<&str>,
     ) -> CoreResult<OrchestrationResult> {
+        let result = self.decide(state, playbook, trigger_event_type)?;
+        Ok(OrchestrationResult {
+            input: Some(state.progress()),
+            ..result
+        })
+    }
+
+    fn decide(
+        &self,
+        state: &WorkflowState,
+        playbook: &Playbook,
+        trigger_event_type: Option<&str>,
+    ) -> CoreResult<OrchestrationResult> {
         debug!(
             "Evaluating execution {}, state: {}, trigger: {:?}",
             state.execution_id, state.state, trigger_event_type
@@ -410,6 +429,7 @@ impl WorkflowOrchestrator {
                 should_complete: false,
                 completion_status: None,
                 events_to_emit: vec![],
+                input: None,
             });
         }
 
@@ -429,6 +449,7 @@ impl WorkflowOrchestrator {
                     should_complete: false,
                     completion_status: None,
                     events_to_emit: vec![],
+                    input: None,
                 });
             }
         }
@@ -601,6 +622,7 @@ impl WorkflowOrchestrator {
                 should_complete: false,
                 completion_status: None,
                 events_to_emit: vec![],
+                input: None,
             },
         };
 
@@ -663,6 +685,7 @@ impl WorkflowOrchestrator {
             should_complete: false,
             completion_status: None,
             events_to_emit,
+            input: None,
         })
     }
 
@@ -705,6 +728,7 @@ impl WorkflowOrchestrator {
                     should_complete: false,
                     completion_status: None,
                     events_to_emit,
+                    input: None,
                 });
             }
 
@@ -722,6 +746,7 @@ impl WorkflowOrchestrator {
                     failed_steps: Some(failed_steps),
                 }),
                 events_to_emit,
+                input: None,
             });
         }
 
@@ -767,6 +792,7 @@ impl WorkflowOrchestrator {
                 should_complete: false,
                 completion_status: None,
                 events_to_emit,
+                input: None,
             });
         }
 
@@ -968,6 +994,12 @@ impl WorkflowOrchestrator {
                 if !frame.claim_completed {
                     continue; // claim in flight; its completion re-triggers us
                 }
+                if frame.is_unresolved() {
+                    // It did find rows: to end the loop here would lose them.
+                    return Err(CoreError::Validation(format!(
+                        "cursor loop '{step_name}': {UNREAD_ROWS}"
+                    )));
+                }
                 let k = frame.claim_rows.len();
                 if k == 0 && info.cursor_commands_in_flight() > 0 {
                     continue; // the exit says that nothing is left
@@ -976,13 +1008,17 @@ impl WorkflowOrchestrator {
                     // DRAIN — the claim found no more work.
                     let visit = info.visit.unwrap_or_default();
                     let (_, meta) = plan.commit(Op::Exit(visit), None).map_err(invalid_flow)?;
+                    // The frame whose claim found nothing. The fold accepts
+                    // the exit only if its claim did.
+                    let mut drained = serde_json::json!({
+                        "__cursor_drained": true,
+                        "frame": frame_idx,
+                    });
+                    if let Some(uri) = &frame.claim_ref {
+                        drained["claim_ref"] = uri.as_str().into();
+                    }
                     events_to_emit.push(EventToEmit {
-                        // The frame whose claim found nothing. The fold
-                        // accepts the exit only if its claim did.
-                        context: Some(serde_json::json!({
-                            "__cursor_drained": true,
-                            "frame": frame_idx,
-                        })),
+                        context: Some(drained),
                         result: Some(serde_json::json!({
                             "cursor": "drained",
                             "frames": frame_idx
@@ -1291,6 +1327,7 @@ impl WorkflowOrchestrator {
             should_complete,
             completion_status,
             events_to_emit,
+            input: None,
         })
     }
 
@@ -1523,6 +1560,7 @@ impl WorkflowOrchestrator {
                 failed_steps: Some(vec![step_name.to_string()]),
             }),
             events_to_emit,
+            input: None,
         })
     }
 }
@@ -4187,6 +4225,7 @@ workflow:
             should_complete: false,
             completion_status: None,
             events_to_emit: vec![],
+            input: None,
         };
 
         let json = serde_json::to_string(&result).unwrap();
