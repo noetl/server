@@ -23,6 +23,7 @@ pub mod env_flag;
 pub mod error;
 pub mod evaluator;
 pub mod event;
+mod flow;
 pub mod input_binding;
 pub mod orchestrator;
 pub mod parse;
@@ -30,3 +31,5 @@ pub mod playbook;
 pub mod resource_model;
 pub mod state;
 pub mod template;
+
+pub use flow::{EngineMeta, Fact, Flow, Land, Op, Path, Pick, Port, Routed, Stamp, Vid, Walk};

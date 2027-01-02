@@ -222,7 +222,7 @@ pub fn record_await_park(outcome: &str) {
 }
 
 /// Record one worker-driven drive event (`dispatched` / `applied` /
-/// `decode_error` / `skipped_in_flight`).
+/// `decode_error` / `skipped_in_flight` / `stale`).
 pub fn record_orchestrate_drive(stage: &str) {
     orchestrate_drive_total().with_label_values(&[stage]).inc();
 }

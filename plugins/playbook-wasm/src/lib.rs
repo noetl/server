@@ -39,6 +39,7 @@ use noetl_orchestrate_core::orchestrator::WorkflowOrchestrator;
 use noetl_orchestrate_core::playbook::{LoopMode, Playbook};
 use noetl_orchestrate_core::state::WorkflowState;
 use noetl_orchestrate_core::template::TemplateRenderer;
+use noetl_orchestrate_core::EngineMeta;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -276,14 +277,18 @@ fn drive_inner(
             .map_err(|e| e.to_string())?;
         let emitted = r.events_to_emit.len();
         for e in r.events_to_emit {
-            run.events.push(event(
+            let mut ev = event(
                 run.next_id,
                 &e.event_type,
                 e.node_name,
                 &e.status,
                 e.context,
                 e.result,
-            ));
+            );
+            // The fold reads the engine's routing records from `meta`, as on
+            // the server.
+            ev.meta = Some(EngineMeta::stored(e.meta.as_ref()));
+            run.events.push(ev);
             trigger = Some(e.event_type);
             run.next_id += 1;
         }
@@ -375,7 +380,13 @@ impl Run<'_> {
         let id = self.next_id;
         let cid = command_id(&c, id);
         let node = c.step_name.as_str();
-        self.events.push(command_event(id, "command.issued", node, "PENDING", &cid, None));
+        let mut issued = command_event(id, "command.issued", node, "PENDING", &cid, None);
+        // Like the server, keep the command's own metadata: it names the visit
+        // the command belongs to.
+        if let (Some(Value::Object(meta)), Some(Value::Object(extra))) = (issued.meta.as_mut(), c.metadata.as_ref()) {
+            meta.extend(extra.clone());
+        }
+        self.events.push(issued);
         self.events.push(command_event(
             id + 1,
             "call.done",

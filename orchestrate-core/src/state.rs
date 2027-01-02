@@ -2,12 +2,13 @@
 //!
 //! Provides state reconstruction for event-sourced workflow execution.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::event::Event;
+use crate::flow::{EngineMeta, Fact, Flow, Op, Routed, Stamp, Vid};
 
 /// Serde skip predicate for `i32` fields that default to 0.
 pub fn is_zero(v: &i32) -> bool {
@@ -333,29 +334,12 @@ pub struct StepInfo {
     /// value, so the digest still matches the live state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_frame_limits: Option<(i64, usize)>,
-    /// Positions of the `next` arcs this step took when it completed. Set only
-    /// when it left an arc whose target another branch could still reach, so
-    /// that the target was not skipped yet: later drives keep to this decision.
-    /// Read from a `ctx.updated` event under [`ROUTED_KEY`]; cleared when the
-    /// step is entered again. Omitted when `None`, so other executions keep
-    /// their state JSON and digest.
+    /// The visit this describes (noetl/server#680), see [`Flow`]. `None` until
+    /// the execution's first routing decision, and for a step that was only
+    /// reported as not chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routed_arcs: Option<Vec<usize>>,
+    pub visit: Option<Vid>,
 }
-
-/// The `ctx.updated` context key carrying [`StepInfo::routed_arcs`],
-/// `{"step": "<step>", "arcs": [<position>, ...]}`. Every top-level key of that
-/// context is the orchestrator's own, so a playbook cannot supply it.
-pub(crate) const ROUTED_KEY: &str = "routed";
-
-/// The `ctx.updated` context key carrying one [`WorkflowState::parked_routes`]
-/// entry, `{"step": "<waiting step>", "route": [["<step>", <position>], ...]}`.
-/// Like [`ROUTED_KEY`], out of reach of a playbook.
-pub(crate) const PARKED_KEY: &str = "parked";
-
-/// The `ctx.updated` context key, `true`, that sets
-/// [`WorkflowState::branch_ended`].
-pub(crate) const BRANCH_ENDED_KEY: &str = "branch_ended";
 
 /// The `step.enter` context key carrying a cursor loop's entry-resolved frame
 /// limits, `{"max_rows": N, "row_concurrency": M}` (noetl/server#617).
@@ -439,7 +423,7 @@ impl StepInfo {
             cursor_completed: std::collections::BTreeSet::new(),
             cursor_frames: std::collections::BTreeMap::new(),
             cursor_frame_limits: None,
-            routed_arcs: None,
+            visit: None,
         }
     }
 
@@ -547,10 +531,31 @@ impl StepInfo {
                     .any(|cid| !self.iteration_command_ids.contains(cid)))
     }
 
-    /// Does this event belong to an earlier pass of a re-entered loop?
+    /// Does this event belong to an earlier pass of a re-entered loop? A visit
+    /// knows its commands, so there [`WorkflowState::gate`] has decided.
     fn predates_loop_entry(&self, event: &Event) -> bool {
+        self.visit.is_none() && self.is_before_entry(event)
+    }
+
+    fn is_before_entry(&self, event: &Event) -> bool {
         self.loop_entry_event_id
             .is_some_and(|entry_id| event.event_id < entry_id)
+    }
+
+    /// Finished without a failure.
+    fn is_settled(&self) -> bool {
+        matches!(self.state, StepState::Completed | StepState::Skipped)
+    }
+
+    /// This step's next visit: a fresh start, except for what the previous one
+    /// left for others to read.
+    fn next_visit(&self, event: &Event) -> Self {
+        Self {
+            result: self.result.clone(),
+            uses_callback: self.uses_callback,
+            loop_entry_event_id: self.is_loop().then_some(event.event_id),
+            ..Self::new(&self.name)
+        }
     }
 
     /// Record a completed iteration and its `result`; a repeated command id
@@ -745,6 +750,12 @@ impl StepInfo {
         true
     }
 
+    fn skip(&mut self, event: &Event) {
+        self.state = StepState::Skipped;
+        self.entered_at = Some(event.timestamp);
+        self.completed_at = Some(event.timestamp);
+    }
+
     /// Apply a `command.claimed` / `command.started` transition, unless the
     /// step already finished. These events can be folded after the step's
     /// terminal one; letting them win would put a finished step back to
@@ -798,21 +809,11 @@ pub struct WorkflowState {
     /// `Utc::now()` loader fallback and varies across reconstructions.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub ctx_set_marks: HashMap<String, i64>,
-    /// Joins waiting for a walk that came through a guard-skipped step, and
-    /// so has no completed source to start it again: waiting step -> every arc
-    /// taken, as (step, position in its `next`), from the completed source to
-    /// the arc into it. Read from `ctx.updated` under [`PARKED_KEY`], removed
-    /// when the waiting step is entered or skipped. Kept per waiting step, not
-    /// on the skipped one: a loop may run or skip that one again meanwhile.
-    /// Omitted when empty, so other executions keep their state JSON and digest.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub parked_routes: BTreeMap<String, Vec<(String, usize)>>,
-    /// A walk through a skipped step came to its end, with nothing after it to
-    /// show for it, while the playbook could not complete yet. The playbook
-    /// completes once nothing is left to do. Read from `ctx.updated` under
-    /// [`BRANCH_ENDED_KEY`]. Omitted when false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub branch_ended: bool,
+    /// What was entered, skipped and chosen so far (noetl/server#680). `None`
+    /// until the first routing decision, so older executions keep their state
+    /// JSON and digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<Flow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -952,6 +953,42 @@ pub fn extract_command_id(event: &Event) -> Option<String> {
     None
 }
 
+/// What the fold does with an event.
+enum Gate {
+    /// Apply it to the steps and the context.
+    Fold,
+    /// It changes nothing (any more).
+    Ignore,
+    /// It depends on an event that is still to come.
+    Hold,
+}
+
+fn ends_playbook(event: &Event) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "playbook_completed"
+            | "playbook.completed"
+            | "playbook_failed"
+            | "playbook.failed"
+            | "playbook.cancelled"
+            | "playbook_cancelled"
+    )
+}
+
+/// The visit a `command.issued` belongs to, as its command was tagged.
+fn issuing_visit(event: &Event) -> Option<Vid> {
+    let meta = event.meta.as_ref();
+    let meta = meta.filter(|_| event.event_type == "command.issued")?;
+    meta.get("flow_visit")?.as_u64()
+}
+
+fn missing_cause(event: &Event) -> String {
+    format!(
+        "event {} ({}) depends on an event missing from the log",
+        event.event_id, event.event_type
+    )
+}
+
 impl WorkflowState {
     /// Create a new workflow state.
     pub fn new(execution_id: i64, catalog_id: i64) -> Self {
@@ -962,8 +999,7 @@ impl WorkflowState {
             steps: HashMap::new(),
             ctx: HashMap::new(),
             ctx_set_marks: HashMap::new(),
-            parked_routes: BTreeMap::new(),
-            branch_ended: false,
+            flow: None,
             workload: None,
             path: None,
             version: None,
@@ -986,9 +1022,38 @@ impl WorkflowState {
         let first = &events[0];
         let mut state = Self::new(first.execution_id, first.catalog_id);
 
-        // Process events in order
+        // Process events in order. A row that got ahead of one it depends on
+        // is put aside until that one is folded. A worker's rows depend on the
+        // issue of their command, and clocks differ between machines.
+        let mut to_issue: HashSet<String> = events
+            .iter()
+            .filter(|e| issuing_visit(e).is_some())
+            .filter_map(extract_command_id)
+            .collect();
+        let mut held: VecDeque<&Event> = VecDeque::new();
         for event in events {
-            state.apply_event(event);
+            held.push_back(event);
+            // Try what is held until a whole round changes nothing.
+            let mut left = held.len();
+            while left > 0 {
+                let Some(event) = held.pop_front() else {
+                    break;
+                };
+                let cid = extract_command_id(event).filter(|cid| to_issue.contains(cid));
+                let issue = event.event_type == "command.issued";
+                if (cid.is_some() && !issue) || !state.try_apply(event) {
+                    held.push_back(event);
+                    left -= 1;
+                    continue;
+                }
+                if let Some(cid) = cid {
+                    to_issue.remove(&cid);
+                }
+                left = held.len();
+            }
+        }
+        if let Some(event) = held.front() {
+            state.fault(missing_cause(event));
         }
 
         // Perf logging — native only.  `Instant` isn't portable to
@@ -1034,14 +1099,292 @@ impl WorkflowState {
     /// would create a phantom step and corrupt the drive state.
     pub const ORCHESTRATE_META_STEP: &'static str = "__orchestrate__";
 
+    /// Fold one more event. Events must come in order: a gap in the recorded
+    /// control flow is a fault ([`Flow::fault`]), which a fold over the whole
+    /// log may resolve.
     pub fn apply_event(&mut self, event: &Event) {
+        if self.precedes_issue(event) || !self.try_apply(event) {
+            self.fault(missing_cause(event));
+        }
+    }
+
+    /// Why this state must not be acted on, if so.
+    pub fn flow_fault(&self) -> Option<&str> {
+        self.flow.as_ref()?.fault.as_deref()
+    }
+
+    fn fault(&mut self, reason: String) {
+        let flow = self.flow.get_or_insert_with(Flow::default);
+        flow.fault.get_or_insert(reason);
+    }
+
+    /// Does `event` report on a command nobody has issued yet, as far as this
+    /// state knows?
+    fn precedes_issue(&self, event: &Event) -> bool {
+        let Some(flow) = self.flow.as_ref().filter(|f| f.fault.is_none()) else {
+            return false;
+        };
+        let elsewhere = ["start", Self::ORCHESTRATE_META_STEP];
+        event.event_type != "command.issued"
+            && !flow.seen.contains(&event.event_id)
+            && matches!(&event.node_name, Some(name) if !elsewhere.contains(&name.as_str()))
+            && extract_command_id(event).is_some_and(|cid| !flow.owners.contains_key(&cid))
+    }
+
+    /// Fold `event`. False if it depends on one that has not been folded.
+    fn try_apply(&mut self, event: &Event) -> bool {
         // Ignore the worker-driven orchestrate meta-command's own events: they
         // drive the execution but are not workflow steps. Without this, a
         // `command.issued`/`command.completed` for `__orchestrate__` would
         // phantom-create a step in `self.steps` (noetl/ai-meta#108).
         if event.node_name.as_deref() == Some(Self::ORCHESTRATE_META_STEP) {
-            return;
+            return true;
         }
+        if self.flow_fault().is_some() && !ends_playbook(event) {
+            return true;
+        }
+        let gate = match EngineMeta::stamp(event.meta.as_ref()) {
+            None => self.gate(event),
+            Some(stamp) => stamp.and_then(|stamp| self.fold_stamped(event, stamp)),
+        };
+        match gate {
+            Ok(Gate::Fold) => self.fold_lifecycle(event),
+            Ok(Gate::Ignore) => {}
+            Ok(Gate::Hold) => return false,
+            Err(reason) => self.fault(format!("event {}: {reason}", event.event_id)),
+        }
+        true
+    }
+
+    /// What to do with a row that carries no stamp. Before the first routing
+    /// decision everything is folded as it comes. From then on each row counts
+    /// once, and only for the visit it belongs to.
+    fn gate(&mut self, event: &Event) -> Result<Gate, String> {
+        let tag = issuing_visit(event);
+        let Some(flow) = self.flow.as_mut() else {
+            return Ok(match tag {
+                Some(_) => Gate::Hold,
+                None => Gate::Fold,
+            });
+        };
+        if ends_playbook(event) {
+            return Ok(Gate::Fold);
+        }
+        if flow.seen.contains(&event.event_id) {
+            return Ok(Gate::Ignore);
+        }
+        let cid = extract_command_id(event);
+        let owner = cid.as_ref().and_then(|cid| flow.owners.get(cid)).copied();
+        let name = event.node_name.as_deref();
+        // Everything up to the first stamp was folded before it. Only `start`
+        // can have been at work, and this is a repetition.
+        let recorded_from = flow.seen.first().copied();
+        if owner.or(tag).is_none()
+            && matches!(name, None | Some("start"))
+            && recorded_from.is_some_and(|first| event.event_id <= first)
+        {
+            return Ok(Gate::Ignore);
+        }
+        if event.event_type == "playbook_started" && self.started_at.is_some() {
+            return Ok(Gate::Ignore);
+        }
+        let Some(name) = name else {
+            flow.seen.insert(event.event_id);
+            return Ok(Gate::Fold);
+        };
+        let step = self.steps.get(name);
+        let visit = step.and_then(|s| s.visit);
+        if tag.is_some_and(|tag| flow.step_of(tag).is_none()) {
+            return Ok(Gate::Hold);
+        }
+        flow.seen.insert(event.event_id);
+        let fold = match event.event_type.as_str() {
+            "command.issued" => {
+                let issued_by = tag.or(visit);
+                if owner.is_some() {
+                    return Ok(Gate::Ignore);
+                }
+                if let (Some(cid), Some(visit)) = (cid, issued_by) {
+                    flow.owners.insert(cid, visit);
+                }
+                issued_by == visit && !step.is_some_and(StepInfo::is_settled)
+            }
+            "step.enter" | "step_enter" | "step.skipped" | "step_skipped"
+                if EngineMeta::is_engine(event.meta.as_ref()) =>
+            {
+                return Err(format!(
+                    "{} of '{name}' carries no flow stamp; was it written by an older server?",
+                    event.event_type
+                ));
+            }
+            // A worker's own; the visit has begun.
+            "step.enter" | "step_enter" | "step_started" => visit.is_none(),
+            "step.skipped" | "step_skipped" => step.is_none_or(|s| s.state == StepState::Pending),
+            kind => match (owner, step) {
+                (Some(owner), _) if Some(owner) != visit => false,
+                (None, Some(step)) if step.is_before_entry(event) => false,
+                (_, Some(step)) if visit.is_some() && step.is_settled() => match kind {
+                    "command.failed" | "action_failed" | "step_failed" => {
+                        step.state == StepState::Completed
+                    }
+                    // The data of a completion that overtook it. Once the
+                    // step has routed, its result stays as it was.
+                    "call.done" | "action_done" => visit.is_some_and(|v| !flow.has_routed(v)),
+                    _ => false,
+                },
+                _ => true,
+            },
+        };
+        Ok(if fold { Gate::Fold } else { Gate::Ignore })
+    }
+
+    /// Fold a row the engine stamped: record the fact and apply it to the step.
+    fn fold_stamped(&mut self, event: &Event, stamp: Stamp) -> Result<Gate, String> {
+        let payload = event
+            .result
+            .as_ref()
+            .and_then(|r| r.get("context"))
+            .or(event.context.as_ref());
+        let routed = match stamp.op {
+            Op::Route => {
+                let routed = payload.and_then(|p| p.get("routed")).cloned();
+                let routed: Routed = serde_json::from_value(routed.unwrap_or_default())
+                    .map_err(|e| format!("unreadable routing decision: {e}"))?;
+                let outer = |key: &str| payload.and_then(|p| p.get(key)).cloned();
+                if outer("step") != Some(routed.step.as_str().into())
+                    || outer("gen") != Some(routed.gen.into())
+                {
+                    return Err("routing decision contradicts its row".to_string());
+                }
+                Some(routed)
+            }
+            _ => None,
+        };
+        let fact = Fact {
+            op: stamp.op,
+            routed,
+        };
+        let next = self.flow.as_ref().map_or(1, Flow::next_seq);
+        if stamp.seq > next {
+            return Ok(Gate::Hold);
+        }
+        let seq = stamp.seq;
+        let mut flow = self.flow.take().unwrap_or_default();
+        let checked = flow.check_row(event, &fact).and_then(|()| {
+            if seq < next {
+                let same = flow.facts[seq as usize - 1] == fact;
+                return match same {
+                    true => Ok(Gate::Ignore),
+                    false => Err(format!("conflicts with recorded flow fact {seq}")),
+                };
+            }
+            if let Some(other) = self.steps.keys().find(|n| seq == 1 && *n != "start") {
+                return Err(format!("flow recorded only after '{other}' had begun"));
+            }
+            if !self.is_due(&flow, &fact)? {
+                return Ok(Gate::Hold);
+            }
+            flow.accept(fact.clone()).map(|_| Gate::Fold)
+        });
+        if seq == 1 && matches!(checked, Ok(Gate::Fold)) {
+            flow.seen.insert(event.event_id);
+            if let Some(start) = self.steps.get_mut("start") {
+                start.visit = Some(0);
+            }
+        }
+        self.flow = (!flow.facts.is_empty()).then_some(flow);
+        match checked? {
+            Gate::Fold => self.apply_fact(event, seq, &fact),
+            other => return Ok(other),
+        }
+        Ok(Gate::Ignore)
+    }
+
+    /// Has the work `fact` is about been folded? An error if it contradicts it.
+    fn is_due(&self, flow: &Flow, fact: &Fact) -> Result<bool, String> {
+        let current = |visit: Vid| {
+            let step = flow.step_of(visit).and_then(|name| self.steps.get(name));
+            step.filter(|s| s.visit.unwrap_or_default() == visit)
+        };
+        Ok(match (&fact.op, &fact.routed) {
+            // Two completions may race. The one the drive saw first counts.
+            (Op::Route, Some(routed)) => current(routed.visit).is_some_and(|step| {
+                step.state == StepState::Completed
+                    && (routed.visit == 0
+                        || step.completed_event_id == Some(routed.gen)
+                        || flow.seen.contains(&routed.gen))
+            }),
+            (Op::Exit(visit), _) => match current(*visit) {
+                None => false,
+                Some(step) if step.is_settled() => {
+                    return Err(format!("'{}' has already finished", step.name));
+                }
+                Some(step) if step.is_cursor || step.iterations_expected == Some(0) => true,
+                Some(step) => return Err(format!("'{}' has work to finish", step.name)),
+            },
+            _ => true,
+        })
+    }
+
+    /// Carry an accepted fact over to the step it is about.
+    fn apply_fact(&mut self, event: &Event, seq: u64, fact: &Fact) {
+        let name = match (&fact.op, &event.node_name) {
+            (Op::Route, _) => {
+                let routed = fact.routed.as_ref().expect("a route has a decision");
+                if let Some(step) = self.steps.get_mut(&routed.step) {
+                    step.completed_event_id = Some(routed.gen);
+                }
+                return;
+            }
+            (_, Some(name)) => name,
+            _ => return,
+        };
+        let step = self
+            .steps
+            .entry(name.clone())
+            .or_insert_with(|| StepInfo::new(name));
+        match &fact.op {
+            Op::Enter(_) => {
+                // Without a visit, rows of this one got here before it.
+                if step.visit.is_some() || step.is_settled() {
+                    *step = step.next_visit(event);
+                }
+                step.visit = None;
+                self.fold_lifecycle(event);
+                if let Some(step) = self.steps.get_mut(name) {
+                    step.visit = Some(seq);
+                }
+            }
+            Op::Walk(_) => {
+                *step = step.next_visit(event);
+                step.visit = Some(seq);
+                step.skip(event);
+            }
+            Op::Exclude(_) => {
+                if step.state == StepState::Pending {
+                    step.skip(event);
+                }
+            }
+            // A failure wins over the drain.
+            Op::Exit(_) if step.has_iteration_failures() => {
+                step.settle_loop_failure(event.timestamp);
+            }
+            Op::Exit(_) => {
+                step.state = StepState::Completed;
+                step.completed_at = Some(event.timestamp);
+                step.completed_event_id = Some(event.event_id);
+                step.result = Some(match step.cursor_frames.keys().next_back() {
+                    _ if !step.is_cursor => serde_json::json!([]),
+                    frame => serde_json::json!({ "cursor": "drained", "frames": frame }),
+                });
+            }
+            Op::Route => unreachable!("returned above"),
+        }
+    }
+
+    /// Fold an event into the steps and the context, without regard to
+    /// [`Self::flow`].
+    fn fold_lifecycle(&mut self, event: &Event) {
         match event.event_type.as_str() {
             "playbook_started" => {
                 self.state = ExecutionState::InProgress;
@@ -1100,26 +1443,6 @@ impl WorkflowState {
                     .and_then(|r| r.get("context"))
                     .or(event.context.as_ref());
                 if let Some(payload) = payload {
-                    if let Some(routed) = payload.get(ROUTED_KEY) {
-                        let step = routed.get("step").and_then(|v| v.as_str());
-                        if let Some(step) = step.and_then(|name| self.steps.get_mut(name)) {
-                            step.routed_arcs = routed
-                                .get("arcs")
-                                .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        }
-                    }
-                    if let Some(parked) = payload.get(PARKED_KEY) {
-                        let step = parked.get("step").and_then(|v| v.as_str());
-                        let route = parked
-                            .get("route")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        if let (Some(step), Some(route)) = (step, route) {
-                            self.parked_routes.insert(step.to_string(), route);
-                        }
-                    }
-                    if payload.get(BRANCH_ENDED_KEY) == Some(&serde_json::Value::Bool(true)) {
-                        self.branch_ended = true;
-                    }
                     if let Some(serde_json::Value::Object(values)) = payload.get("values") {
                         // Latest-wins fold: a later iteration's value
                         // overwrites the earlier one.  `start`'s
@@ -1129,12 +1452,12 @@ impl WorkflowState {
                         for (key, val) in values {
                             self.ctx.insert(key.clone(), val.clone());
                         }
-                    }
-                    // Record which completion this persisted, so the
-                    // orchestrator emits a step's `set:` only once per
-                    // completion (idempotent emission).
-                    if let Some(step) = payload.get("step").and_then(|v| v.as_str()) {
-                        if let Some(gen) = payload.get("gen").and_then(|v| v.as_i64()) {
+                        // Record which completion this persisted, so the
+                        // orchestrator emits a step's `set:` only once per
+                        // completion (idempotent emission).
+                        let step = payload.get("step").and_then(|v| v.as_str());
+                        let gen = payload.get("gen").and_then(|v| v.as_i64());
+                        if let (Some(step), Some(gen)) = (step, gen) {
                             self.ctx_set_marks.insert(step.to_string(), gen);
                         }
                     }
@@ -1150,8 +1473,6 @@ impl WorkflowState {
                         return;
                     }
                     step.entered_at = Some(event.timestamp);
-                    self.parked_routes.remove(name);
-                    step.routed_arcs = None;
                     // R3b iterator fan-out: orchestrator stamps the
                     // iteration total onto the step.enter event so
                     // state reconstruction knows how many
@@ -1313,10 +1634,7 @@ impl WorkflowState {
                     if step.predates_loop_entry(event) {
                         return;
                     }
-                    step.state = StepState::Skipped;
-                    self.parked_routes.remove(name);
-                    step.entered_at = Some(event.timestamp);
-                    step.completed_at = Some(event.timestamp);
+                    step.skip(event);
                 }
             }
             "command.issued" => {

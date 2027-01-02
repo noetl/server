@@ -31,13 +31,13 @@ const AGGREGATE_TYPE: &str = "orchestrator_workflow_state";
 /// Never inside `WorkflowState`, whose canonical digest must not move.
 ///
 /// Bump it when `WorkflowState::apply_event` starts to track something that an
-/// older snapshot cannot supply, and extend [`must_refold`] to say which old
-/// snapshots are then unusable.
+/// older snapshot cannot supply; [`must_refold`] then rejects the old ones.
 ///
 /// - absent (0): before orchestrate-core 0.3.9; a loop's per-iteration
 ///   failures and parked iterations are not recorded.
 /// - 1: they are (noetl/server#669).
-pub const FOLD_VERSION: i64 = 1;
+/// - 2: the recorded control flow is kept (`WorkflowState::flow`).
+pub const FOLD_VERSION: i64 = 2;
 
 /// Where [`FOLD_VERSION`] is stored.
 pub const FOLD_VERSION_KEY: &str = "fold_version";
@@ -463,16 +463,14 @@ async fn load_incumbent(pool: &DbPool, execution_id: i64) -> AppResult<Option<Lo
     }))
 }
 
-/// Must a rebuild ignore this snapshot and fold the whole log instead
-/// (noetl/server#669)?
+/// Must a rebuild ignore this snapshot and fold the whole log instead?
 ///
-/// True for one written before [`FOLD_VERSION`] 1 that holds any loop step,
-/// even a completed one. That fold kept no failed command ids, let a sibling's
-/// `command.started` overwrite `Failed`, and counted a parked iteration as
-/// completed. An iteration may therefore have failed, or still be running, with
-/// no trace in the state.
-pub fn must_refold(fold_version: i64, state: &WorkflowState) -> bool {
-    fold_version < 1 && state.steps.values().any(|s| s.is_loop())
+/// True for every snapshot older than [`FOLD_VERSION`]. Version 0 may hide a
+/// loop failure (noetl/server#669). Versions 0 and 1 drop the recorded control
+/// flow, so a waiting join would be lost. The state itself cannot show that
+/// something was dropped.
+pub fn must_refold(fold_version: i64) -> bool {
+    fold_version < FOLD_VERSION
 }
 
 /// Diagnostic: run the recovery read BOTH ways and compare what control flow
@@ -537,58 +535,14 @@ mod tests {
 
     /// noetl/server#669: which snapshots a rebuild must not fold onto.
     #[test]
-    fn a_legacy_snapshot_with_a_loop_is_refolded() {
-        use super::{fold_version_of, must_refold, snapshot_meta, WorkflowState};
-        use noetl_orchestrate_core::state::{StepInfo, StepState};
-
-        // The two metas a load can see: before the marker, and written now.
-        let legacy = fold_version_of(&serde_json::json!({
-            "applied_count": 7, "routing_meta": null
-        }));
-        let current = fold_version_of(&snapshot_meta(7, None));
-        assert_eq!((legacy, current), (0, super::FOLD_VERSION));
-        // An unreadable `meta` column loads as null: treat it as unmarked.
+    fn every_older_snapshot_is_refolded() {
+        use super::{fold_version_of, must_refold, snapshot_meta, FOLD_VERSION, FOLD_VERSION_KEY};
+        let v1 = fold_version_of(&serde_json::json!({ FOLD_VERSION_KEY: 1 }));
+        let unmarked = fold_version_of(&serde_json::json!({ "applied_count": 7 }));
+        assert_eq!((unmarked, v1, FOLD_VERSION), (0, 1, 2));
         assert_eq!(fold_version_of(&serde_json::Value::Null), 0);
-
-        let state_with = |edit: fn(&mut StepInfo)| {
-            let mut state = WorkflowState::new(1, 1);
-            let mut step = StepInfo::new("s");
-            step.iterations_expected = Some(3);
-            edit(&mut step);
-            state.steps.insert("s".to_string(), step);
-            state
-        };
-
-        // A failure hidden by a sibling's `command.started`, with no error
-        // string: nothing in the state shows it.
-        let loops = [
-            state_with(|s| s.state = StepState::CommandStarted),
-            state_with(|s| s.state = StepState::Failed),
-            // May have counted a parked iteration as completed.
-            state_with(|s| s.state = StepState::Completed),
-            state_with(|s| {
-                s.iterations_expected = None;
-                s.is_cursor = true;
-                s.state = StepState::CommandStarted;
-            }),
-            state_with(|s| {
-                s.iterations_expected = None;
-                s.is_cursor = true;
-                s.state = StepState::Completed;
-            }),
-        ];
-        for state in &loops {
-            assert!(state.steps["s"].error.is_none());
-            assert!(must_refold(legacy, state));
-            assert!(!must_refold(current, state));
-        }
-
-        // Plain steps are complete even in an old one.
-        for step_state in [StepState::Completed, StepState::Failed] {
-            let mut state = state_with(|s| s.iterations_expected = None);
-            state.steps.get_mut("s").unwrap().state = step_state;
-            assert!(!must_refold(legacy, &state));
-        }
+        assert!(must_refold(unmarked) && must_refold(v1));
+        assert!(!must_refold(fold_version_of(&snapshot_meta(7, None))));
     }
 
     /// The marker rides beside the state, never in it: the state's digest is

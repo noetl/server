@@ -327,6 +327,78 @@ workflow:
         assert!(steps.contains(&"err_cb"), "expected err_cb command, got {steps:?}");
     }
 
+    /// The engine's routing records travel in `events_to_emit[..].meta`: both
+    /// entry points must hand them to the host as the native drive does.
+    #[test]
+    fn routing_records_cross_the_boundary() {
+        let yaml = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next:
+      spec: { mode: inclusive }
+      arcs: [ { step: a }, { step: b } ]
+  - step: a
+    when: "{{ false }}"
+    tool: { kind: noop }
+    next: [ { step: j } ]
+  - step: b
+    tool: { kind: noop }
+    next: [ { step: j } ]
+  - step: j
+    tool: { kind: noop }
+"#;
+        let playbook: Playbook = serde_yaml::from_str(yaml).unwrap();
+        let events: Vec<Event> = ["playbook_started", "command.issued", "command.completed"]
+            .iter()
+            .zip(1..)
+            .map(|(event_type, id)| {
+                let command = (id > 1).then(|| serde_json::json!({ "command_id": "c1" }));
+                serde_json::from_value(serde_json::json!({
+                    "event_id": id, "execution_id": 1, "catalog_id": 2,
+                    "event_type": event_type,
+                    "node_name": command.as_ref().map(|_| "start"),
+                    "status": "", "context": null, "result": null, "meta": command,
+                    "timestamp": "1970-01-01T00:00:00Z",
+                    "parent_execution_id": null, "attempt": null,
+                }))
+                .expect("event")
+            })
+            .collect();
+        let trigger = Some("command.completed".to_string());
+        let native = WorkflowOrchestrator::new()
+            .evaluate(&events, &playbook, trigger.as_deref())
+            .expect("native evaluate ok");
+        let want = serde_json::to_value(&native.events_to_emit).unwrap();
+        let skip = want.as_array().unwrap().iter().find(|e| e["event_type"] == "step.skipped");
+        assert!(skip.expect("`a` is skipped")["meta"]["flow"]["seq"].is_u64());
+
+        let state = serde_json::to_vec(&OrchestrateStateInput {
+            state: WorkflowState::from_events(&events).expect("build state"),
+            latest_ts: events.last().map(|e| e.timestamp),
+            playbook: playbook.clone(),
+            trigger_event_type: trigger.clone(),
+            atomic_item_context: false,
+            template_strict_types: false,
+        })
+        .unwrap();
+        let log = serde_json::to_vec(&OrchestrateInput {
+            events,
+            playbook,
+            trigger_event_type: trigger,
+            atomic_item_context: false,
+            template_strict_types: false,
+        })
+        .unwrap();
+        for output in [orchestrate(&log), orchestrate_state(&state)] {
+            let result: OrchestrationResult = serde_json::from_slice(&output).expect("a result");
+            assert_eq!(serde_json::to_value(&result.events_to_emit).unwrap(), want);
+        }
+    }
+
     /// The **state** path (used by the in-server shadow): `orchestrate_state`
     /// reproduces native `evaluate_state` on the same `WorkflowState`.
     #[test]

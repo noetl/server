@@ -247,6 +247,12 @@ pub struct ExecOrchState {
     /// that 8s wait into an immediate re-dispatch.  In-memory only, like the
     /// guard it shadows; a server restart re-derives the drive from the log.
     pub orchestrate_retrigger_pending: bool,
+    /// Highest control-flow sequence number this server has written. A drive
+    /// result that starts at or below it was computed from an older log and
+    /// is dropped. In-memory only, like the in-flight guard it backs up.
+    pub applied_flow_seq: u64,
+    /// Since when `state` has lacked a row its recorded control flow needs.
+    pub flow_fault_since: Option<std::time::Instant>,
     // ⚠ `consecutive_reconcile_noops` USED to live here and was removed on
     // 2026-09-24. Storing the budget in this slot was the defect: there are six
     // `orch_cache.evict` sites and each reset it to zero, so it never reached

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tracing::{debug, error, info, warn};
 
+use noetl_orchestrate_core::EngineMeta;
+
 use crate::error::{AppError, AppResult};
 use crate::sanitize::sanitize_sensitive_data;
 use crate::state::AppState;
@@ -630,6 +632,8 @@ pub(crate) async fn normalize_event_to_row(
         .clone()
         .unwrap_or_else(|| serde_json::json!({}));
     if let serde_json::Value::Object(ref mut map) = meta {
+        // Only the engine's own writer may record control flow.
+        EngineMeta::strip_reserved(map);
         map.insert(
             "actionable".to_string(),
             serde_json::json!(request.actionable),
@@ -2755,12 +2759,11 @@ async fn rebuild_state_uncached(
     keep_refs: bool,
 ) -> AppResult<RebuildResult> {
     use crate::services::orch_snapshot;
-    // noetl/server#669: a loop in a snapshot written before failures were
-    // tracked per iteration may hide one. Rebuild from the log instead, as
-    // for a snapshot that no longer deserialises.
+    // A snapshot from an older fold lacks records this one needs. Rebuild from
+    // the log instead, as for a snapshot that no longer deserialises.
     let snapshot = orch_snapshot::load_latest(pool, result_store, execution_id)
         .await?
-        .filter(|snap| !orch_snapshot::must_refold(snap.fold_version, &snap.state));
+        .filter(|snap| !orch_snapshot::must_refold(snap.fold_version));
     match snapshot {
         Some(snap) => {
             // Events after the snapshot: newer by id, OR (straggler) below the
@@ -2814,6 +2817,15 @@ async fn rebuild_state_uncached(
             let snapshot_applied_count =
                 snapshot_base_count(snap.version, snap.applied_count, folded_count);
             let ws = fold_after_snapshot(snap.state, snap.version, &core);
+            if let Some(reason) = ws.flow_fault() {
+                // The snapshot may have been taken before a late row that the
+                // window does not reach. The whole log settles it.
+                warn!(
+                    execution_id,
+                    reason, "snapshot and newer events do not connect; folding the whole log"
+                );
+                return rebuild_state_from_log(pool, result_store, execution_id, keep_refs).await;
+            }
             Ok(RebuildResult {
                 state: ws,
                 last_event_id,
@@ -2823,35 +2835,43 @@ async fn rebuild_state_uncached(
                 folded_count,
             })
         }
-        None => {
-            let mut all_events = parse_event_rows(
-                sqlx::query(&format!(
-                    "{ORCH_EVENT_COLS} WHERE execution_id = $1 ORDER BY event_id ASC"
-                ))
-                .bind(execution_id)
-                .fetch_all(pool)
-                .await?,
-            );
-            hydrate_result_references(&mut all_events, result_store, keep_refs).await;
-            let state = crate::engine::state::WorkflowState::from_events(
-                &all_events.iter().map(Into::into).collect::<Vec<_>>(),
-            )
-            .ok_or_else(|| AppError::Validation("No events found for execution".to_string()))?;
-            let last_event_id = all_events.last().map(|e| e.event_id).unwrap_or(0);
-            let routing_meta = all_events
-                .iter()
-                .find(|e| e.event_type == "playbook_started")
-                .and_then(|e| e.meta.clone());
-            Ok(RebuildResult {
-                state,
-                last_event_id,
-                snapshot_version: 0,
-                snapshot_applied_count: 0,
-                routing_meta,
-                folded_count: all_events.len() as i64,
-            })
-        }
+        None => rebuild_state_from_log(pool, result_store, execution_id, keep_refs).await,
     }
+}
+
+/// Fold the whole event log of an execution.
+async fn rebuild_state_from_log(
+    pool: &crate::db::DbPool,
+    result_store: &crate::services::result_store::ResultStoreService,
+    execution_id: i64,
+    keep_refs: bool,
+) -> AppResult<RebuildResult> {
+    let mut all_events = parse_event_rows(
+        sqlx::query(&format!(
+            "{ORCH_EVENT_COLS} WHERE execution_id = $1 ORDER BY event_id ASC"
+        ))
+        .bind(execution_id)
+        .fetch_all(pool)
+        .await?,
+    );
+    hydrate_result_references(&mut all_events, result_store, keep_refs).await;
+    let state = crate::engine::state::WorkflowState::from_events(
+        &all_events.iter().map(Into::into).collect::<Vec<_>>(),
+    )
+    .ok_or_else(|| AppError::Validation("No events found for execution".to_string()))?;
+    let last_event_id = all_events.last().map(|e| e.event_id).unwrap_or(0);
+    let routing_meta = all_events
+        .iter()
+        .find(|e| e.event_type == "playbook_started")
+        .and_then(|e| e.meta.clone());
+    Ok(RebuildResult {
+        state,
+        last_event_id,
+        snapshot_version: 0,
+        snapshot_applied_count: 0,
+        routing_meta,
+        folded_count: all_events.len() as i64,
+    })
 }
 
 // ── Chain-walk state builder (RFC noetl/ai-meta#115 Phase 3) ─────────────────
@@ -3930,6 +3950,16 @@ async fn dispatch_offserver_stateless_drive(
     Ok(0)
 }
 
+/// How long a server-side drive waits for the rows that the recorded control
+/// flow builds on, before it gives the execution up. A stream delivers them
+/// within seconds.
+const FLOW_FAULT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Why the cached state's recorded control flow cannot be trusted, if so.
+fn flow_fault(cache: &crate::state::ExecOrchState) -> Option<&str> {
+    cache.state.as_ref()?.flow_fault()
+}
+
 /// Orchestrator trigger.  `force_count` is set by the background reconcile
 /// poller ([`spawn_orchestrator_reconciler`]): it forces a fresh consistency
 /// `COUNT` (bypassing the throttle) and proceeds to evaluate even when no new
@@ -4252,6 +4282,21 @@ pub(crate) async fn trigger_orchestrator_inner(
                 .map(|e| e.event_id)
                 .unwrap_or(cache.last_event_id);
         }
+
+        // Applied one by one, a row can arrive before the one it builds on.
+        // The incremental fold does not guess: it marks the state, and a
+        // rebuild folds the rows in their causal order.
+        if !did_rebuild && flow_fault(&cache).is_some() {
+            let r = rebuild_state(
+                pool,
+                &result_store,
+                execution_id,
+                state.config.refs_in_state,
+            )
+            .await?;
+            install_event_scan_rebuild(&mut cache, &mut total, r);
+            did_rebuild = true;
+        }
     } // end event-scan state construction (`if !chain_built`)
 
     // Terminal-state guard (noetl/ai-meta#113 facet 2).  A cancel
@@ -4293,6 +4338,24 @@ pub(crate) async fn trigger_orchestrator_inner(
             "No new events to evaluate — orchestrator exit early"
         );
         return Ok(0);
+    }
+
+    // A row the recorded control flow builds on may still be on its way from the
+    // stream to the table. Wait for it: the reconcile poller comes back. Past
+    // the grace period the drive below fails the execution with the reason.
+    if let Some(reason) = flow_fault(&cache).map(str::to_string) {
+        let since = *cache
+            .flow_fault_since
+            .get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() < FLOW_FAULT_GRACE {
+            warn!(
+                execution_id,
+                reason, "recorded control flow is incomplete; waiting for the missing events"
+            );
+            return Ok(0);
+        }
+    } else {
+        cache.flow_fault_since = None;
     }
 
     // Persist a snapshot once enough events have accrued since the last one,
@@ -4589,6 +4652,15 @@ pub(crate) async fn trigger_orchestrator_inner(
         .map(crate::handlers::execute::CommandRouting::from_started_meta)
         .unwrap_or_default();
 
+    if is_stale_drive(cache.applied_flow_seq, &result) {
+        crate::metrics::record_orchestrate_drive("stale");
+        warn!(
+            execution_id,
+            "drive was computed from an outdated event log; dropped, reconcile will re-drive"
+        );
+        return Ok(0);
+    }
+
     // 4-6. Apply the orchestration result — emit pure events, issue commands,
     // write the terminal event. Extracted (noetl/ai-meta#108) so the
     // worker-driven drive can apply a result computed on a worker identically.
@@ -4611,8 +4683,16 @@ pub(crate) async fn trigger_orchestrator_inner(
         state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
         state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
         state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
+        return Ok(commands_generated);
     }
 
+    if let Some((_, last)) = stamped_range(&result) {
+        cache.applied_flow_seq = last;
+    }
+    drop(cache);
+    if ends_a_loop(&result) {
+        spawn_redrive(state, execution_id);
+    }
     Ok(commands_generated)
 }
 
@@ -4646,37 +4726,7 @@ async fn apply_orchestration_result(
     let mut fused: Vec<crate::handlers::event_write::EventRow> = Vec::new();
     for emit in &result.events_to_emit {
         let event_id = state.snowflake.generate()?;
-        let event_status = if emit.status.is_empty() {
-            "STARTED".to_string()
-        } else {
-            emit.status.clone()
-        };
-
-        // Compose the constraint-compliant {status, context} result
-        // envelope when context is present, else {status} alone.
-        let result_obj = match &emit.context {
-            Some(serde_json::Value::Object(_)) => serde_json::json!({
-                "status": event_status,
-                "context": emit.context.clone().unwrap(),
-            }),
-            _ => serde_json::json!({"status": event_status}),
-        };
-
-        // CQRS write-path chokepoint (#103 2d-3).
-        let mut ev = crate::handlers::event_write::EventRow::new(
-            event_id,
-            execution_id,
-            catalog_id,
-            emit.event_type.clone(),
-            event_status.clone(),
-            chrono::Utc::now(),
-        )
-        .with_result(result_obj.clone())
-        .with_meta(serde_json::json!({"emitted_by": "orchestrator"}))
-        .with_parent_event_id(trigger_event_id);
-        if let Some(n) = emit.node_name.as_deref() {
-            ev = ev.with_node(n);
-        }
+        let ev = engine_event_row(event_id, execution_id, catalog_id, trigger_event_id, emit);
         if fuse {
             fused.push(ev);
             continue;
@@ -4735,6 +4785,94 @@ async fn apply_orchestration_result(
     }
 
     Ok(commands_generated)
+}
+
+/// The `noetl.event` row for one event a drive emitted. Its `meta` carries the
+/// engine's control-flow stamp, which the fold needs back unchanged.
+fn engine_event_row(
+    event_id: i64,
+    execution_id: i64,
+    catalog_id: i64,
+    trigger_event_id: i64,
+    emit: &noetl_orchestrate_core::orchestrator::EventToEmit,
+) -> crate::handlers::event_write::EventRow {
+    let status = if emit.status.is_empty() {
+        "STARTED"
+    } else {
+        emit.status.as_str()
+    };
+    // The constraint-compliant {status, context} result envelope when context
+    // is present, else {status} alone.
+    let result = match &emit.context {
+        Some(context @ serde_json::Value::Object(_)) => {
+            serde_json::json!({ "status": status, "context": context })
+        }
+        _ => serde_json::json!({ "status": status }),
+    };
+    let ev = crate::handlers::event_write::EventRow::new(
+        event_id,
+        execution_id,
+        catalog_id,
+        emit.event_type.clone(),
+        status,
+        chrono::Utc::now(),
+    )
+    .with_result(result)
+    .with_meta(EngineMeta::stored(emit.meta.as_ref()))
+    .with_parent_event_id(trigger_event_id);
+    match emit.node_name.as_deref() {
+        Some(n) => ev.with_node(n),
+        None => ev,
+    }
+}
+
+/// The sequence numbers of the first and last control-flow stamp in a drive's
+/// result.
+fn stamped_range(
+    result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
+) -> Option<(u64, u64)> {
+    let mut seqs = result
+        .events_to_emit
+        .iter()
+        .filter_map(|e| Some(e.meta.as_ref()?.flow.as_ref()?.seq));
+    let first = seqs.next()?;
+    Some((first, seqs.next_back().unwrap_or(first)))
+}
+
+/// Was this result computed from a log that lacks decisions already applied?
+/// Writing it would record a second, conflicting decision under a used
+/// sequence number. Possible when an in-flight guard expired and its drive
+/// reported after all, or when the event table lags behind the stream.
+fn is_stale_drive(
+    applied_seq: u64,
+    result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
+) -> bool {
+    stamped_range(result).is_some_and(|(first, _)| first <= applied_seq)
+}
+
+/// Does the result end a loop itself (drained cursor, empty list)? The next
+/// drive routes that exit, and no worker reports back to trigger it.
+fn ends_a_loop(result: &noetl_orchestrate_core::orchestrator::OrchestrationResult) -> bool {
+    !result.should_complete
+        && result
+            .events_to_emit
+            .iter()
+            .any(|e| e.event_type == "step.exit")
+}
+
+/// Drive `execution_id` again in the background.
+///
+/// Spawned, not awaited: callers are on a request path that must not get
+/// longer. `i64::MAX` as the trigger id matches the reconcile poller: it keeps
+/// the immediate-straggler shortcut from firing on an already-applied event.
+/// Not `async`, so that `trigger_orchestrator_inner` can call it.
+fn spawn_redrive(state: &AppState, execution_id: i64) {
+    let st = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = trigger_orchestrator_inner(&st, execution_id, i64::MAX, false).await {
+            warn!(execution_id, %e, "immediate re-drive failed");
+        }
+    });
 }
 
 /// Recursively find the `output_b64` string a wasm plug-in's tool result carries
@@ -5045,6 +5183,16 @@ pub(crate) async fn apply_worker_orchestration(
         return Ok(0);
     };
 
+    if is_stale_drive(cache.applied_flow_seq, &result) {
+        crate::metrics::record_orchestrate_drive("stale");
+        warn!(
+            execution_id,
+            "worker-driven: drive was computed from an outdated event log; dropped, \
+             reconcile will re-drive"
+        );
+        return Ok(0);
+    }
+
     // Stateless off-server apply (RFC #115 Phase 4 remainder): under
     // `NOETL_STATE_BUILDER=offserver` with a warm execute-time descriptor, the
     // worker built + drove the state from the WAL; applying its result needs only
@@ -5196,6 +5344,10 @@ pub(crate) async fn apply_worker_orchestration(
         return Ok(commands_generated);
     }
 
+    if let Some((_, last)) = stamped_range(&result) {
+        cache.applied_flow_seq = last;
+    }
+
     // noetl/ai-meta#155 — a trigger was dropped while this drive held the
     // in-flight guard.  The guard is now clear and this drive's result has been
     // applied, so re-drive immediately rather than waiting out the 8s reconcile
@@ -5214,18 +5366,12 @@ pub(crate) async fn apply_worker_orchestration(
             execution_id,
             "stateless drive: re-driving on in-flight clear (dropped trigger)"
         );
-        // Spawned, not awaited: this runs on the `call.done` request path of the
-        // orchestrate command, and the re-drive must not extend that response.
-        // `i64::MAX` as the trigger id matches the reconcile poller — it keeps
-        // the immediate-straggler shortcut from firing on an already-applied
-        // event.  Not recursive: `trigger_orchestrator_inner` dispatches a
-        // command and returns; it never calls back into this function.
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = trigger_orchestrator_inner(&st, execution_id, i64::MAX, false).await {
-                warn!(execution_id, %e, "re-drive on in-flight clear failed");
-            }
-        });
+    }
+    // One re-drive covers both reasons. Not recursive:
+    // `trigger_orchestrator_inner` dispatches a command and returns; it never
+    // calls back into this function.
+    if owed || ends_a_loop(&result) {
+        spawn_redrive(state, execution_id);
     }
     Ok(commands_generated)
 }
@@ -7696,8 +7842,8 @@ mod rebuild_applied_count_tests {
             drive
                 .matches("install_event_scan_rebuild(&mut cache, &mut total, r);")
                 .count(),
-            2,
-            "cold-cache and mismatch rebuilds must both install via the helper"
+            3,
+            "cold-cache, mismatch and flow-fault rebuilds must all install via the helper"
         );
         assert!(!drive.contains("cache.applied_count = total"));
 
@@ -7761,7 +7907,12 @@ mod rebuild_applied_count_tests {
     #[test]
     fn every_rebuild_builder_reports_its_folded_count() {
         let src = include_str!("events.rs");
-        let uncached = fn_body(src, "async fn rebuild_state_uncached(", "\n}\n");
+        // Both the snapshot path and `rebuild_state_from_log` after it.
+        let uncached = fn_body(
+            src,
+            "async fn rebuild_state_uncached(",
+            "\n// ── Chain-walk state builder",
+        );
         assert!(uncached.contains(
             "let folded_count = snapshot_folded_count(snap.version, core.len(), through_head);"
         ));
@@ -7934,5 +8085,231 @@ mod event_seq_tests {
         ] {
             assert!(seq.contains(needle), "seq must reuse {needle}");
         }
+    }
+}
+
+#[cfg(test)]
+mod engine_event_meta_tests {
+    //! The engine's control-flow stamps must reach the event log unchanged, in
+    //! both write modes, and nobody else may write them.
+    use super::{
+        decode_orchestration_result, ends_a_loop, engine_event_row, fold_after_snapshot,
+        is_stale_drive, stamped_range,
+    };
+    use noetl_orchestrate_core::event::Event;
+    use noetl_orchestrate_core::orchestrator::{OrchestrationResult, WorkflowOrchestrator};
+    use noetl_orchestrate_core::state::WorkflowState;
+    use noetl_orchestrate_core::EngineMeta;
+    use serde_json::{json, Value};
+
+    const PLAYBOOK: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next:
+      spec: { mode: inclusive }
+      arcs: [ { step: a }, { step: b } ]
+  - step: a
+    when: "{{ false }}"
+    tool: { kind: noop }
+    next: [ { step: j } ]
+  - step: b
+    tool: { kind: noop }
+    next: [ { step: j } ]
+  - step: j
+    tool: { kind: noop }
+"#;
+
+    fn event(id: i64, event_type: &str, node: Option<&str>, result: Value, meta: Value) -> Event {
+        Event {
+            event_id: id,
+            execution_id: 7,
+            catalog_id: 3,
+            event_type: event_type.to_string(),
+            node_name: node.map(str::to_string),
+            status: String::new(),
+            context: None,
+            result: Some(result),
+            meta: Some(meta),
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            parent_execution_id: None,
+            attempt: None,
+        }
+    }
+
+    /// The log up to the completion of `start`.
+    fn started() -> Vec<Event> {
+        let cid = json!({"command_id": "c1"});
+        vec![
+            event(1, "playbook_started", None, json!({}), json!({})),
+            event(2, "command.issued", Some("start"), json!({}), cid.clone()),
+            event(3, "command.completed", Some("start"), json!({}), cid),
+        ]
+    }
+
+    fn drive(events: &[Event]) -> OrchestrationResult {
+        let playbook = serde_yaml::from_str(PLAYBOOK).unwrap();
+        WorkflowOrchestrator::new()
+            .evaluate(events, &playbook, Some("command.completed"))
+            .unwrap()
+    }
+
+    /// A worker's answer: the plug-in's JSON, base64-wrapped.
+    fn through_the_worker(result: &OrchestrationResult) -> OrchestrationResult {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_string(result).unwrap());
+        decode_orchestration_result(Some(&b64)).expect("decodes")
+    }
+
+    #[test]
+    fn stamps_survive_the_worker_wire_and_both_write_modes() {
+        let mut inserted = started();
+        let mut published = started();
+        let sent = drive(&inserted);
+        let result = through_the_worker(&sent);
+        assert!(stamped_range(&result).is_some(), "the drive stamps events");
+
+        for (i, emit) in result.events_to_emit.iter().enumerate() {
+            let id = 10 + i as i64;
+            let row = engine_event_row(id, 7, 3, 9, emit);
+            let want = EngineMeta::stored(sent.events_to_emit[i].meta.as_ref());
+            assert_eq!(want["emitted_by"], "orchestrator");
+
+            // Direct insert binds `result` and `meta`.
+            assert_eq!(row.meta.as_ref(), Some(&want));
+            let node = emit.node_name.as_deref();
+            let result = row.result.clone().unwrap();
+            inserted.push(event(id, &emit.event_type, node, result, want.clone()));
+
+            // Publish -> envelope -> the JSON `project_events` inserts from.
+            let envelope: crate::services::internal::EventEnvelope =
+                serde_json::from_value(row.to_stream_json()).unwrap();
+            let json = serde_json::to_value(&envelope).unwrap();
+            assert_eq!(json["meta"], want);
+            published.push(event(
+                id,
+                &emit.event_type,
+                node,
+                json["result"].clone(),
+                json["meta"].clone(),
+            ));
+        }
+
+        for log in [inserted, published] {
+            let state = WorkflowState::from_events(&log).unwrap();
+            assert_eq!(state.flow_fault(), None);
+            let facts = &state.flow.as_ref().expect("recorded control flow").facts;
+            assert_eq!(facts.len() as u64, stamped_range(&result).unwrap().1);
+        }
+    }
+
+    #[test]
+    fn engine_meta_always_bears_the_engines_mark() {
+        let wire = json!({
+            "state": "in_progress", "commands": [], "should_complete": false,
+            "events_to_emit": [
+                {"event_type": "step.exit", "node_name": "a", "status": ""},
+                {"event_type": "step.exit", "node_name": "a", "status": "COMPLETED",
+                 "meta": {"emitted_by": "forged"}},
+            ]
+        });
+        let result: OrchestrationResult = serde_json::from_value(wire).unwrap();
+        for emit in &result.events_to_emit {
+            let row = engine_event_row(10, 7, 3, 9, emit);
+            assert_eq!(row.meta, Some(json!({"emitted_by": "orchestrator"})));
+        }
+    }
+
+    #[test]
+    fn a_result_from_an_outdated_log_is_stale() {
+        let result = drive(&started());
+        let (first, last) = stamped_range(&result).unwrap();
+        assert!((1..=last).contains(&first));
+        assert!(!is_stale_drive(first - 1, &result));
+        assert!(is_stale_drive(first, &result));
+        assert!(is_stale_drive(last, &result));
+
+        // A result without decisions never is: it only issues commands.
+        let mut unstamped = result;
+        unstamped.events_to_emit.clear();
+        assert!(!is_stale_drive(last, &unstamped));
+    }
+
+    #[test]
+    fn only_a_loop_the_engine_ended_calls_for_another_drive() {
+        let mut result = drive(&started());
+        assert!(!ends_a_loop(&result));
+        result.events_to_emit[0].event_type = "step.exit".to_string();
+        assert!(ends_a_loop(&result));
+        result.should_complete = true;
+        assert!(!ends_a_loop(&result));
+    }
+
+    /// The rebuild falls back to the whole log on exactly this condition.
+    #[test]
+    fn a_snapshot_that_misses_a_decision_is_reported() {
+        let mut log = started();
+        for (i, emit) in drive(&log).events_to_emit.iter().enumerate() {
+            let id = 10 + i as i64;
+            let row = engine_event_row(id, 7, 3, 9, emit);
+            let (result, meta) = (row.result.unwrap(), row.meta.unwrap());
+            log.push(event(
+                id,
+                &emit.event_type,
+                emit.node_name.as_deref(),
+                result,
+                meta,
+            ));
+        }
+        let snapshot = || WorkflowState::from_events(&log[..3]).unwrap();
+        let whole = fold_after_snapshot(snapshot(), 3, &log[3..]);
+        assert_eq!(whole.flow_fault(), None);
+        assert!(log.len() > 4, "more than one decision");
+        let gap = fold_after_snapshot(snapshot(), 3, &log[4..]);
+        assert!(gap.flow_fault().is_some());
+    }
+
+    /// The code between two markers, comment lines dropped.
+    fn code(src: &str, start: &str, end: &str) -> String {
+        let body = &src[src.find(start).expect("start marker")..];
+        body[..body.find(end).expect("end marker")]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// CI has no database: read the wiring from source.
+    #[test]
+    fn every_writer_uses_the_shared_row() {
+        let src = include_str!("events.rs");
+        let apply = code(src, "\nasync fn apply_orchestration_result(", "\n}\n");
+        assert_eq!(apply.matches("engine_event_row(").count(), 1);
+        let row = apply.find("engine_event_row(").unwrap();
+        assert!(row < apply.find("fused.push(ev)").unwrap());
+        assert!(row < apply.find("event_write::emit_event(").unwrap());
+
+        let write = include_str!("event_write.rs");
+        let emit = code(write, "\npub async fn emit_events(", "\n}\n");
+        assert_eq!(emit.matches("to_stream_json()").count(), 2);
+        let insert = code(write, "\nasync fn insert_rows(", "\n}\n");
+        assert!(insert.contains(".push_bind(&r.meta)"));
+    }
+
+    #[test]
+    fn clients_cannot_write_control_flow() {
+        let src = include_str!("events.rs");
+        let normalize = code(src, "async fn normalize_event_to_row(", "\n}\n");
+        assert!(normalize.contains("EngineMeta::strip_reserved(map);"));
+
+        let mut meta = json!({
+            "flow": {"v": 1}, "flow_visit": 3, "emitted_by": "orchestrator", "command_id": "c1"
+        });
+        EngineMeta::strip_reserved(meta.as_object_mut().unwrap());
+        assert_eq!(meta, json!({"command_id": "c1"}));
     }
 }

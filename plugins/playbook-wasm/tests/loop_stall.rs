@@ -136,3 +136,37 @@ fn a_parallel_looped_first_step_iterates() {
     assert_eq!(out.status, "COMPLETED");
     assert_eq!(xs(&trace, "start"), [json!(1), json!(2), json!(3)]);
 }
+
+const SKIP_INTO_JOIN: &str = r#"apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: skip_join, path: repro/skip_join }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next:
+      spec: { mode: inclusive }
+      arcs: [ { step: a }, { step: b } ]
+  - step: a
+    when: "{{ false }}"
+    tool: { kind: noop }
+    next: [ { step: j } ]
+  - step: b
+    tool: { kind: noop }
+    next: [ { step: c } ]
+  - step: c
+    tool: { kind: noop }
+    next: [ { step: j } ]
+  - step: j
+    tool: { kind: noop }
+"#;
+
+/// The skip of `a` is recorded only in the `meta` of its event. A drive that
+/// dropped it would stall, or run `j` before `c`.
+#[test]
+fn a_join_behind_a_skipped_step_waits_for_the_other_branch() {
+    let (r, trace) = run(SKIP_INTO_JOIN);
+    let steps = steps(&trace);
+    let out = r.unwrap_or_else(|e| panic!("{e}; commands run: {steps:?}"));
+    assert_eq!(out.status, "COMPLETED");
+    assert_eq!(steps, ["start", "b", "c", "j"]);
+}
