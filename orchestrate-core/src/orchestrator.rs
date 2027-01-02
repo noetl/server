@@ -18,7 +18,7 @@ use crate::commands::{Command, CommandBuilder, IteratorMetadata};
 use crate::evaluator::{ConditionEvaluator, EvaluationResult};
 use crate::state::{
     apply_set_mutations, extract_user_data, ExecutionState, StepState, WorkflowState,
-    CURSOR_FRAME_LIMITS_KEY, ROUTED_KEY, SKIP_ROUTE_KEY,
+    BRANCH_ENDED_KEY, CURSOR_FRAME_LIMITS_KEY, PARKED_KEY, ROUTED_KEY,
 };
 use crate::template::{TemplateOptions, TemplateRenderer};
 
@@ -336,47 +336,26 @@ struct ArcWalk<'a> {
     /// Recorded by an earlier drive as the walk `target` is waiting for. Ends
     /// when the walk moves on: at the next step it is a new arrival.
     parked: bool,
+    /// Recorded by an earlier drive, for `target` or for a join before it.
+    waited: bool,
 }
 
-/// Where the skip route recorded on `holder` leads: a step, or `end`. `None`
-/// if the orchestrator cannot have recorded it: it must run from a source
-/// through at least one skipped step to `holder`, along arcs of the playbook
-/// and over steps this execution has reached.
-///
-/// Logs written before [`SKIP_ROUTE_KEY`] existed hold a step's `args` as the
-/// playbook gives them, so a value the playbook itself passes to `holder`
-/// under that key is not taken for a route either.
-fn route_target<'a>(
-    holder: &str,
-    route: &[(String, usize)],
-    steps: &'a HashMap<&'a str, &'a Step>,
-    state: &WorkflowState,
-) -> Option<&'a str> {
-    if route.len() < 2 || route.last()?.0 != holder {
-        return None;
-    }
-    let from_args = steps.values().any(|step| match &step.next {
-        Some(NextSpec::Targets(targets)) => targets.iter().any(|t| {
-            t.step == holder
-                && t.args.as_ref().and_then(|args| args.get(SKIP_ROUTE_KEY))
-                    == Some(&serde_json::json!(route))
-        }),
-        _ => false,
-    });
-    if from_args {
-        return None;
-    }
-    let mut next: Option<String> = None;
+/// Is `route` a path of this playbook that ends with an arc into `target`?
+fn route_leads_to(target: &str, route: &[(String, usize)], steps: &HashMap<&str, &Step>) -> bool {
+    let mut at: Option<String> = None;
     for (name, arc) in route {
-        if next.is_some_and(|n| n != *name) || state.steps.get(name)?.entered_at.is_none() {
-            return None;
+        if at.is_some_and(|at| at != *name) {
+            return false;
         }
-        next = EvaluationResult::taken(steps.get(name.as_str())?, *arc)?.next_step;
+        at = steps
+            .get(name.as_str())
+            .and_then(|step| EvaluationResult::taken(step, *arc))
+            .and_then(|taken| taken.next_step);
+        if at.is_none() {
+            return false;
+        }
     }
-    match next?.as_str() {
-        "end" => Some("end"),
-        name => steps.get_key_value(name).map(|(k, _)| *k),
-    }
+    at.as_deref() == Some(target)
 }
 
 /// Collect every target step-name referenced by a step's `next`
@@ -1210,21 +1189,7 @@ impl WorkflowOrchestrator {
                     serde_json::json!({ "name": "loop.done" }),
                 );
             }
-            // A recorded decision stands: an arc left then must not be taken
-            // now because its condition has come to hold.
-            let routed = state.steps.get(step_name);
-            let eval_results = match routed.and_then(|info| info.routed_arcs.as_ref()) {
-                Some(taken) => collect_arc_targets(step)
-                    .iter()
-                    .enumerate()
-                    .map(|(i, target)| {
-                        EvaluationResult::taken(step, i)
-                            .filter(|_| taken.contains(&i))
-                            .unwrap_or_else(|| EvaluationResult::not_matched_with_target(target))
-                    })
-                    .collect(),
-                None => self.evaluator.evaluate_next(step, &shimmed)?,
-            };
+            let eval_results = self.evaluator.evaluate_next(step, &shimmed)?;
             per_step_evals.push((step_name.clone(), eval_results));
         }
 
@@ -1353,6 +1318,42 @@ impl WorkflowOrchestrator {
             })
             .collect();
 
+        // A recorded decision stands: an arc left then must not be taken now
+        // because its condition has come to hold. A loop branch point is asked
+        // again on every drive, but may not come back to an arc that another
+        // step has left as well: nobody chose that one when it could.
+        let left: HashSet<String> = per_step_evals
+            .iter()
+            .filter(|(name, _)| !structural_loop_branch_points.contains(name.as_str()))
+            .flat_map(|(_, results)| results.iter().filter(|r| !r.matched))
+            .filter_map(|r| r.next_step.clone())
+            .filter(|target| !state.is_step_done(target))
+            .collect();
+        for (step_name, eval_results) in &mut per_step_evals {
+            let Some(taken) = &state.steps[step_name].routed_arcs else {
+                continue;
+            };
+            if structural_loop_branch_points.contains(step_name.as_str())
+                && !eval_results.iter().enumerate().any(|(i, r)| {
+                    r.matched
+                        && !taken.contains(&i)
+                        && r.next_step.as_ref().is_some_and(|t| left.contains(t))
+                })
+            {
+                continue;
+            }
+            let step = steps[step_name.as_str()];
+            *eval_results = collect_arc_targets(step)
+                .iter()
+                .enumerate()
+                .map(|(i, target)| {
+                    EvaluationResult::taken(step, i)
+                        .filter(|_| taken.contains(&i))
+                        .unwrap_or_else(|| EvaluationResult::not_matched_with_target(target))
+                })
+                .collect();
+        }
+
         // Every matched arc that still has somewhere to go, in priority order:
         // walks an earlier drive parked behind a skipped step, then this
         // drive's matched arcs. The first walk to enter a target wins; the
@@ -1360,25 +1361,16 @@ impl WorkflowOrchestrator {
         let running: HashSet<&str> = state.running_steps().into_iter().collect();
         let mut walks: Vec<ArcWalk> = Vec::new();
         for step in workflow {
-            let Some(route) = state
-                .steps
-                .get(&step.step)
-                .filter(|info| info.state == StepState::Skipped)
-                .and_then(|info| info.skip_route.as_ref())
-            else {
+            let Some((&target, _)) = steps.get_key_value(step.step.as_str()) else {
+                continue;
+            };
+            let Some(route) = state.parked_routes.get(target) else {
                 continue;
             };
             // The route is followed as recorded, its `when`s are not evaluated
             // again: the skip is already in the log, so the choice is made.
-            let Some(target) = route_target(&step.step, route, steps, state) else {
-                warn!(
-                    "Step '{}': recorded skip route does not fit this execution, ignoring it",
-                    step.step
-                );
-                continue;
-            };
-            if target == "end" {
-                reached_end = true;
+            if !route_leads_to(target, route, steps) {
+                warn!("Step '{target}': recorded route does not fit this playbook, ignoring it");
                 continue;
             }
             if !state.is_step_done(target) && !running.contains(target) {
@@ -1387,8 +1379,12 @@ impl WorkflowOrchestrator {
                     route: route.clone(),
                     reentry: false,
                     parked: true,
+                    waited: true,
                 });
             }
+        }
+        if state.branch_ended {
+            reached_end = true;
         }
         for (src_name, eval_results) in &per_step_evals {
             for (arc_idx, result) in eval_results.iter().enumerate() {
@@ -1433,6 +1429,7 @@ impl WorkflowOrchestrator {
                     route: vec![(src_name.clone(), arc_idx)],
                     reentry,
                     parked: false,
+                    waited: false,
                 });
             }
         }
@@ -1445,8 +1442,12 @@ impl WorkflowOrchestrator {
         // may open a barrier for an earlier walk, which has priority.
         // Entering a step changes nothing here (the target was already live).
         let mut skipped_in_pass: HashSet<String> = HashSet::new();
-        // Route of the first walk that got to `end` through a skip.
-        let mut route_to_end: Option<Vec<(String, usize)>> = None;
+        // A walk got to `end` through a skip.
+        let mut skipped_to_end = false;
+        // A walk that had waited for a join ended at a skipped step, either at
+        // `end` or with no arc to take. Without the wait the join might have
+        // run, and a last step that ran is what completes the playbook.
+        let mut waited_then_ended = false;
         'advance: loop {
             // #120: what can still run on the taken path: steps in flight and
             // everything reachable from them or from a walk. An upstream
@@ -1571,16 +1572,11 @@ impl WorkflowOrchestrator {
                     .evaluate_step_when(current_step, &shimmed_ctx)?
                 {
                     info!("Step '{}' skipped (when guard false)", current_step_name);
-                    let mut skip_ctx = current_with_params;
-                    if let Some(serde_json::Value::Object(params)) = &mut skip_ctx {
-                        // Orchestrator-owned key: drop a user-supplied value.
-                        params.remove(SKIP_ROUTE_KEY);
-                    }
                     events_to_emit.push(EventToEmit {
                         event_type: "step.skipped".to_string(),
                         node_name: Some(current_step_name.clone()),
                         status: "SKIPPED".to_string(),
-                        context: skip_ctx,
+                        context: current_with_params,
                         result: None,
                         error: None,
                     });
@@ -1596,8 +1592,8 @@ impl WorkflowOrchestrator {
                     if let Some((arc_idx, next_name)) = taken {
                         if next_name == "end" {
                             reached_end = true;
-                            walk.route.push((current_step_name, arc_idx));
-                            route_to_end.get_or_insert(walk.route);
+                            skipped_to_end = true;
+                            waited_then_ended |= walk.waited;
                         } else if let Some((&next, _)) = steps.get_key_value(next_name.as_str()) {
                             // A back-edge into `next` may enter it even if it
                             // is finished; this walk may not, so it gives way.
@@ -1619,6 +1615,9 @@ impl WorkflowOrchestrator {
                         } else {
                             warn!("Chained next step '{}' not found in workflow", next_name);
                         }
+                    } else if walk.waited {
+                        reached_end = true;
+                        waited_then_ended = true;
                     }
                     continue 'advance;
                 }
@@ -1864,49 +1863,68 @@ impl WorkflowOrchestrator {
         // have finished long ago while this drive releases a join. An empty
         // loop entered now issues no command, but its successors still have to
         // run.
-        let entered_with_successor = events_to_emit.iter().any(|e| {
-            e.event_type == "step.enter"
-                && e.node_name
-                    .as_deref()
-                    .and_then(|n| steps.get(n))
-                    .is_some_and(|step| step.next.is_some())
-        });
+        let entered: HashSet<String> = events_to_emit
+            .iter()
+            .filter(|e| e.event_type == "step.enter")
+            .filter_map(|e| e.node_name.clone())
+            .collect();
+        let entered_with_successor = entered
+            .iter()
+            .filter_map(|n| steps.get(n.as_str()))
+            .any(|step| step.next.is_some());
         let quiet = commands.is_empty() && !entered_with_successor;
 
-        // A walk still parked behind a skipped step has no completed source to
-        // start it again, so record its route on that skip. One route per
-        // target: the first one wins now and in every later drive.
+        let mut record = |key: &str, value: serde_json::Value| {
+            events_to_emit.push(EventToEmit {
+                event_type: "ctx.updated".to_string(),
+                node_name: None,
+                status: "CONTEXT".to_string(),
+                context: Some(serde_json::json!({ key: value })),
+                result: None,
+                error: None,
+            });
+        };
+
+        // A walk still waiting behind a skipped step has no completed source to
+        // start it again, so record its route. One route per target: the first
+        // one wins now and in every later drive.
         let mut recorded: HashSet<&str> = HashSet::new();
-        let mut routes: Vec<&Vec<(String, usize)>> = walks
-            .iter()
-            .filter(|walk| walk.route.len() > 1 && recorded.insert(walk.target))
-            .map(|walk| &walk.route)
-            .collect();
-        // Likewise for a skip to `end`, if only an empty loop's successors keep
-        // the playbook open: they may all turn out to be skipped.
-        if commands.is_empty() && entered_with_successor && !state.has_running_steps() {
-            routes.extend(&route_to_end);
+        for walk in &walks {
+            if walk.route.len() > 1 && recorded.insert(walk.target) && !walk.parked {
+                record(
+                    PARKED_KEY,
+                    serde_json::json!({ "step": walk.target, "route": walk.route }),
+                );
+            }
         }
-        for route in routes {
-            let holder = route.last().map(|(name, _)| name.as_str());
-            let Some(event) = events_to_emit
-                .iter_mut()
-                .find(|e| e.event_type == "step.skipped" && e.node_name.as_deref() == holder)
-            else {
-                continue; // recorded by an earlier drive
-            };
-            let mut ctx = match event.context.take() {
-                Some(serde_json::Value::Object(params)) => params,
-                _ => serde_json::Map::new(),
-            };
-            ctx.insert(SKIP_ROUTE_KEY.to_string(), serde_json::json!(route));
-            event.context = Some(serde_json::Value::Object(ctx));
+
+        // Nothing else in the log tells that a walk ended, so record it if the
+        // playbook cannot complete now and may have nothing else to go by
+        // later. For a skip to `end` that is only when an empty loop's
+        // successors keep the playbook open: they may all turn out skipped.
+        let working = state.has_running_steps();
+        let end_behind_empty_loop =
+            skipped_to_end && commands.is_empty() && entered_with_successor && !working;
+        if !state.branch_ended
+            && (end_behind_empty_loop || (waited_then_ended && (working || !quiet)))
+        {
+            record(BRANCH_ENDED_KEY, serde_json::Value::Bool(true));
         }
 
         // An unmatched arc whose skip was put off leaves no trace in the log,
         // and its condition may hold by the next drive. Record what its source
-        // chose. Loop branch points do decide again, see above.
+        // chose; the record lasts until the source is entered again.
         for (step_name, eval_results) in &per_step_evals {
+            if state.steps[step_name].routed_arcs.is_some()
+                // Entered again in this drive, so that choice is spent.
+                || entered.contains(step_name)
+            {
+                continue;
+            }
+            let taken: Vec<usize> = (0..eval_results.len())
+                .filter(|&i| eval_results[i].matched)
+                .collect();
+            let loops = structural_loop_branch_points.contains(step_name.as_str());
             let put_off = eval_results
                 .iter()
                 .filter(|r| !r.matched)
@@ -1916,26 +1934,20 @@ impl WorkflowOrchestrator {
                         && !state.is_step_done(t)
                         && !running.contains(t)
                         && !dispatched_in_pass.contains(t)
+                        // For a loop branch point the record matters only if
+                        // another step may leave the target too, see `left`.
+                        && (!loops
+                            || steps.iter().any(|(name, step)| {
+                                !structural_loop_branch_points.contains(name)
+                                    && collect_arc_targets(step).iter().any(|x| x == t)
+                            }))
                 });
-            if !put_off
-                || structural_loop_branch_points.contains(step_name.as_str())
-                || state.steps[step_name].routed_arcs.is_some()
-            {
-                continue;
+            if put_off {
+                record(
+                    ROUTED_KEY,
+                    serde_json::json!({ "step": step_name, "arcs": taken }),
+                );
             }
-            let taken: Vec<usize> = (0..eval_results.len())
-                .filter(|&i| eval_results[i].matched)
-                .collect();
-            events_to_emit.push(EventToEmit {
-                event_type: "ctx.updated".to_string(),
-                node_name: None,
-                status: "CONTEXT".to_string(),
-                context: Some(serde_json::json!({
-                    ROUTED_KEY: { "step": step_name, "arcs": taken },
-                })),
-                result: None,
-                error: None,
-            });
         }
 
         let should_complete = quiet

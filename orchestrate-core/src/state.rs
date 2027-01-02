@@ -2,7 +2,7 @@
 //!
 //! Provides state reconstruction for event-sourced workflow execution.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -333,21 +333,12 @@ pub struct StepInfo {
     /// value, so the digest still matches the live state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_frame_limits: Option<(i64, usize)>,
-    /// Set only when the orchestrator skipped this step by its `when` guard
-    /// and the join behind it was still waiting when that drive ended: every
-    /// arc taken, as (step, position in its `next`), from the completed source
-    /// to this step's own arc into the join (or to `end`, if an empty loop
-    /// kept the playbook open). Read from the `step.skipped`
-    /// context under [`SKIP_ROUTE_KEY`]; later drives resume from it. Inert
-    /// once the join is running or done. Omitted when `None`, so other
-    /// executions keep their state JSON and digest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skip_route: Option<Vec<(String, usize)>>,
     /// Positions of the `next` arcs this step took when it completed. Set only
     /// when it left an arc whose target another branch could still reach, so
     /// that the target was not skipped yet: later drives keep to this decision.
     /// Read from a `ctx.updated` event under [`ROUTED_KEY`]; cleared when the
-    /// step is entered again. Omitted when `None`, like `skip_route`.
+    /// step is entered again. Omitted when `None`, so other executions keep
+    /// their state JSON and digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed_arcs: Option<Vec<usize>>,
 }
@@ -357,10 +348,14 @@ pub struct StepInfo {
 /// context is the orchestrator's own, so a playbook cannot supply it.
 pub(crate) const ROUTED_KEY: &str = "routed";
 
-/// The `step.skipped` context key carrying [`StepInfo::skip_route`]. Owned by
-/// the orchestrator: a user-supplied value under this name (from
-/// `next[].args`) is dropped before the event is written.
-pub(crate) const SKIP_ROUTE_KEY: &str = "__skip_route";
+/// The `ctx.updated` context key carrying one [`WorkflowState::parked_routes`]
+/// entry, `{"step": "<waiting step>", "route": [["<step>", <position>], ...]}`.
+/// Like [`ROUTED_KEY`], out of reach of a playbook.
+pub(crate) const PARKED_KEY: &str = "parked";
+
+/// The `ctx.updated` context key, `true`, that sets
+/// [`WorkflowState::branch_ended`].
+pub(crate) const BRANCH_ENDED_KEY: &str = "branch_ended";
 
 /// The `step.enter` context key carrying a cursor loop's entry-resolved frame
 /// limits, `{"max_rows": N, "row_concurrency": M}` (noetl/server#617).
@@ -444,7 +439,6 @@ impl StepInfo {
             cursor_completed: std::collections::BTreeSet::new(),
             cursor_frames: std::collections::BTreeMap::new(),
             cursor_frame_limits: None,
-            skip_route: None,
             routed_arcs: None,
         }
     }
@@ -804,6 +798,21 @@ pub struct WorkflowState {
     /// `Utc::now()` loader fallback and varies across reconstructions.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub ctx_set_marks: HashMap<String, i64>,
+    /// Joins waiting for a walk that came through a guard-skipped step, and
+    /// so has no completed source to start it again: waiting step -> every arc
+    /// taken, as (step, position in its `next`), from the completed source to
+    /// the arc into it. Read from `ctx.updated` under [`PARKED_KEY`], removed
+    /// when the waiting step is entered or skipped. Kept per waiting step, not
+    /// on the skipped one: a loop may run or skip that one again meanwhile.
+    /// Omitted when empty, so other executions keep their state JSON and digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parked_routes: BTreeMap<String, Vec<(String, usize)>>,
+    /// A walk through a skipped step came to its end, with nothing after it to
+    /// show for it, while the playbook could not complete yet. The playbook
+    /// completes once nothing is left to do. Read from `ctx.updated` under
+    /// [`BRANCH_ENDED_KEY`]. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_ended: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -953,6 +962,8 @@ impl WorkflowState {
             steps: HashMap::new(),
             ctx: HashMap::new(),
             ctx_set_marks: HashMap::new(),
+            parked_routes: BTreeMap::new(),
+            branch_ended: false,
             workload: None,
             path: None,
             version: None,
@@ -1097,6 +1108,18 @@ impl WorkflowState {
                                 .and_then(|v| serde_json::from_value(v.clone()).ok());
                         }
                     }
+                    if let Some(parked) = payload.get(PARKED_KEY) {
+                        let step = parked.get("step").and_then(|v| v.as_str());
+                        let route = parked
+                            .get("route")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        if let (Some(step), Some(route)) = (step, route) {
+                            self.parked_routes.insert(step.to_string(), route);
+                        }
+                    }
+                    if payload.get(BRANCH_ENDED_KEY) == Some(&serde_json::Value::Bool(true)) {
+                        self.branch_ended = true;
+                    }
                     if let Some(serde_json::Value::Object(values)) = payload.get("values") {
                         // Latest-wins fold: a later iteration's value
                         // overwrites the earlier one.  `start`'s
@@ -1127,7 +1150,7 @@ impl WorkflowState {
                         return;
                     }
                     step.entered_at = Some(event.timestamp);
-                    step.skip_route = None;
+                    self.parked_routes.remove(name);
                     step.routed_arcs = None;
                     // R3b iterator fan-out: orchestrator stamps the
                     // iteration total onto the step.enter event so
@@ -1291,15 +1314,7 @@ impl WorkflowState {
                         return;
                     }
                     step.state = StepState::Skipped;
-                    // Stored under `result.context`; the `context` column is
-                    // accepted too, as in the `step.enter` arm.
-                    step.skip_route = event
-                        .result
-                        .as_ref()
-                        .and_then(|r| r.get("context"))
-                        .or(event.context.as_ref())
-                        .and_then(|c| c.get(SKIP_ROUTE_KEY))
-                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    self.parked_routes.remove(name);
                     step.entered_at = Some(event.timestamp);
                     step.completed_at = Some(event.timestamp);
                 }

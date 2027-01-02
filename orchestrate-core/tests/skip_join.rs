@@ -29,7 +29,8 @@ struct Sim {
 }
 
 impl Sim {
-    /// `start` is running.
+    /// `start` is running. As on the server, a plain entry step gets no
+    /// `step.enter`, only a command.
     fn new(workflow: &str) -> Self {
         let yaml = format!(
             "apiVersion: noetl.io/v2\nkind: Playbook\nmetadata: {{name: t, path: t}}\nworkflow:\n{workflow}"
@@ -43,7 +44,6 @@ impl Sim {
             terminal: false,
         };
         sim.push("playbook_started", None, Value::Null, Value::Null);
-        sim.push("step.enter", Some("start"), Value::Null, Value::Null);
         sim.issue("start", Value::Null);
         sim
     }
@@ -175,6 +175,7 @@ impl Sim {
             self.done(step);
         }
         while !self.terminal {
+            assert!(self.log.len() < 200, "runs on and on: {:?}", self.log);
             if let Some((step, ..)) = self.running.first().cloned() {
                 self.done(&step);
             } else if !self.drive() && !self.terminal {
@@ -214,6 +215,15 @@ impl Sim {
     /// The context the (only) command of `step` was built from.
     fn context(&self, step: &str) -> &Value {
         &self.contexts.iter().find(|c| c.0 == step).unwrap().1
+    }
+
+    /// What the `ctx.updated` events carry under `key`.
+    fn records(&self, key: &str) -> Vec<&Value> {
+        self.events
+            .iter()
+            .filter(|e| e.event_type == "ctx.updated")
+            .filter_map(|e| e.result.as_ref()?["context"].get(key))
+            .collect()
     }
 
     fn skip_events(&self, step: &str) -> Vec<&Value> {
@@ -306,13 +316,10 @@ fn two_skips_in_a_row_wait_for_a_longer_branch() {
     repeat(|| {
         let sim = Sim::new(&wf).finish(&["start", "b", "c"]);
         sim.ran_once_after("j", &["b", "c"]);
-        // Only the last skip carries the route.
-        assert_eq!(sim.skip_events("a"), [&json!({"status": "SKIPPED"})]);
+        assert_eq!(sim.skip_events("s"), [&json!({"status": "SKIPPED"})]);
         assert_eq!(
-            sim.skip_events("s"),
-            [&json!({"status": "SKIPPED", "context": {
-                "__skip_route": [["start", 0], ["a", 0], ["s", 0]]
-            }})]
+            sim.records("parked"),
+            [&json!({"step": "j", "route": [["start", 0], ["a", 0], ["s", 0]]})]
         );
     });
 }
@@ -631,67 +638,58 @@ fn walk_released_from_one_join_does_not_displace_the_winner_of_the_next() {
 // ---- persistence ----
 
 #[test]
-fn route_is_recorded_only_while_parked_and_cannot_be_forged() {
-    let wf = |b_next: &str| {
-        step(
-            "start",
-            "    next: [{step: a, args: {keep: 1, __skip_route: [[start, 1]]}}, {step: b}]\n    spec: {next_mode: inclusive}\n",
-        ) + &*skipped("a", &to(&["j"]))
-            + &*step("b", b_next)
-            + &*step("j", "")
-    };
+fn route_is_recorded_only_while_parked() {
+    let route = vec![("start".to_string(), 0), ("a".to_string(), 0)];
     repeat(|| {
-        let mut parked = Sim::new(&wf(&to(&["j"])));
+        let mut parked = Sim::new(&skip_into_join(""));
         parked.done("start");
+        // The whole event, as the server stores it.
+        let event = parked.events.iter().find(|e| e.event_type == "ctx.updated");
         assert_eq!(
-            parked.skip_events("a"),
-            [&json!({"status": "SKIPPED", "context": {
-                "keep": 1, "__skip_route": [["start", 0], ["a", 0]]
-            }})]
+            event.unwrap().result,
+            Some(json!({"status": "CONTEXT", "context": {
+                "parked": {"step": "j", "route": [["start", 0], ["a", 0]]}
+            }}))
         );
-        assert_eq!(
-            parked.state().steps["a"].skip_route,
-            Some(vec![("start".to_string(), 0), ("a".to_string(), 0)])
-        );
+        assert_eq!(parked.state().steps["start"].entered_at, None);
+        assert_eq!(parked.state().parked_routes["j"], route);
+        // Gone once the join starts, or is skipped.
+        parked.done("b");
+        assert!(parked.state().parked_routes.is_empty());
+        let mut guarded = Sim::new(&skip_into_join(SKIP));
+        guarded.done("start");
+        assert_eq!(guarded.state().parked_routes["j"], route);
+        guarded.done("b");
+        assert!(guarded.state().parked_routes.is_empty());
 
-        let mut free = Sim::new(&wf(""));
+        let linear = step("start", &to(&["a"])) + &*skipped("a", &to(&["j"])) + &*step("j", "");
+        let mut free = Sim::new(&linear);
         free.done("start");
-        assert_eq!(
-            free.skip_events("a"),
-            [&json!({"status": "SKIPPED", "context": {"keep": 1}})]
-        );
+        assert!(free.records("parked").is_empty());
         let state = serde_json::to_string(&free.state()).unwrap();
-        assert!(!state.contains("\"skip_route\""), "{state}");
+        assert!(!state.contains("parked_routes") && !state.contains("branch_ended"));
     });
 }
 
 #[test]
-fn fold_reads_clears_and_validates_the_route() {
-    let mut sim = Sim::new(&skip_into_join(""));
-    sim.done("start");
-    let skip = |sim: &mut Sim, route: Value| {
-        sim.push(
-            "step.skipped",
-            Some("a"),
-            json!({"status": "SKIPPED", "context": {"__skip_route": route}}),
-            Value::Null,
-        );
-        sim.state().steps["a"].skip_route.clone()
+fn fold_reads_and_validates_the_route() {
+    let record = |sim: &mut Sim, route: Value| {
+        let context = json!({"parked": {"step": "j", "route": route}});
+        let result = json!({"status": "CONTEXT", "context": context});
+        sim.push("ctx.updated", None, result, Value::Null);
+        sim.state().parked_routes.get("j").cloned()
     };
-    let route = json!([["start", 0], ["a", 0]]);
-    assert!(skip(&mut sim, route.clone()).is_some());
+    // `start` is done and `a` skipped, without the record.
+    let unrecorded = || {
+        let mut sim = Sim::new(&skip_into_join(""));
+        sim.done("start");
+        sim.events.retain(|e| e.event_type != "ctx.updated");
+        sim
+    };
     for malformed in [json!("x"), json!([["start", -1]]), json!([["start"]])] {
-        assert_eq!(skip(&mut sim, malformed), None);
+        assert_eq!(record(&mut unrecorded(), malformed), None);
     }
-
-    // The inline `context` column is accepted as well.
-    sim.push("step.skipped", Some("a"), Value::Null, Value::Null);
-    sim.events.last_mut().unwrap().context = Some(json!({"__skip_route": route.clone()}));
-    assert!(sim.state().steps["a"].skip_route.is_some());
-    sim.push("step.enter", Some("a"), Value::Null, Value::Null);
-    assert_eq!(sim.state().steps["a"].skip_route, None);
-
-    // Well-formed, but not a path in this playbook: ignored, nothing starts.
+    // Well-formed, but not a path to `j` in this playbook: nothing starts.
     for wrong in [
         json!([]),
         json!([["start", 0]]),
@@ -699,15 +697,66 @@ fn fold_reads_clears_and_validates_the_route() {
         json!([["start", 0], ["a", 7]]),
         json!([["gone", 0], ["a", 0]]),
     ] {
-        let mut sim = Sim::new(&skip_into_join(""));
-        sim.done("start");
-        assert!(skip(&mut sim, wrong).is_some());
+        let mut sim = unrecorded();
+        assert!(record(&mut sim, wrong).is_some());
         assert!(!sim.drive(), "{:?}", sim.log);
     }
 }
 
-/// Before this key existed, `args` were stored on `step.skipped` as written in
-/// the playbook, and the walk went on in the same drive.
+/// The server folds the tail of the log again over a snapshot that has it.
+#[test]
+fn folding_any_tail_of_the_log_twice_changes_no_record() {
+    for (wf, order) in [
+        (reskipped_holder(), &REVISITS[..]),
+        (shared_exit(), &["start", "r", "r", "b"]),
+    ] {
+        let mut sim = Sim::new(&wf);
+        for name in order {
+            sim.done(name);
+            let once = sim.state();
+            for from in 0..sim.events.len() {
+                let mut twice = once.clone();
+                for event in &sim.events[from..] {
+                    twice.apply_event(event);
+                }
+                assert_eq!(once.parked_routes, twice.parked_routes);
+                for (step, info) in &once.steps {
+                    assert_eq!(info.routed_arcs, twice.steps[step].routed_arcs);
+                }
+            }
+        }
+    }
+}
+
+/// A playbook may pass anything to a step as `args`. Whatever it passes under
+/// a name like the record's, on an arc taken or not, a parked walk goes on.
+#[test]
+fn args_that_look_like_the_record_do_not_hide_it() {
+    const ROUTE: &str = "[[start, 0], [a, 0]]";
+    let args = format!(
+        "{{__skip_route: {ROUTE}, parked: {{step: k, route: {ROUTE}}}, routed: {{step: b, arcs: [1]}}, branch_ended: true}}"
+    );
+    let inclusive = "    spec: {next_mode: inclusive}\n";
+    let taken = format!("    next: [{{step: a, args: {args}}}, {{step: b}}]\n{inclusive}");
+    let rest = skipped("a", &to(&["j"])) + &*sibling_leaves() + &*step("j", "");
+    let on_the_arc = step("start", &taken) + &*rest;
+    let elsewhere = step("start", &to(&["a", "b"]))
+        + &*rest
+        + &*step("never", &format!("    next: [{{step: a, args: {args}}}]\n"));
+    repeat(|| {
+        for wf in [&on_the_arc, &elsewhere] {
+            let mut sim = Sim::new(wf);
+            sim.done("start");
+            let state = sim.state();
+            assert_eq!(state.parked_routes.keys().collect::<Vec<_>>(), ["j"]);
+            assert!(!state.branch_ended);
+            sim.finish(&["b", "k"]).ran_once_after("j", &["b"]);
+        }
+    });
+}
+
+/// `args` are stored on `step.skipped` as the playbook gives them. They are
+/// never read back as a route.
 #[test]
 fn old_args_under_the_route_key_start_nothing() {
     for (forged, a_next) in [
@@ -732,36 +781,11 @@ fn old_args_under_the_route_key_start_nothing() {
         repeat(|| {
             let mut sim = Sim::new(&wf);
             sim.done("start");
-            let skip = sim
-                .events
-                .iter_mut()
-                .find(|e| e.event_type == "step.skipped")
-                .unwrap();
-            skip.result = Some(json!({"status": "SKIPPED", "context": {"__skip_route": args}}));
+            let stored = json!({"status": "SKIPPED", "context": {"__skip_route": args}});
+            assert_eq!(sim.skip_events("a"), [&stored]);
             let sim = sim.finish(&["b"]);
             assert_eq!(sim.count("run(j)"), 0, "{forged}: {:?}", sim.log);
         });
-    }
-}
-
-#[test]
-fn route_through_steps_that_never_ran_is_ignored() {
-    let wf = step("start", &takes("b", "a"))
-        + &*step("a", &to(&["j"]))
-        + &*step("b", &to(&["k"]))
-        + &*step("k", "")
-        + &*step("u", &to(&["a"]))
-        + &*step("j", "");
-    for route in [json!([["a", 0]]), json!([["u", 0], ["a", 0]])] {
-        let mut sim = Sim::new(&wf);
-        sim.done("start");
-        sim.push(
-            "step.skipped",
-            Some("a"),
-            json!({"status": "SKIPPED", "context": {"__skip_route": route}}),
-            Value::Null,
-        );
-        assert_eq!(sim.finish(&["b"]).count("run(j)"), 0);
     }
 }
 
@@ -822,6 +846,47 @@ fn skip_to_end_beside_an_empty_loop_still_completes() {
             assert_eq!(sim.log.last().unwrap(), "COMPLETED", "{wf}{:?}", sim.log);
             assert_eq!(sim.count("run(k)"), k_runs, "{wf}{:?}", sim.log);
             assert_eq!(sim.count("run(end)"), 0);
+        }
+    });
+}
+
+#[test]
+fn join_skipped_after_the_wait_still_completes_the_playbook() {
+    // `j` no longer starts before `b`, so its guard now sees `b` and is false.
+    // Every other branch ends in skips too: no last step ever runs.
+    let wf = |b_next: &str, join: &str, rest: &str| {
+        step("start", &to(&["a", "b"]))
+            + &*skipped("a", &to(&["j"]))
+            + &*step("b", b_next)
+            + &*step("u", &to(&["j"]))
+            + &*step(
+                "j",
+                &format!("    when: \"{{{{ b is undefined }}}}\"\n{join}"),
+            )
+            + rest
+    };
+    let no_match = |to: &str| {
+        router(
+            "exclusive",
+            &format!("{{step: {to}, when: \"{{{{ false }}}}\"}}"),
+        )
+    };
+    let leaves = takes("c", "u");
+    let tail = skipped("d", "");
+    let empty = format!("    loop: {{in: \"[]\", iterator: n}}\n{}", to(&["d"]));
+    repeat(|| {
+        for wf in [
+            wf(&no_match("u"), "", ""),
+            wf(&no_match("u"), &to(&["d"]), &tail),
+            wf(&no_match("u"), &no_match("d"), &step("d", "")),
+            // Work goes on when `j` is skipped: a command, or an empty loop.
+            wf(&leaves, "", &(step("c", &to(&["d"])) + &*tail)),
+            wf(&leaves, "", &(step("c", &empty) + &*tail)),
+            wf(&leaves, &to(&["end"]), &(step("c", &to(&["d"])) + &*tail)),
+        ] {
+            let sim = Sim::new(&wf).finish(&["start", "b"]);
+            assert_eq!((sim.count("skip(j)"), sim.count("run(j)")), (1, 0));
+            assert_eq!(sim.log.last().unwrap(), "COMPLETED", "{wf}{:?}", sim.log);
         }
     });
 }
@@ -988,7 +1053,181 @@ fn walk_does_not_wait_at_a_step_finished_in_an_earlier_iteration() {
     });
 }
 
+/// `h` runs twice. The first time `s` is skipped into the join `j`, which waits
+/// for `b`. The second time `s` is visited again, before `b` is done.
+fn revisited_holder(s_guard: &str) -> String {
+    step("start", &to(&["h", "b"]))
+        + &*step(
+            "h",
+            &counting(&router(
+                "inclusive",
+                "{step: s}, {step: work, when: \"{{ n | int < 2 }}\"}",
+            )),
+        )
+        + &*step(
+            "s",
+            &format!(
+                "{s_guard}{}",
+                router(
+                    "exclusive",
+                    "{step: j, when: \"{{ n | int < 2 }}\"}, {step: exit}"
+                )
+            ),
+        )
+        + &*step("work", &to(&["h"]))
+        + &*step(
+            "exit",
+            &router(
+                "exclusive",
+                "{step: h, when: \"{{ n | int > 9 }}\"}, {step: z}",
+            ),
+        )
+        + &*step("z", "")
+        + &*sibling_leaves()
+        + &*step("j", "")
+}
+
+fn reskipped_holder() -> String {
+    revisited_holder(SKIP)
+}
+
+const REVISITS: [&str; 6] = ["start", "h", "work", "h", "exit", "z"];
+
+#[test]
+fn parked_walk_survives_another_visit_to_the_skipped_step() {
+    let entered = revisited_holder("    when: \"{{ n | int >= 2 }}\"\n");
+    let skipped_again = reskipped_holder();
+    repeat(|| {
+        let order = ["start", "h", "work", "h", "s", "exit", "z", "b", "k"];
+        let sim = Sim::new(&entered).finish(&order);
+        sim.ran_once_after("j", &["b", "s"]);
+        let sim = Sim::new(&skipped_again).finish(&[&REVISITS[..], &["b", "k"]].concat());
+        sim.ran_once_after("j", &["b", "z"]);
+    });
+}
+
 // ---- a routing decision is made once ----
+
+/// `r` runs itself again once, then leaves for `k`. `b` may choose `j`.
+fn shared_exit() -> String {
+    let arcs = "{step: r, when: \"{{ n | int < 2 }}\"}, \
+                {step: j, when: \"{{ b is defined }}\"}, {step: k}";
+    step("start", &to(&["r", "b"]))
+        + &*step("r", &counting(&router("exclusive", arcs)))
+        + &*step("b", &takes("other", "j"))
+        + &*step("k", "")
+        + &*step("other", "")
+        + &*step("j", "")
+}
+
+#[test]
+fn loop_router_keeps_its_choice_until_it_runs_again() {
+    // `j -> r` closes a loop, but `r` does not run again.
+    let arcs = "{step: j, when: \"{{ b is defined }}\"}, {step: k}";
+    for r in [
+        router("exclusive", arcs),
+        router("inclusive", arcs),
+        format!("    next: [{arcs}]\n"),
+    ] {
+        let wf = step("start", &to(&["r", "b"]))
+            + &*step("r", &r)
+            + &*step("b", &takes("other", "j"))
+            + &*step("k", "")
+            + &*step("other", "")
+            + &*step("j", &to(&["r"]));
+        repeat(|| {
+            for order in [&["start", "r", "b"][..], &["start", "r", "k", "b"]] {
+                let sim = Sim::new(&wf).finish(order);
+                assert_eq!((sim.count("run(k)"), sim.count("run(other)")), (1, 1));
+                assert_eq!((sim.count("run(j)"), sim.count("skip(j)")), (0, 1));
+            }
+        });
+    }
+
+    repeat(|| {
+        // A record of the first run must not decide the second one.
+        let sim = Sim::new(&shared_exit()).finish(&["start", "r", "r", "b"]);
+        assert_eq!((sim.count("run(r)"), sim.count("run(k)")), (2, 1));
+        assert_eq!((sim.count("run(j)"), sim.count("run(other)")), (0, 1));
+        assert_eq!(sim.records("routed").len(), 1);
+    });
+}
+
+#[test]
+fn loop_router_choice_is_recorded_when_a_skip_leads_back_to_it() {
+    // The walk through `s` comes back to the finished `h` and ends there.
+    // `Sim::drive` asserts that the next drive has nothing left to record.
+    let wf = step("start", &to(&["h", "b"]))
+        + &*step("h", &takes("s", "j"))
+        + &*skipped("s", &to(&["h"]))
+        + &*step("b", &to(&["j"]))
+        + &*step("j", "");
+    let mut sim = Sim::new(&wf);
+    sim.done("start");
+    sim.done("h");
+    assert_eq!(sim.records("routed"), [&json!({"step": "h", "arcs": [0]})]);
+}
+
+#[test]
+fn loop_router_may_still_leave_late_for_a_target_nobody_else_left() {
+    // `never` could skip `j`, but does not run.
+    let wf = step("start", &to(&["r", "b"]))
+        + &*step(
+            "r",
+            &router(
+                "exclusive",
+                "{step: j, when: \"{{ b is defined }}\"}, {step: k}",
+            ),
+        )
+        + &*step("b", "")
+        + &*step("k", "")
+        + &*step(
+            "j",
+            &router("exclusive", "{step: r, when: \"{{ false }}\"}, {step: z}"),
+        )
+        + &*step("z", "")
+        + &*step("never", &to(&["j"]));
+    repeat(|| {
+        let sim = Sim::new(&wf).finish(&["start", "r", "b", "j"]);
+        assert_eq!((sim.count("run(k)"), sim.count("run(j)")), (1, 1));
+    });
+}
+
+#[test]
+fn loop_router_decides_again_on_every_run() {
+    // `gate` leaves `j` in the first run and takes it in the second.
+    let wf = step("start", &to(&["h", "b"]))
+        + &*step("h", &counting(&to(&["gate"])))
+        + &*step(
+            "gate",
+            &router(
+                "exclusive",
+                "{step: h, when: \"{{ n | int < 2 }}\"}, {step: j}",
+            ),
+        )
+        + &*step("b", &takes("k", "j"))
+        + &*step("k", "")
+        + &*step("j", "");
+    // Nobody else can skip `exit`, so an ordinary loop records nothing.
+    let plain = step("start", &to(&["h", "b"]))
+        + &*step(
+            "h",
+            &counting(&router(
+                "exclusive",
+                "{step: h, when: \"{{ n | int < 2 }}\"}, {step: exit}",
+            )),
+        )
+        + &*step("b", "")
+        + &*step("exit", "");
+    repeat(|| {
+        let sim = Sim::new(&wf).finish(&["start", "h", "gate", "h", "gate", "b"]);
+        assert_eq!((sim.count("run(h)"), sim.count("run(gate)")), (2, 2));
+        sim.ran_once_after("j", &["h", "gate"]);
+        let sim = Sim::new(&plain).finish(&["start", "h", "h"]);
+        sim.ran_once_after("exit", &["h"]);
+        assert!(sim.records("routed").is_empty());
+    });
+}
 
 #[test]
 fn router_does_not_take_an_arc_it_left_when_it_completed() {
@@ -1034,19 +1273,12 @@ fn routing_decision_is_recorded_only_when_a_skip_is_put_off() {
             + &*step("k", "")
             + &*step("j", "")
     };
-    let records = |sim: &Sim| -> Vec<Value> {
-        sim.events
-            .iter()
-            .filter(|e| e.event_type == "ctx.updated")
-            .map(|e| e.result.clone().unwrap())
-            .collect()
-    };
     let mut put_off = Sim::new(&wf(&to(&["j"])));
     put_off.done("start");
     put_off.done("r");
     assert_eq!(
-        records(&put_off),
-        [json!({"status": "CONTEXT", "context": {"routed": {"step": "r", "arcs": [0]}}})]
+        put_off.records("routed"),
+        [&json!({"step": "r", "arcs": [0]})]
     );
     assert_eq!(put_off.state().steps["r"].routed_arcs, Some(vec![0]));
     // A new run of the step decides again.
@@ -1057,7 +1289,7 @@ fn routing_decision_is_recorded_only_when_a_skip_is_put_off() {
     settled.done("start");
     settled.done("r");
     assert_eq!(settled.count("skip(j)"), 1);
-    assert!(records(&settled).is_empty());
+    assert!(settled.records("routed").is_empty());
     let state = serde_json::to_string(&settled.state()).unwrap();
     assert!(!state.contains("routed_arcs"), "{state}");
 }
@@ -1186,6 +1418,10 @@ fn random_playbooks_run_every_selected_step_once_and_in_order() {
                 sim.done(&next);
             }
             for (i, node) in graph.iter().enumerate().skip(1) {
+                // A last step that ran ends the playbook.
+                if selected[i] && node.guard && node.arcs.is_empty() {
+                    assert_eq!(sim.log.last().unwrap(), "COMPLETED", "{wf}{:?}", sim.log);
+                }
                 let run = format!("run({})", name(i));
                 let want = usize::from(selected[i] && node.guard);
                 assert_eq!(sim.count(&run), want, "{run}\n{wf}{:?}", sim.log);
