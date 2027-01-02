@@ -174,27 +174,23 @@ pub struct Fact {
 /// What workers reported about the commands of one visit, by event id.
 ///
 /// The decision of the visit names the event that completed it. Rows can reach
-/// a server in another order than their ids, and two workers can report one
-/// command. So that every fold agrees, a loop over a list is completed by the
-/// command whose own completion has the highest id, and any report of that
-/// command will do.
+/// a server in another order than their ids, and a command can be reported more
+/// than once, the repetition with the lower id. A drive decides from the reports
+/// it has; a later fold may have more of them, never fewer. So a decision is
+/// held against the earliest moment at which the visit can have been complete,
+/// see [`Outcomes::complete_at`]: any report from then on may have been the one
+/// that the drive saw complete it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Outcomes {
     /// Command (or the callback that ended it) -> the events that reported it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reports: BTreeMap<String, BTreeSet<i64>>,
-    /// The command that completed the visit, once one has.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last: Option<String>,
-    /// The callback that ended it, if it was parked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resumed_by: Option<String>,
 }
 
 impl Outcomes {
     pub(crate) fn is_empty(&self) -> bool {
-        self.reports.is_empty() && self.last.is_none()
+        self.reports.is_empty()
     }
 
     pub(crate) fn report(&mut self, by: String, event_id: i64) {
@@ -206,42 +202,21 @@ impl Outcomes {
         self.reports.values().any(|ids| ids.contains(&event_id))
     }
 
-    /// Could this event have completed the visit?
-    pub(crate) fn names(&self, event_id: i64) -> bool {
-        let mut by = self.last.iter().chain(&self.resumed_by);
-        by.any(|by| {
-            self.reports
-                .get(by)
-                .is_some_and(|ids| ids.contains(&event_id))
-        })
-    }
-
-    /// Every item of the loop has finished: find the last one. `callback` gives
-    /// the callback that ended a parked command. Returns the event that
-    /// completed the loop.
-    pub(crate) fn settle<'a>(
-        &mut self,
+    /// The event by which each of a loop's `commands` had finished, going by
+    /// the first report of each. `callback` gives the callback that ended a
+    /// parked command. Another report can only move this to a lower id.
+    pub(crate) fn complete_at<'a>(
+        &self,
         commands: impl Iterator<Item = &'a String>,
         callback: impl Fn(&str) -> Option<&'a String>,
     ) -> Option<i64> {
-        let reported = |by: &str| self.reports.get(by);
-        // A command that finished by itself did so with its first report. A
-        // parked one needs both its own row and the callback.
-        let done = commands.filter_map(|cid| {
-            let by = callback(cid);
-            let own = reported(cid);
-            let id = match by {
-                None => own?.first(),
-                Some(by) => {
-                    let end = reported(by).and_then(BTreeSet::first);
-                    end.max(own.and_then(BTreeSet::first))
-                }
-            };
-            Some((*id?, cid, by))
+        let first = |by: &str| self.reports.get(by)?.first();
+        // A parked command needs both its own row and the callback.
+        let done = commands.filter_map(|cid| match callback(cid) {
+            None => first(cid),
+            Some(by) => first(by).max(first(cid)),
         });
-        let (id, cid, by) = done.max()?;
-        (self.last, self.resumed_by) = (Some(cid.clone()), by.cloned());
-        Some(id)
+        done.max().copied()
     }
 }
 

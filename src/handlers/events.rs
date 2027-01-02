@@ -2593,7 +2593,8 @@ const REBUILD_STRAGGLER_MARGIN_SECS: i64 = 30;
 ///
 /// A claim that turns out to have found nothing keeps its reference and is
 /// marked: the loop may end, and its exit names what was read. One that cannot
-/// be read stays unresolved, which the drive reports as an error.
+/// be read, or holds no list of rows, stays unresolved, which the drive reports
+/// as an error.
 async fn resolve_cursor_claim_refs(
     ws: &mut crate::engine::state::WorkflowState,
     result_store: &crate::services::result_store::ResultStoreService,
@@ -2637,15 +2638,11 @@ fn resolve_found(
             frame.claim_rows = rows;
             frame.claim_ref = None;
         }
-        rows => {
-            frame.claim_empty = true;
-            if rows.is_none() {
-                warn!(
-                    uri,
-                    "cursor claim reference resolved but no rows array found"
-                );
-            }
-        }
+        Some(_) => frame.claim_empty = true,
+        None => warn!(
+            uri,
+            "cursor claim reference resolved but no rows array found"
+        ),
     }
 }
 
@@ -4011,6 +4008,20 @@ fn is_worth_waiting(cache: &mut crate::state::ExecOrchState, drive_error: &str) 
     noetl_orchestrate_core::state::may_pass(drive_error) && is_within_grace(cache)
 }
 
+/// A drive got through. An error if it has lacked something for too long, see
+/// `OrchestrationResult::waits_for`. Until then, what it decided holds.
+fn check_overdue(
+    cache: &mut crate::state::ExecOrchState,
+    result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
+) -> Result<(), String> {
+    match &result.waits_for {
+        None => cache.flow_fault_since = None,
+        Some(missing) if !is_within_grace(cache) => return Err(missing.clone()),
+        Some(missing) => warn!(missing, "drive waits for a row that should still arrive"),
+    }
+    Ok(())
+}
+
 /// Does the event log hold the end of this execution?
 async fn has_ended(pool: &crate::db::DbPool, execution_id: i64) -> AppResult<bool> {
     let finished = [
@@ -4686,14 +4697,13 @@ pub(crate) async fn trigger_orchestrator_inner(
     let ws = cache.state.as_mut().unwrap();
     let input = ws.progress();
     let fence = drive_fence::PgLedgers { pool, catalog_id };
-    let result = match orchestrator.evaluate_state(
-        ws,
-        latest_ts,
-        &playbook,
-        Some(trigger_event_type.as_str()),
-    ) {
+    let evaluated = orchestrator
+        .evaluate_state(ws, latest_ts, &playbook, Some(trigger_event_type.as_str()))
+        .map_err(|e| e.to_string())
+        .and_then(|r| check_overdue(&mut cache, &r).map(|()| r));
+    let result = match evaluated {
         Ok(r) => r,
-        Err(e) if is_worth_waiting(&mut cache, &e.to_string()) => {
+        Err(e) if is_worth_waiting(&mut cache, &e) => {
             warn!(execution_id, error = %e, "drive lacks something that may still arrive; waiting");
             return Ok(0);
         }
@@ -4735,7 +4745,6 @@ pub(crate) async fn trigger_orchestrator_inner(
             return Ok(0);
         }
     };
-    cache.flow_fault_since = None;
 
     info!(
         execution_id,
@@ -5339,6 +5348,16 @@ pub(crate) async fn apply_worker_orchestration(
         }
     }
 
+    // An outdated answer, dropped below, says nothing about what is missing now.
+    let current = decoded
+        .as_ref()
+        .filter(|r| !is_stale_drive(cache.applied.facts, r));
+    let overdue = current.and_then(|r| Some((check_overdue(&mut cache, r).err()?, r.input)));
+    let (overdue, evaluated_input) = overdue.unzip();
+    if overdue.is_some() {
+        decoded = None;
+    }
+
     let Some(result) = decoded else {
         // noetl/ai-meta#123: distinguish a deterministic DRIVE ERROR from a
         // transient decode miss.  When the off-server drive's `evaluate_state`
@@ -5351,7 +5370,8 @@ pub(crate) async fn apply_worker_orchestration(
         // in-process drive already terminates such failures as `playbook.failed`
         // (the `evaluate_state` Err arm in `trigger_orchestrator_inner`); the
         // off-server drive must do the same so a malformed playbook fails loudly.
-        if let Some(err_msg) = decode_orchestrate_error(find_output_b64(payload)) {
+        let drive_error = || decode_orchestrate_error(find_output_b64(payload));
+        if let Some(err_msg) = overdue.or_else(drive_error) {
             if is_worth_waiting(&mut cache, &err_msg) {
                 crate::metrics::record_orchestrate_drive("drive_waits");
                 warn!(
@@ -5400,7 +5420,7 @@ pub(crate) async fn apply_worker_orchestration(
             let claim = drive_fence::Claim {
                 id: state.snowflake.generate()?,
                 origin,
-                input: None,
+                input: evaluated_input.flatten(),
                 first_seq: None,
             };
             let failure = write_failure(state, execution_id, catalog_id, trigger_event_id, &msg);
@@ -5427,7 +5447,6 @@ pub(crate) async fn apply_worker_orchestration(
         });
         return Ok(0);
     };
-    cache.flow_fault_since = None;
 
     if is_stale_drive(cache.applied.facts, &result) {
         crate::metrics::record_orchestrate_drive("stale");
@@ -8416,9 +8435,9 @@ mod engine_event_meta_tests {
     //! The engine's control-flow stamps must reach the event log unchanged, in
     //! both write modes, and nobody else may write them.
     use super::{
-        decode_orchestration_result, ends_a_loop, engine_event_row, fold_after_snapshot,
-        has_effects, is_stale_drive, is_worth_waiting, orchestrate_dispatch_id, resolve_found,
-        stamped_range, FLOW_FAULT_GRACE,
+        check_overdue, decode_orchestration_result, ends_a_loop, engine_event_row,
+        fold_after_snapshot, has_effects, is_stale_drive, is_worth_waiting,
+        orchestrate_dispatch_id, resolve_found, stamped_range, FLOW_FAULT_GRACE,
     };
     use crate::services::drive_fence::{
         apply_once, Claim, MemoryLedgers, Origin, Outcome, Written,
@@ -8800,11 +8819,7 @@ workflow:
             ..Default::default()
         };
         assert!(unread.is_unresolved());
-        for (data, rows) in [
-            (json!({"rows": [{"id": 1}]}), 1),
-            (json!({"rows": []}), 0),
-            (json!({"status": "ok"}), 0),
-        ] {
+        for (data, rows) in [(json!({"rows": [{"id": 1}]}), 1), (json!({"rows": []}), 0)] {
             let mut frame = unread.clone();
             resolve_found(&mut frame, "noetl://rows", &data);
             assert!(!frame.is_unresolved(), "{data}");
@@ -8812,6 +8827,30 @@ workflow:
             assert_eq!(frame.claim_empty, rows == 0);
             assert_eq!(frame.claim_ref.is_some(), rows == 0, "named by the exit");
         }
+        // Not a list of rows: that does not say that there were none.
+        for data in [json!({"status": "ok"}), json!({"rows": null}), json!(null)] {
+            let mut frame = unread.clone();
+            resolve_found(&mut frame, "noetl://rows", &data);
+            assert!(frame.is_unresolved() && !frame.claim_empty, "{data}");
+        }
+    }
+
+    /// A drive that waits for a row is no error, but not for ever.
+    #[test]
+    fn a_drive_that_waits_for_a_row_is_overdue_after_the_grace_period() {
+        let mut result = drive(&started());
+        let mut cache = ExecOrchState::default();
+        result.waits_for = Some("rows".into());
+        let result = through_the_worker(&result);
+        assert_eq!(check_overdue(&mut cache, &result), Ok(()));
+        assert!(cache.flow_fault_since.is_some());
+        cache.flow_fault_since = std::time::Instant::now().checked_sub(FLOW_FAULT_GRACE);
+        assert_eq!(check_overdue(&mut cache, &result), Err("rows".to_string()));
+        assert!(!is_worth_waiting(&mut cache, "rows"), "so it ends");
+
+        let got_through = drive(&started());
+        assert_eq!(check_overdue(&mut cache, &got_through), Ok(()));
+        assert!(cache.flow_fault_since.is_none());
     }
 
     #[test]

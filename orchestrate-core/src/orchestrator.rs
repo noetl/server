@@ -283,6 +283,11 @@ pub struct OrchestrationResult {
     /// built before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Progress>,
+    /// What this drive found missing that should still arrive by itself. The
+    /// rest of the playbook goes on; the server drives again, and gives up when
+    /// it does not come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
 }
 
 /// Completion status for a workflow.
@@ -430,6 +435,7 @@ impl WorkflowOrchestrator {
                 completion_status: None,
                 events_to_emit: vec![],
                 input: None,
+                waits_for: None,
             });
         }
 
@@ -450,6 +456,7 @@ impl WorkflowOrchestrator {
                     completion_status: None,
                     events_to_emit: vec![],
                     input: None,
+                    waits_for: None,
                 });
             }
         }
@@ -623,6 +630,7 @@ impl WorkflowOrchestrator {
                 completion_status: None,
                 events_to_emit: vec![],
                 input: None,
+                waits_for: None,
             },
         };
 
@@ -686,6 +694,7 @@ impl WorkflowOrchestrator {
             completion_status: None,
             events_to_emit,
             input: None,
+            waits_for: None,
         })
     }
 
@@ -700,6 +709,7 @@ impl WorkflowOrchestrator {
     ) -> CoreResult<OrchestrationResult> {
         let mut commands = Vec::new();
         let mut events_to_emit = Vec::new();
+        let mut waits_for = None;
         // Failure gate (noetl/ai-meta#58, noetl/server#669), before anything
         // that can dispatch: next sequential iteration, cursor claim/body,
         // arcs and fan-in. Policy: once any step has failed, issue nothing
@@ -729,6 +739,7 @@ impl WorkflowOrchestrator {
                     completion_status: None,
                     events_to_emit,
                     input: None,
+                    waits_for: None,
                 });
             }
 
@@ -747,6 +758,7 @@ impl WorkflowOrchestrator {
                 }),
                 events_to_emit,
                 input: None,
+                waits_for: None,
             });
         }
 
@@ -793,6 +805,7 @@ impl WorkflowOrchestrator {
                 completion_status: None,
                 events_to_emit,
                 input: None,
+                waits_for: None,
             });
         }
 
@@ -803,6 +816,7 @@ impl WorkflowOrchestrator {
             .steps
             .iter()
             .filter(|(name, info)| state.flow.is_none() && begun(name, info))
+            .filter(|(name, _)| !state.opening.is_early(name))
             .map(|(name, _)| name.as_str())
             .collect();
         if !unrecorded.is_empty() {
@@ -812,6 +826,9 @@ impl WorkflowOrchestrator {
                  an older server version and has to be finished there",
                 unrecorded.join(", ")
             )));
+        }
+        if let Some(gap) = state.opening.gap() {
+            return Err(invalid_flow(gap));
         }
         let graph = Graph::new(workflow);
         let no_flow = Flow::default();
@@ -920,6 +937,7 @@ impl WorkflowOrchestrator {
         //
         // On a completion event, advance each active `mode: cursor` step:
         //   - claim still in flight        -> wait
+        //   - claim done, rows unreported  -> wait for the report
         //   - claim returned 0 rows        -> DRAIN: emit a `__cursor_drained`
         //                                     step.exit. Once it is stored, the
         //                                     next drive routes the step's
@@ -1000,6 +1018,15 @@ impl WorkflowOrchestrator {
                         "cursor loop '{step_name}': {UNREAD_ROWS}"
                     )));
                 }
+                if !frame.is_reported() {
+                    // The claim's `call.done` has not been folded, or does not
+                    // say what was found. That is not the same as nothing.
+                    waits_for = Some(format!(
+                        "cursor loop '{step_name}': the claim of frame {frame_idx} completed, \
+                         but its list of rows is missing"
+                    ));
+                    continue;
+                }
                 let k = frame.claim_rows.len();
                 if k == 0 && info.cursor_commands_in_flight() > 0 {
                     continue; // the exit says that nothing is left
@@ -1015,7 +1042,9 @@ impl WorkflowOrchestrator {
                         "frame": frame_idx,
                     });
                     if let Some(uri) = &frame.claim_ref {
+                        // A replay cannot read it, so say what it held.
                         drained["claim_ref"] = uri.as_str().into();
+                        drained["claim_empty"] = true.into();
                     }
                     events_to_emit.push(EventToEmit {
                         context: Some(drained),
@@ -1328,6 +1357,7 @@ impl WorkflowOrchestrator {
             completion_status,
             events_to_emit,
             input: None,
+            waits_for,
         })
     }
 
@@ -1561,6 +1591,7 @@ impl WorkflowOrchestrator {
             }),
             events_to_emit,
             input: None,
+            waits_for: None,
         })
     }
 }
@@ -4226,6 +4257,7 @@ workflow:
             completion_status: None,
             events_to_emit: vec![],
             input: None,
+            waits_for: None,
         };
 
         let json = serde_json::to_string(&result).unwrap();
