@@ -202,8 +202,7 @@ pub fn spawn_claim_sweeper(state: AppState) {
                 if driving {
                     let slot = state.orch_cache.entry(execution_id);
                     let mut cache = slot.lock().await;
-                    cache.orchestrate_in_flight = false;
-                    cache.orchestrate_in_flight_since = None;
+                    cache.drive_over(trigger);
                 }
                 crate::metrics::record_orchestrate_drive(if driving {
                     "local_drive_swept_driving"
@@ -315,6 +314,18 @@ async fn begin(
     }
 
     let catalog_id = desc.catalog_id;
+    // Before anything the drive is computed from is read: a result accepted
+    // after this moment voids the drive.
+    let pool = state.pools.pool_for(execution_id);
+    let begun = match crate::services::drive_fence::database_time(pool).await {
+        Ok(at) => at,
+        Err(e) => {
+            drop(cache);
+            warn!(execution_id, %e, "local drive: no database time; falling back");
+            release_and_trigger(state, execution_id, trigger_event_id).await;
+            return Ok(fallback("clock"));
+        }
+    };
     let expected_head = state.chain_heads.head(execution_id).await.unwrap_or(0);
     let playbook = match load_playbook(state, catalog_id).await {
         Ok(p) => p,
@@ -343,8 +354,8 @@ async fn begin(
         &mut args,
         state.config.template_options.strict_types,
     );
-    cache.orchestrate_in_flight = true;
-    cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
+    state.local_drive.note_begun(trigger_event_id, begun);
+    cache.await_drive(trigger_event_id);
     drop(cache);
     crate::metrics::record_orchestrate_drive("local_drive_begin");
     debug!(
@@ -371,13 +382,16 @@ async fn apply(
     payload: &serde_json::Value,
     handoff: Option<(String, String)>,
 ) -> AppResult<Json<AdvanceResponse>> {
-    if state.local_drive.phase(trigger_event_id) != Some(crate::state::LocalDrivePhase::Driving) {
+    let Some(begun) = state.local_drive.take_begun(trigger_event_id) else {
         // Not ours to apply (never began, or already finished). The guard is not
         // ours either — leave it alone.
         crate::metrics::record_orchestrate_drive("local_drive_apply_rejected");
         return Ok(fallback("not_driving"));
-    }
-    state.local_drive.done(trigger_event_id, execution_id);
+    };
+    let reply = crate::state::DriveReply::Local {
+        trigger: trigger_event_id,
+        begun,
+    };
     let (res, issued, next_command) = crate::handlers::execute::collect_issued_commands(
         handoff,
         crate::handlers::events::apply_worker_orchestration(
@@ -385,6 +399,7 @@ async fn apply(
             execution_id,
             trigger_event_id,
             payload,
+            reply,
         ),
     )
     .await;
@@ -427,8 +442,7 @@ async fn abort(
     {
         let cache_slot = state.orch_cache.entry(execution_id);
         let mut cache = cache_slot.lock().await;
-        cache.orchestrate_in_flight = false;
-        cache.orchestrate_in_flight_since = None;
+        cache.drive_over(trigger_event_id);
     }
     let label = match reason {
         "incomplete" | "wasm" | "decode" | "plugin" | "unsupported" => reason,
@@ -493,6 +507,39 @@ mod tests {
             serde_json::from_str(r#"{"phase":"begin","trigger_event_id":123}"#).unwrap();
         assert_eq!(a.trigger_event_id, 123);
         assert_eq!(b.trigger_event_id, 123);
+    }
+
+    /// The sweeper and `abort` must not release the guard of a later drive.
+    #[test]
+    fn an_abandoned_local_drive_releases_only_its_own_guard() {
+        let mut cache = crate::state::ExecOrchState::default();
+        cache.await_drive(7);
+        cache.await_drive(200);
+        assert!(!cache.drive_over(7));
+        assert!(cache.orchestrate_in_flight);
+
+        cache.await_drive(9);
+        assert!(cache.drive_over(9));
+        assert!(!cache.orchestrate_in_flight);
+    }
+
+    /// One result per `begin`, and none once the sweeper gave the drive up.
+    #[test]
+    fn a_local_drive_answers_once() {
+        let claims = crate::state::LocalDriveClaims::default();
+        let (ttl, now) = (std::time::Duration::from_secs(60), chrono::Utc::now());
+        for trigger in [7, 8, 9] {
+            claims.claim(trigger, 1, ttl);
+            assert_eq!(claims.take_begun(trigger), None, "not begun");
+            claims.begin(trigger);
+            claims.note_begun(trigger, now);
+        }
+        assert_eq!(claims.take_begun(7), Some(now));
+        assert_eq!(claims.take_begun(7), None);
+        claims.done(8, 1);
+        assert_eq!(claims.take_begun(8), None, "aborted");
+        claims.take_abandoned(ttl, std::time::Duration::ZERO);
+        assert_eq!(claims.take_begun(9), None, "swept");
     }
 
     #[test]

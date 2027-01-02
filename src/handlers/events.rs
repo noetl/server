@@ -13,9 +13,12 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tracing::{debug, error, info, warn};
 
+use noetl_orchestrate_core::EngineMeta;
+
 use crate::error::{AppError, AppResult};
 use crate::sanitize::sanitize_sensitive_data;
-use crate::state::AppState;
+use crate::services::drive_fence;
+use crate::state::{AppState, DriveReply, LogPosition};
 
 /// Deserialize a snowflake-id field that may arrive on the wire as
 /// either a JSON string (the historical browser-facing shape) or a
@@ -630,6 +633,8 @@ pub(crate) async fn normalize_event_to_row(
         .clone()
         .unwrap_or_else(|| serde_json::json!({}));
     if let serde_json::Value::Object(ref mut map) = meta {
+        // Only the engine's own writer may record control flow.
+        EngineMeta::strip_reserved(map);
         map.insert(
             "actionable".to_string(),
             serde_json::json!(request.actionable),
@@ -841,7 +846,25 @@ async fn after_event_persisted(
         // the orchestrator. Those real commands' completions re-trigger the drive
         // — the loop continues; the meta-command's own events never do.
         if request.event_type == "call.done" {
-            match apply_worker_orchestration(state, execution_id, event_id, &request.payload).await
+            let dispatched =
+                get_command_id(request).and_then(|id| orchestrate_dispatch_id(execution_id, &id));
+            let Some(dispatched) = dispatched else {
+                // It cannot be told from an old one, so it is never applied.
+                crate::metrics::record_orchestrate_drive("superseded");
+                warn!(
+                    execution_id,
+                    "worker-driven: result names no drive of this execution; dropped"
+                );
+                return commands_generated;
+            };
+            match apply_worker_orchestration(
+                state,
+                execution_id,
+                event_id,
+                &request.payload,
+                DriveReply::Command(dispatched),
+            )
+            .await
             {
                 Ok(cmds) => info!(
                     execution_id,
@@ -856,7 +879,8 @@ async fn after_event_persisted(
         &request.event_type,
         request.meta.as_ref(),
         &request.payload,
-    ) && !crate::handlers::event_write::should_publish(state, row_catalog_id.unwrap_or(0)).await
+    ) && !crate::handlers::event_write::should_publish(state, row_catalog_id.unwrap_or(0))
+        .await
     {
         // CQRS write-path cutover (#103 2d-3): when the gate is on, this event was
         // PUBLISHED, not written — `noetl.event` doesn't have it yet, so triggering
@@ -2566,6 +2590,11 @@ const REBUILD_STRAGGLER_MARGIN_SECS: i64 = 30;
 /// claim has `claim_ref` set + empty `claim_rows` (the sync `apply_event` can't
 /// resolve); this async pass fills the rows so the cursor fans out instead of
 /// wrongly draining.  No-op unless the flag kept a claim reference.
+///
+/// A claim that turns out to have found nothing keeps its reference and is
+/// marked: the loop may end, and its exit names what was read. One that cannot
+/// be read, or holds no list of rows, stays unresolved, which the drive reports
+/// as an error.
 async fn resolve_cursor_claim_refs(
     ws: &mut crate::engine::state::WorkflowState,
     result_store: &crate::services::result_store::ResultStoreService,
@@ -2576,7 +2605,7 @@ async fn resolve_cursor_claim_refs(
             continue;
         }
         for frame in step.cursor_frames.values_mut() {
-            if !frame.claim_rows.is_empty() {
+            if !frame.claim_rows.is_empty() || frame.claim_empty {
                 continue;
             }
             let Some(uri) = frame.claim_ref.clone() else {
@@ -2585,25 +2614,35 @@ async fn resolve_cursor_claim_refs(
             let parsed = match parse_noetl_ref(&uri) {
                 Ok(p) => p,
                 Err(e) => {
-                    warn!(uri, %e, "cursor claim reference unparseable; left as drain");
+                    warn!(uri, %e, "cursor claim reference unparseable");
                     continue;
                 }
             };
             match result_store.resolve(&parsed).await {
-                Ok(Some(data)) => match extract_claim_rows(&data) {
-                    Some(rows) => {
-                        frame.claim_rows = rows;
-                        frame.claim_ref = None;
-                    }
-                    None => warn!(
-                        uri,
-                        "cursor claim reference resolved but no rows array found"
-                    ),
-                },
+                Ok(Some(data)) => resolve_found(frame, &uri, &data),
                 Ok(None) => warn!(uri, "cursor claim reference not found in store"),
                 Err(e) => warn!(uri, %e, "cursor claim reference resolve failed"),
             }
         }
+    }
+}
+
+/// The payload a claim's reference names has been read.
+fn resolve_found(
+    frame: &mut crate::engine::state::CursorFrame,
+    uri: &str,
+    data: &serde_json::Value,
+) {
+    match extract_claim_rows(data) {
+        Some(rows) if !rows.is_empty() => {
+            frame.claim_rows = rows;
+            frame.claim_ref = None;
+        }
+        Some(_) => frame.claim_empty = true,
+        None => warn!(
+            uri,
+            "cursor claim reference resolved but no rows array found"
+        ),
     }
 }
 
@@ -2755,12 +2794,11 @@ async fn rebuild_state_uncached(
     keep_refs: bool,
 ) -> AppResult<RebuildResult> {
     use crate::services::orch_snapshot;
-    // noetl/server#669: a loop in a snapshot written before failures were
-    // tracked per iteration may hide one. Rebuild from the log instead, as
-    // for a snapshot that no longer deserialises.
+    // A snapshot from an older fold lacks records this one needs. Rebuild from
+    // the log instead, as for a snapshot that no longer deserialises.
     let snapshot = orch_snapshot::load_latest(pool, result_store, execution_id)
         .await?
-        .filter(|snap| !orch_snapshot::must_refold(snap.fold_version, &snap.state));
+        .filter(|snap| !orch_snapshot::must_refold(snap.fold_version));
     match snapshot {
         Some(snap) => {
             // Events after the snapshot: newer by id, OR (straggler) below the
@@ -2814,6 +2852,15 @@ async fn rebuild_state_uncached(
             let snapshot_applied_count =
                 snapshot_base_count(snap.version, snap.applied_count, folded_count);
             let ws = fold_after_snapshot(snap.state, snap.version, &core);
+            if let Some(reason) = ws.flow_fault() {
+                // The snapshot may have been taken before a late row that the
+                // window does not reach. The whole log settles it.
+                warn!(
+                    execution_id,
+                    reason, "snapshot and newer events do not connect; folding the whole log"
+                );
+                return rebuild_state_from_log(pool, result_store, execution_id, keep_refs).await;
+            }
             Ok(RebuildResult {
                 state: ws,
                 last_event_id,
@@ -2823,35 +2870,43 @@ async fn rebuild_state_uncached(
                 folded_count,
             })
         }
-        None => {
-            let mut all_events = parse_event_rows(
-                sqlx::query(&format!(
-                    "{ORCH_EVENT_COLS} WHERE execution_id = $1 ORDER BY event_id ASC"
-                ))
-                .bind(execution_id)
-                .fetch_all(pool)
-                .await?,
-            );
-            hydrate_result_references(&mut all_events, result_store, keep_refs).await;
-            let state = crate::engine::state::WorkflowState::from_events(
-                &all_events.iter().map(Into::into).collect::<Vec<_>>(),
-            )
-            .ok_or_else(|| AppError::Validation("No events found for execution".to_string()))?;
-            let last_event_id = all_events.last().map(|e| e.event_id).unwrap_or(0);
-            let routing_meta = all_events
-                .iter()
-                .find(|e| e.event_type == "playbook_started")
-                .and_then(|e| e.meta.clone());
-            Ok(RebuildResult {
-                state,
-                last_event_id,
-                snapshot_version: 0,
-                snapshot_applied_count: 0,
-                routing_meta,
-                folded_count: all_events.len() as i64,
-            })
-        }
+        None => rebuild_state_from_log(pool, result_store, execution_id, keep_refs).await,
     }
+}
+
+/// Fold the whole event log of an execution.
+async fn rebuild_state_from_log(
+    pool: &crate::db::DbPool,
+    result_store: &crate::services::result_store::ResultStoreService,
+    execution_id: i64,
+    keep_refs: bool,
+) -> AppResult<RebuildResult> {
+    let mut all_events = parse_event_rows(
+        sqlx::query(&format!(
+            "{ORCH_EVENT_COLS} WHERE execution_id = $1 ORDER BY event_id ASC"
+        ))
+        .bind(execution_id)
+        .fetch_all(pool)
+        .await?,
+    );
+    hydrate_result_references(&mut all_events, result_store, keep_refs).await;
+    let state = crate::engine::state::WorkflowState::from_events(
+        &all_events.iter().map(Into::into).collect::<Vec<_>>(),
+    )
+    .ok_or_else(|| AppError::Validation("No events found for execution".to_string()))?;
+    let last_event_id = all_events.last().map(|e| e.event_id).unwrap_or(0);
+    let routing_meta = all_events
+        .iter()
+        .find(|e| e.event_type == "playbook_started")
+        .and_then(|e| e.meta.clone());
+    Ok(RebuildResult {
+        state,
+        last_event_id,
+        snapshot_version: 0,
+        snapshot_applied_count: 0,
+        routing_meta,
+        folded_count: all_events.len() as i64,
+    })
 }
 
 // ── Chain-walk state builder (RFC noetl/ai-meta#115 Phase 3) ─────────────────
@@ -3910,7 +3965,7 @@ async fn dispatch_offserver_stateless_drive(
         state.config.template_options.strict_types,
     );
 
-    crate::handlers::execute::dispatch_orchestrate_command(
+    let dispatch_id = crate::handlers::execute::dispatch_orchestrate_command(
         state,
         execution_id,
         catalog_id,
@@ -3920,14 +3975,85 @@ async fn dispatch_offserver_stateless_drive(
         &routing,
     )
     .await?;
-    cache.orchestrate_in_flight = true;
-    cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
+    cache.await_drive(dispatch_id);
     crate::metrics::record_orchestrate_drive("dispatched_offserver_stateless");
     debug!(
         execution_id,
         expected_head, "stateless drive: dispatched system/orchestrate (no server state build)"
     );
     Ok(0)
+}
+
+/// How long an execution waits for the rows that the recorded control flow
+/// builds on, before it is given up. A stream delivers them within seconds.
+const FLOW_FAULT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Why the cached state's recorded control flow cannot be trusted, if so.
+fn flow_fault(cache: &crate::state::ExecOrchState) -> Option<String> {
+    cache.state.as_ref()?.flow_fault()
+}
+
+/// Something is missing that should arrive by itself. Is there still time?
+/// The first call starts the clock; a drive that got through resets it.
+fn is_within_grace(cache: &mut crate::state::ExecOrchState) -> bool {
+    let since = cache
+        .flow_fault_since
+        .get_or_insert_with(std::time::Instant::now);
+    since.elapsed() < FLOW_FAULT_GRACE
+}
+
+/// Did the drive fail only because of rows that may still arrive? Then it is
+/// not over: the reconcile poller drives again.
+fn is_worth_waiting(cache: &mut crate::state::ExecOrchState, drive_error: &str) -> bool {
+    noetl_orchestrate_core::state::may_pass(drive_error) && is_within_grace(cache)
+}
+
+/// A drive got through. An error if it has lacked something for too long, see
+/// `OrchestrationResult::waits_for`. Until then, what it decided holds. What a
+/// worker evaluated may be outdated, see [`judge_overdue`].
+fn check_overdue(
+    cache: &mut crate::state::ExecOrchState,
+    result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
+) -> Result<(), String> {
+    cache.disagreement = None;
+    match &result.waits_for {
+        None => cache.flow_fault_since = None,
+        Some(missing) if !is_within_grace(cache) => return Err(missing.clone()),
+        Some(missing) => warn!(missing, "drive waits for a row that should still arrive"),
+    }
+    Ok(())
+}
+
+/// Does the event log hold the end of this execution?
+async fn has_ended(pool: &crate::db::DbPool, execution_id: i64) -> AppResult<bool> {
+    let finished = [
+        "playbook.completed",
+        "playbook_completed",
+        "playbook.failed",
+        "playbook_failed",
+    ];
+    let terminal = [
+        &finished[..],
+        &crate::db::queries::event::CANCELLED_EVENT_TYPES[..],
+    ]
+    .concat();
+    let ended = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM noetl.event \
+         WHERE execution_id = $1 AND event_type = ANY($2))",
+    )
+    .bind(execution_id)
+    .bind(terminal)
+    .fetch_one(pool)
+    .await?;
+    Ok(ended)
+}
+
+/// Free everything kept in memory for an execution that is over.
+async fn evict_execution(state: &AppState, execution_id: i64) {
+    state.orch_cache.evict(execution_id);
+    state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
+    state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
+    state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
 }
 
 /// Orchestrator trigger.  `force_count` is set by the background reconcile
@@ -4252,6 +4378,22 @@ pub(crate) async fn trigger_orchestrator_inner(
                 .map(|e| e.event_id)
                 .unwrap_or(cache.last_event_id);
         }
+
+        // Applied one by one, a row can arrive before the one it builds on.
+        // The incremental fold does not guess: it marks the state, and a
+        // rebuild folds the rows in their causal order.
+        // The same if the table did not have our own latest rows before.
+        if !did_rebuild && (flow_fault(&cache).is_some() || cache.is_behind()) {
+            let r = rebuild_state(
+                pool,
+                &result_store,
+                execution_id,
+                state.config.refs_in_state,
+            )
+            .await?;
+            install_event_scan_rebuild(&mut cache, &mut total, r);
+            did_rebuild = true;
+        }
     } // end event-scan state construction (`if !chain_built`)
 
     // Terminal-state guard (noetl/ai-meta#113 facet 2).  A cancel
@@ -4273,10 +4415,7 @@ pub(crate) async fn trigger_orchestrator_inner(
     {
         let st = cache.state.as_ref().map(|ws| ws.state);
         drop(cache);
-        state.orch_cache.evict(execution_id);
-        state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
-        state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
-        state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
+        evict_execution(state, execution_id).await;
         debug!(
             execution_id,
             state = ?st,
@@ -4293,6 +4432,31 @@ pub(crate) async fn trigger_orchestrator_inner(
             "No new events to evaluate — orchestrator exit early"
         );
         return Ok(0);
+    }
+
+    // A row the recorded control flow builds on may still be on its way from the
+    // stream to the table. Wait for it: the reconcile poller comes back. Past
+    // the grace period the drive below fails the execution with the reason.
+    if let Some(reason) = flow_fault(&cache) {
+        if is_within_grace(&mut cache) {
+            warn!(
+                execution_id,
+                reason, "recorded control flow is incomplete; waiting for the missing events"
+            );
+            return Ok(0);
+        }
+    } else {
+        // What this server wrote last is not in the table yet. Driving now
+        // would issue it again. Every row that lands, and the reconcile
+        // poller, come back here.
+        if cache.is_behind() {
+            crate::metrics::record_orchestrate_drive("state_behind");
+            warn!(
+                execution_id,
+                "the event table lacks rows this server has written; waiting for them"
+            );
+            return Ok(0);
+        }
     }
 
     // Persist a snapshot once enough events have accrued since the last one,
@@ -4487,6 +4651,9 @@ pub(crate) async fn trigger_orchestrator_inner(
             // state is never staler than the server's view, which prevents a
             // lag-induced re-issue of a fan-in barrier step (RFC #115 Phase 4).
             "expected_head": cache.last_event_id,
+            // With the watermark, what a drive of this state is evaluated from.
+            // The plug-in hands both back with an error, see `DriveError`.
+            "event_count": cache.applied_count,
             // RFC #115 Phase 5: carry the atomic-item-context flag so the
             // off-server drive narrows worker-bound command contexts too.  The
             // server-built `run_state` fallback reads it directly; the worker
@@ -4501,7 +4668,7 @@ pub(crate) async fn trigger_orchestrator_inner(
             &mut input,
             state.config.template_options.strict_types,
         );
-        crate::handlers::execute::dispatch_orchestrate_command(
+        let dispatch_id = crate::handlers::execute::dispatch_orchestrate_command(
             state,
             execution_id,
             catalog_id,
@@ -4511,8 +4678,7 @@ pub(crate) async fn trigger_orchestrator_inner(
             &routing,
         )
         .await?;
-        cache.orchestrate_in_flight = true;
-        cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
+        cache.await_drive(dispatch_id);
         crate::metrics::record_orchestrate_drive(if offserver {
             "dispatched_offserver"
         } else {
@@ -4534,13 +4700,18 @@ pub(crate) async fn trigger_orchestrator_inner(
         state.config.template_options,
     );
     let ws = cache.state.as_mut().unwrap();
-    let result = match orchestrator.evaluate_state(
-        ws,
-        latest_ts,
-        &playbook,
-        Some(trigger_event_type.as_str()),
-    ) {
+    let input = ws.progress();
+    let fence = drive_fence::PgLedgers { pool, catalog_id };
+    let evaluated = orchestrator
+        .evaluate_state(ws, latest_ts, &playbook, Some(trigger_event_type.as_str()))
+        .map_err(|e| e.to_string())
+        .and_then(|r| check_overdue(&mut cache, &r).map(|()| r));
+    let result = match evaluated {
         Ok(r) => r,
+        Err(e) if is_worth_waiting(&mut cache, &e) => {
+            warn!(execution_id, error = %e, "drive lacks something that may still arrive; waiting");
+            return Ok(0);
+        }
         Err(e) => {
             // A deterministic orchestrator evaluate failure (invalid
             // template in a step body, unknown step in a `next` arc,
@@ -4565,7 +4736,17 @@ pub(crate) async fn trigger_orchestrator_inner(
                 error = %msg,
                 "Orchestrator evaluate error is deterministic — terminating execution as FAILED"
             );
-            emit_playbook_failed(state, execution_id, catalog_id, trigger_event_id, &msg).await?;
+            let claim = drive_fence::Claim {
+                id: state.snowflake.generate()?,
+                origin: drive_fence::Origin::Here,
+                input: Some(input),
+                first_seq: None,
+            };
+            let failure = write_failure(state, execution_id, catalog_id, trigger_event_id, &msg);
+            let outcome = drive_fence::apply_once(&fence, execution_id, claim, failure).await?;
+            if let drive_fence::Outcome::Behind(on_record) = outcome {
+                note_behind(&mut cache, execution_id, on_record);
+            }
             return Ok(0);
         }
     };
@@ -4589,10 +4770,28 @@ pub(crate) async fn trigger_orchestrator_inner(
         .map(crate::handlers::execute::CommandRouting::from_started_meta)
         .unwrap_or_default();
 
+    if is_stale_drive(cache.applied.facts, &result) {
+        crate::metrics::record_orchestrate_drive("stale");
+        warn!(
+            execution_id,
+            "drive was computed from an outdated event log; dropped, reconcile will re-drive"
+        );
+        return Ok(0);
+    }
+
     // 4-6. Apply the orchestration result — emit pure events, issue commands,
     // write the terminal event. Extracted (noetl/ai-meta#108) so the
     // worker-driven drive can apply a result computed on a worker identically.
-    let commands_generated = apply_orchestration_result(
+    if !has_effects(&result) {
+        return Ok(0);
+    }
+    let claim = drive_fence::Claim {
+        id: state.snowflake.generate()?,
+        origin: drive_fence::Origin::Here,
+        input: Some(input),
+        first_seq: stamped_range(&result).map(|(first, _)| first),
+    };
+    let write = write_result(
         state,
         execution_id,
         catalog_id,
@@ -4600,20 +4799,104 @@ pub(crate) async fn trigger_orchestrator_inner(
         &result,
         &playbook,
         &routing,
-    )
-    .await?;
+    );
+    let commands_generated =
+        match drive_fence::apply_once(&fence, execution_id, claim, write).await? {
+            drive_fence::Outcome::Done(commands, on_record) => {
+                cache.applied = on_record;
+                commands
+            }
+            drive_fence::Outcome::Behind(on_record) => {
+                note_behind(&mut cache, execution_id, on_record);
+                return Ok(0);
+            }
+            drive_fence::Outcome::Void => return Ok(0),
+            drive_fence::Outcome::Ended => {
+                drop(cache);
+                evict_execution(state, execution_id).await;
+                return Ok(0);
+            }
+        };
 
     // Free the cached state for a terminal execution (noetl/ai-meta#100). The
     // caller owns the cache guard, so the evict lives here, not in the apply fn.
     if result.should_complete {
         drop(cache);
-        state.orch_cache.evict(execution_id);
-        state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
-        state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
-        state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
+        evict_execution(state, execution_id).await;
+        return Ok(commands_generated);
     }
 
+    drop(cache);
+    if ends_a_loop(&result) {
+        spawn_redrive(state, execution_id);
+    }
     Ok(commands_generated)
+}
+
+/// Would applying this result write anything?
+fn has_effects(result: &noetl_orchestrate_core::orchestrator::OrchestrationResult) -> bool {
+    result.should_complete || !result.commands.is_empty() || !result.events_to_emit.is_empty()
+}
+
+/// Another result is on record that this drive did not see. Nothing is driven
+/// from a state that lacks it ([`crate::state::ExecOrchState::is_behind`]).
+fn note_behind(
+    cache: &mut crate::state::ExecOrchState,
+    execution_id: i64,
+    on_record: crate::engine::state::Progress,
+) {
+    cache.applied = cache.applied.merge(on_record);
+    crate::metrics::record_orchestrate_drive("stale");
+    warn!(
+        execution_id,
+        "drive was computed without rows that are, or are being, written; dropped, \
+         reconcile will re-drive"
+    );
+}
+
+/// [`apply_orchestration_result`] in the terms of the fence.
+async fn write_result(
+    state: &AppState,
+    execution_id: i64,
+    catalog_id: i64,
+    trigger_event_id: i64,
+    result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
+    playbook: &crate::playbook::types::Playbook,
+    routing: &crate::handlers::execute::CommandRouting,
+) -> AppResult<(i32, drive_fence::Written)> {
+    let commands = apply_orchestration_result(
+        state,
+        execution_id,
+        catalog_id,
+        trigger_event_id,
+        result,
+        playbook,
+        routing,
+    )
+    .await?;
+    let written = drive_fence::Written {
+        last_seq: stamped_range(result).map(|(_, last)| last),
+        commands,
+        ended: result.should_complete,
+    };
+    Ok((commands, written))
+}
+
+/// [`emit_playbook_failed`] in the terms of the fence.
+async fn write_failure(
+    state: &AppState,
+    execution_id: i64,
+    catalog_id: i64,
+    trigger_event_id: i64,
+    error: &str,
+) -> AppResult<((), drive_fence::Written)> {
+    let ended =
+        emit_playbook_failed(state, execution_id, catalog_id, trigger_event_id, error).await?;
+    let written = drive_fence::Written {
+        ended,
+        ..Default::default()
+    };
+    Ok(((), written))
 }
 
 /// Apply an [`OrchestrationResult`](noetl_orchestrate_core::orchestrator::OrchestrationResult)
@@ -4646,37 +4929,7 @@ async fn apply_orchestration_result(
     let mut fused: Vec<crate::handlers::event_write::EventRow> = Vec::new();
     for emit in &result.events_to_emit {
         let event_id = state.snowflake.generate()?;
-        let event_status = if emit.status.is_empty() {
-            "STARTED".to_string()
-        } else {
-            emit.status.clone()
-        };
-
-        // Compose the constraint-compliant {status, context} result
-        // envelope when context is present, else {status} alone.
-        let result_obj = match &emit.context {
-            Some(serde_json::Value::Object(_)) => serde_json::json!({
-                "status": event_status,
-                "context": emit.context.clone().unwrap(),
-            }),
-            _ => serde_json::json!({"status": event_status}),
-        };
-
-        // CQRS write-path chokepoint (#103 2d-3).
-        let mut ev = crate::handlers::event_write::EventRow::new(
-            event_id,
-            execution_id,
-            catalog_id,
-            emit.event_type.clone(),
-            event_status.clone(),
-            chrono::Utc::now(),
-        )
-        .with_result(result_obj.clone())
-        .with_meta(serde_json::json!({"emitted_by": "orchestrator"}))
-        .with_parent_event_id(trigger_event_id);
-        if let Some(n) = emit.node_name.as_deref() {
-            ev = ev.with_node(n);
-        }
+        let ev = engine_event_row(event_id, execution_id, catalog_id, trigger_event_id, emit);
         if fuse {
             fused.push(ev);
             continue;
@@ -4735,6 +4988,104 @@ async fn apply_orchestration_result(
     }
 
     Ok(commands_generated)
+}
+
+/// The `noetl.event` row for one event a drive emitted. Its `meta` carries the
+/// engine's control-flow stamp, which the fold needs back unchanged.
+fn engine_event_row(
+    event_id: i64,
+    execution_id: i64,
+    catalog_id: i64,
+    trigger_event_id: i64,
+    emit: &noetl_orchestrate_core::orchestrator::EventToEmit,
+) -> crate::handlers::event_write::EventRow {
+    let status = if emit.status.is_empty() {
+        "STARTED"
+    } else {
+        emit.status.as_str()
+    };
+    // The constraint-compliant {status, context} result envelope when context
+    // is present, else {status} alone.
+    let result = match &emit.context {
+        Some(context @ serde_json::Value::Object(_)) => {
+            serde_json::json!({ "status": status, "context": context })
+        }
+        _ => serde_json::json!({ "status": status }),
+    };
+    let ev = crate::handlers::event_write::EventRow::new(
+        event_id,
+        execution_id,
+        catalog_id,
+        emit.event_type.clone(),
+        status,
+        chrono::Utc::now(),
+    )
+    .with_result(result)
+    .with_meta(EngineMeta::stored(emit.meta.as_ref()))
+    .with_parent_event_id(trigger_event_id);
+    match emit.node_name.as_deref() {
+        Some(n) => ev.with_node(n),
+        None => ev,
+    }
+}
+
+/// The sequence numbers of the first and last control-flow stamp in a drive's
+/// result.
+fn stamped_range(
+    result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
+) -> Option<(u64, u64)> {
+    let mut seqs = result
+        .events_to_emit
+        .iter()
+        .filter_map(|e| Some(e.meta.as_ref()?.flow.as_ref()?.seq));
+    let first = seqs.next()?;
+    Some((first, seqs.next_back().unwrap_or(first)))
+}
+
+/// Was this result computed from a log that lacks decisions already applied?
+/// Writing it would record a second, conflicting decision under a used
+/// sequence number. Possible when an in-flight guard expired and its drive
+/// reported after all, or when the event table lags behind the stream.
+fn is_stale_drive(
+    applied_seq: u64,
+    result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
+) -> bool {
+    stamped_range(result).is_some_and(|(first, _)| first <= applied_seq)
+}
+
+/// The dispatch id in the command id of an `__orchestrate__` command of this
+/// execution: `{execution_id}:__orchestrate__:{dispatch id}`.
+fn orchestrate_dispatch_id(execution_id: i64, command_id: &str) -> Option<i64> {
+    let (owner, rest) = command_id.split_once(':')?;
+    let (step, id) = rest.split_once(':')?;
+    let is_own = owner.parse() == Ok(execution_id)
+        && step == noetl_orchestrate_core::state::WorkflowState::ORCHESTRATE_META_STEP;
+    id.parse().ok().filter(|_| is_own)
+}
+
+/// Does the result end a loop itself (drained cursor, empty list)? The next
+/// drive routes that exit, and no worker reports back to trigger it.
+fn ends_a_loop(result: &noetl_orchestrate_core::orchestrator::OrchestrationResult) -> bool {
+    !result.should_complete
+        && result
+            .events_to_emit
+            .iter()
+            .any(|e| e.event_type == "step.exit")
+}
+
+/// Drive `execution_id` again in the background.
+///
+/// Spawned, not awaited: callers are on a request path that must not get
+/// longer. `i64::MAX` as the trigger id matches the reconcile poller: it keeps
+/// the immediate-straggler shortcut from firing on an already-applied event.
+/// Not `async`, so that `trigger_orchestrator_inner` can call it.
+fn spawn_redrive(state: &AppState, execution_id: i64) {
+    let st = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = trigger_orchestrator_inner(&st, execution_id, i64::MAX, false).await {
+            warn!(execution_id, %e, "immediate re-drive failed");
+        }
+    });
 }
 
 /// Recursively find the `output_b64` string a wasm plug-in's tool result carries
@@ -4873,34 +5224,218 @@ fn decode_orchestration_result(
 /// A *transient* decode miss (missing `output_b64` from a race, truncated
 /// base64) parses as neither an `OrchestrationResult` nor this envelope, so it
 /// stays on the benign `decode_error` re-drive path — only a structured error
-/// envelope is treated as terminal.
-fn decode_orchestrate_error(b64: Option<&str>) -> Option<String> {
+/// envelope is treated as terminal, and only if it still holds
+/// ([`judge_drive_error`]).
+fn decode_orchestrate_error(b64: Option<&str>) -> Option<DriveError> {
     use base64::Engine;
     let bytes = b64.and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     match v.get("error") {
-        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(DriveError {
+            error: s.clone(),
+            // An unreadable part counts as absent: it is an error all the same.
+            input: v
+                .get("input")
+                .and_then(|input| serde_json::from_value(input.clone()).ok()),
+            max_event_id: v.get("max_event_id").and_then(|id| id.as_i64()),
+            event_count: v.get("event_count").and_then(|n| n.as_i64()),
+        }),
         _ => None,
     }
+}
+
+/// An error that a worker's drive ended with, and what it was evaluated from.
+/// The plug-in of an older release does not say the latter.
+#[derive(Debug, Clone, PartialEq)]
+struct DriveError {
+    error: String,
+    input: Option<crate::engine::state::Progress>,
+    max_event_id: Option<i64>,
+    event_count: Option<i64>,
+}
+
+impl DriveError {
+    /// The input of a drive that had seen all of this log. `None` if it had
+    /// not, or does not say. The fence compares only what the engine wrote; a
+    /// worker's late report shows here alone.
+    fn input_if_current(&self, log: LogPosition) -> Option<crate::engine::state::Progress> {
+        let is_current =
+            self.max_event_id? >= log.max_event_id && self.event_count? >= log.event_count;
+        self.input.filter(|_| is_current)
+    }
+
+    /// Does it say that it had not seen all of this log?
+    fn is_behind(&self, log: LogPosition) -> bool {
+        self.max_event_id.is_some_and(|id| id < log.max_event_id)
+            || self.event_count.is_some_and(|n| n < log.event_count)
+    }
+}
+
+async fn log_position(pool: &crate::db::DbPool, execution_id: i64) -> AppResult<LogPosition> {
+    let (max_event_id, event_count) = sqlx::query_as(
+        "SELECT COALESCE(MAX(event_id), 0), COUNT(*) FROM noetl.event WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(LogPosition {
+        max_event_id,
+        event_count,
+    })
+}
+
+/// The drive repeated here on the current log: what that holds, and the error
+/// if there still is one, else what it waits for.
+type Revalidated = (
+    crate::engine::state::Progress,
+    Result<Option<String>, String>,
+);
+
+/// The trigger to evaluate with again. This one looks at every step; without
+/// one, the next item of a loop would be left out, and an error in it.
+const REVALIDATE_AS: &str = "command.completed";
+
+/// Evaluate `ws`, the current state, without writing anything.
+fn evaluate_again(
+    orchestrator: &noetl_orchestrate_core::orchestrator::WorkflowOrchestrator,
+    ws: &mut crate::engine::state::WorkflowState,
+    playbook: &crate::playbook::types::Playbook,
+) -> Revalidated {
+    let evaluated = orchestrator.evaluate_state(ws, None, playbook, Some(REVALIDATE_AS));
+    let outcome = evaluated.map(|r| r.waits_for).map_err(|e| e.to_string());
+    (ws.progress(), outcome)
+}
+
+async fn evaluate_current_state(
+    state: &AppState,
+    execution_id: i64,
+    catalog_id: i64,
+) -> AppResult<Revalidated> {
+    use noetl_orchestrate_core::orchestrator::WorkflowOrchestrator;
+    let pool = state.pools.pool_for(execution_id);
+    let result_store = crate::services::result_store::ResultStoreService::new(
+        pool.clone(),
+        state.snowflake.clone(),
+    );
+    let rebuilt = rebuild_state(
+        pool,
+        &result_store,
+        execution_id,
+        state.config.refs_in_state,
+    )
+    .await?;
+    let mut ws = rebuilt.state;
+    resolve_cursor_claim_refs(&mut ws, &result_store).await;
+    let playbook = load_playbook_for_drive(state, catalog_id).await?;
+    let orchestrator = WorkflowOrchestrator::with_options(
+        state.config.atomic_item_context,
+        state.config.template_options,
+    );
+    Ok(evaluate_again(&orchestrator, &mut ws, &playbook))
+}
+
+/// What to do about a [`DriveError`], or a drive that waited for too long.
+#[derive(Debug, PartialEq)]
+enum ErrorVerdict {
+    /// It ends the execution, if the fence lets it. Computed from `input`.
+    Final {
+        error: String,
+        input: crate::engine::state::Progress,
+    },
+    /// The current log lacks a row that may still arrive.
+    Waits(String),
+    /// The current log does not bear it out.
+    Outdated,
+}
+
+/// An error that may have been evaluated from an outdated log was evaluated
+/// again, on a log that goes at least to `log`. That decides, with one
+/// exception: if one awaited drive after the other fails where this server does
+/// not, while the log stays the same, the two disagree for good, and the
+/// execution must not hang for ever. A reply that is behind the log is no sign
+/// of that, and how long a row was missing before does not count either.
+fn judge_drive_error(
+    cache: &mut crate::state::ExecOrchState,
+    is_awaited: bool,
+    reported: &DriveError,
+    log: LogPosition,
+    (input, revalidated): Revalidated,
+) -> ErrorVerdict {
+    match revalidated {
+        Err(e) if is_worth_waiting(cache, &e) => ErrorVerdict::Waits(e),
+        Err(error) => ErrorVerdict::Final { error, input },
+        Ok(waits_for) => {
+            if waits_for.is_none() {
+                cache.flow_fault_since = None;
+            }
+            let disagrees = is_awaited && !reported.is_behind(log);
+            if disagrees && !is_disagreement_within_grace(cache, log) {
+                let error = reported.error.clone();
+                return ErrorVerdict::Final { error, input };
+            }
+            ErrorVerdict::Outdated
+        }
+    }
+}
+
+/// Is there still time for a worker and this server to agree about `log`? The
+/// first disagreement about it starts the clock.
+fn is_disagreement_within_grace(cache: &mut crate::state::ExecOrchState, log: LogPosition) -> bool {
+    let since = match cache.disagreement {
+        Some((about, since)) if about == log => since,
+        _ => std::time::Instant::now(),
+    };
+    cache.disagreement = Some((log, since));
+    since.elapsed() < FLOW_FAULT_GRACE
+}
+
+/// A worker's drive has waited for `missing` for too long, and was evaluated
+/// again. That ends the execution only if the current log still lacks the same.
+/// Something else that is missing gets its own time.
+fn judge_overdue(
+    cache: &mut crate::state::ExecOrchState,
+    missing: &str,
+    (input, revalidated): Revalidated,
+) -> ErrorVerdict {
+    let other = match revalidated {
+        Ok(None) => {
+            cache.flow_fault_since = None;
+            return ErrorVerdict::Outdated;
+        }
+        Ok(Some(still)) if still != missing => still,
+        Err(e) if noetl_orchestrate_core::state::may_pass(&e) => e,
+        Ok(Some(error)) | Err(error) => return ErrorVerdict::Final { error, input },
+    };
+    cache.flow_fault_since = Some(std::time::Instant::now());
+    ErrorVerdict::Waits(other)
 }
 
 /// Apply the `OrchestrationResult` a worker computed for the worker-driven drive
 /// (noetl/ai-meta#108 slice 3): decode it from the `system/orchestrate`
 /// completion, then emit events + issue commands via `apply_orchestration_result`
-/// — the same emission the in-process drive uses. Always clears the per-execution
-/// in-flight guard so the next trigger can dispatch again.
+/// — the same emission the in-process drive uses.
+///
+/// Whether it may be applied is settled by [`drive_fence`], across all
+/// replicas. An answer that would write nothing is not put before it: it
+/// neither uses up its drive nor voids another one.
 pub(crate) async fn apply_worker_orchestration(
     state: &AppState,
     execution_id: i64,
     trigger_event_id: i64,
     payload: &serde_json::Value,
+    reply: DriveReply,
 ) -> AppResult<i32> {
-    // Clear the in-flight guard first (the drive completed, success or not) so a
-    // decode failure doesn't wedge the execution — the reconcile can re-drive.
     let cache_slot = state.orch_cache.entry(execution_id);
     let mut cache = cache_slot.lock().await;
-    cache.orchestrate_in_flight = false;
-    cache.orchestrate_in_flight_since = None;
+
+    // The drive is over, success or not. Clear its in-flight guard first, so a
+    // decode failure doesn't wedge the execution — the reconcile can re-drive.
+    // A late answer leaves the guard of the drive that is out now alone.
+    let is_awaited = cache.drive_over(reply.id());
+    let origin = match reply {
+        DriveReply::Command(id) => drive_fence::Origin::Command(id),
+        DriveReply::Local { begun, .. } => drive_fence::Origin::Begun(begun),
+    };
 
     // Stateless off-server retry (RFC #115 Phase 4 remainder): a stateless drive
     // whose WAL chain was still incomplete after the worker's bounded retry
@@ -4993,6 +5528,15 @@ pub(crate) async fn apply_worker_orchestration(
         }
     }
 
+    // An outdated answer, dropped below, says nothing about what is missing now.
+    let current = decoded
+        .as_ref()
+        .filter(|r| !is_stale_drive(cache.applied.facts, r));
+    let overdue = current.and_then(|r| check_overdue(&mut cache, r).err());
+    if overdue.is_some() {
+        decoded = None;
+    }
+
     let Some(result) = decoded else {
         // noetl/ai-meta#123: distinguish a deterministic DRIVE ERROR from a
         // transient decode miss.  When the off-server drive's `evaluate_state`
@@ -5005,7 +5549,23 @@ pub(crate) async fn apply_worker_orchestration(
         // in-process drive already terminates such failures as `playbook.failed`
         // (the `evaluate_state` Err arm in `trigger_orchestrator_inner`); the
         // off-server drive must do the same so a malformed playbook fails loudly.
-        if let Some(err_msg) = decode_orchestrate_error(find_output_b64(payload)) {
+        let reported = match overdue {
+            // No error of the drive: it got through, and the wait is over.
+            Some(missing) => Some((missing, None)),
+            None => decode_orchestrate_error(find_output_b64(payload))
+                .map(|e| (e.error.clone(), Some(e))),
+        };
+        if let Some((mut err_msg, drive_error)) = reported {
+            if drive_error.is_some() && is_worth_waiting(&mut cache, &err_msg) {
+                crate::metrics::record_orchestrate_drive("drive_waits");
+                warn!(
+                    execution_id,
+                    error = %err_msg,
+                    "worker-driven: drive lacks something that may still arrive; \
+                     reconcile will re-drive"
+                );
+                return Ok(0);
+            }
             // catalog_id for the terminal event: prefer the warm execute-time
             // descriptor (off-server apply path), else 0 — `emit_playbook_failed`
             // then resolves the real id, or refuses to emit if it cannot.
@@ -5014,9 +5574,79 @@ pub(crate) async fn apply_worker_orchestration(
                 .get(execution_id)
                 .await
                 .map(|d| d.catalog_id)
-                .filter(|c| *c != 0)
-                .unwrap_or(0);
-            let msg = format!("Orchestrator drive failed (off-server): {err_msg}");
+                .filter(|c| *c != 0);
+            let catalog_id = match catalog_id {
+                Some(id) => id,
+                None => get_catalog_id(state, execution_id, "playbook_failed")
+                    .await?
+                    .unwrap_or(0),
+            };
+            let pool = state.pools.pool_for(execution_id);
+            if has_ended(pool, execution_id).await? {
+                drop(cache);
+                evict_execution(state, execution_id).await;
+                return Ok(0);
+            }
+            if catalog_id == 0 {
+                // Nothing can be written for it; this says so.
+                let msg = drive_failed(&err_msg);
+                emit_playbook_failed(state, execution_id, 0, trigger_event_id, &msg).await?;
+                return Ok(0);
+            }
+            // Something may have arrived since the drive was dispatched that
+            // settles the error, or that the drive waited for. Only what holds
+            // for the current log is final.
+            let log = log_position(pool, execution_id).await?;
+            let known = drive_error.as_ref().and_then(|e| e.input_if_current(log));
+            let input = match known {
+                Some(input) => input,
+                None => {
+                    let current = evaluate_current_state(state, execution_id, catalog_id).await?;
+                    let verdict = match &drive_error {
+                        Some(e) => judge_drive_error(&mut cache, is_awaited, e, log, current),
+                        None => judge_overdue(&mut cache, &err_msg, current),
+                    };
+                    match verdict {
+                        ErrorVerdict::Final { error, input } => {
+                            err_msg = error;
+                            input
+                        }
+                        ErrorVerdict::Waits(missing) => {
+                            crate::metrics::record_orchestrate_drive("drive_waits");
+                            warn!(
+                                execution_id,
+                                error = %missing,
+                                "worker-driven: drive lacks something that may still arrive; \
+                                 reconcile will re-drive"
+                            );
+                            return Ok(0);
+                        }
+                        ErrorVerdict::Outdated => {
+                            crate::metrics::record_orchestrate_drive("stale");
+                            warn!(
+                                execution_id,
+                                error = %err_msg,
+                                "worker-driven: the current event log does not bear out what \
+                                 this drive reported; dropped, reconcile will re-drive"
+                            );
+                            // What arrived meanwhile may have asked for a drive.
+                            // If another one is out, it pays that debt.
+                            let owed = is_awaited
+                                && take_owed_redrive(
+                                    state.config.orch_retrigger_on_clear,
+                                    &mut cache.orchestrate_retrigger_pending,
+                                );
+                            drop(cache);
+                            if owed {
+                                crate::metrics::record_orchestrate_drive("retrigger_dispatched");
+                                spawn_redrive(state, execution_id);
+                            }
+                            return Ok(0);
+                        }
+                    }
+                }
+            };
+            let msg = drive_failed(&err_msg);
             warn!(
                 execution_id,
                 error = %msg,
@@ -5024,7 +5654,18 @@ pub(crate) async fn apply_worker_orchestration(
                  terminating execution as FAILED"
             );
             crate::metrics::record_orchestrate_drive("drive_error");
-            emit_playbook_failed(state, execution_id, catalog_id, trigger_event_id, &msg).await?;
+            let fence = drive_fence::PgLedgers { pool, catalog_id };
+            let claim = drive_fence::Claim {
+                id: state.snowflake.generate()?,
+                origin,
+                input: Some(input),
+                first_seq: None,
+            };
+            let failure = write_failure(state, execution_id, catalog_id, trigger_event_id, &msg);
+            let outcome = drive_fence::apply_once(&fence, execution_id, claim, failure).await?;
+            if !matches!(outcome, drive_fence::Outcome::Done(..)) {
+                refused(state, cache, execution_id, is_awaited, outcome).await;
+            }
             return Ok(0);
         }
         warn!(
@@ -5044,6 +5685,16 @@ pub(crate) async fn apply_worker_orchestration(
         });
         return Ok(0);
     };
+
+    if is_stale_drive(cache.applied.facts, &result) {
+        crate::metrics::record_orchestrate_drive("stale");
+        warn!(
+            execution_id,
+            "worker-driven: drive was computed from an outdated event log; dropped, \
+             reconcile will re-drive"
+        );
+        return Ok(0);
+    }
 
     // Stateless off-server apply (RFC #115 Phase 4 remainder): under
     // `NOETL_STATE_BUILDER=offserver` with a warm execute-time descriptor, the
@@ -5167,16 +5818,57 @@ pub(crate) async fn apply_worker_orchestration(
     // Phase F R4-3: noetl.catalog is a cluster-wide table.
     let playbook = load_playbook_for_drive(state, catalog_id).await?;
 
-    let commands_generated = apply_orchestration_result(
-        state,
-        execution_id,
-        catalog_id,
-        trigger_event_id,
-        &result,
-        &playbook,
-        &routing,
-    )
-    .await?;
+    // Cancelled or finished while the drive was out: nothing more is written.
+    let is_over = state
+        .exec_descriptors
+        .get(execution_id)
+        .await
+        .is_some_and(|d| d.terminal)
+        || cache
+            .state
+            .as_ref()
+            .is_some_and(|ws| ws.state.is_terminal());
+    if is_over {
+        crate::metrics::record_orchestrate_drive("superseded");
+        drop(cache);
+        evict_execution(state, execution_id).await;
+        return Ok(0);
+    }
+
+    let mut commands_generated = 0;
+    if has_effects(&result) {
+        let fence = drive_fence::PgLedgers {
+            pool: state.pools.pool_for(execution_id),
+            catalog_id,
+        };
+        let claim = drive_fence::Claim {
+            id: state.snowflake.generate()?,
+            origin,
+            input: result.input,
+            first_seq: stamped_range(&result).map(|(first, _)| first),
+        };
+        let write = write_result(
+            state,
+            execution_id,
+            catalog_id,
+            trigger_event_id,
+            &result,
+            &playbook,
+            &routing,
+        );
+        match drive_fence::apply_once(&fence, execution_id, claim, write).await? {
+            drive_fence::Outcome::Done(commands, on_record) => {
+                cache.applied = on_record;
+                commands_generated = commands;
+            }
+            outcome => {
+                refused(state, cache, execution_id, is_awaited, outcome).await;
+                return Ok(0);
+            }
+        }
+    } else if !is_awaited {
+        return Ok(0);
+    }
     crate::metrics::record_orchestrate_drive("applied");
 
     // Evict on a terminal outcome.  `should_complete` covers the normal
@@ -5187,14 +5879,16 @@ pub(crate) async fn apply_worker_orchestration(
     // no-op with `state: Cancelled`) so the slot is freed and not re-driven.
     if result.should_complete || result.state.is_terminal() {
         drop(cache);
-        state.orch_cache.evict(execution_id);
-        state.chain_heads.evict(execution_id).await; // RFC #115 §4: drop the chain head too
-        state.chain_tails.evict(execution_id); // noetl/ai-meta#156: drop the tail ring too
-        state.exec_descriptors.evict(execution_id).await; // RFC #115 Phase 4 remainder
-                                                          // Terminal: nothing left to re-drive, and the slot is gone.  Any pending
-                                                          // flag dies with it.
+        // Terminal: nothing left to re-drive.  Any pending flag dies with the
+        // slot.
+        evict_execution(state, execution_id).await;
         return Ok(commands_generated);
     }
+
+    // This answer came late, and a newer drive is out. It was dispatched
+    // before this one was accepted, so its result is void already: drive again
+    // now instead of when it reports.
+    let is_replaced = !is_awaited && cache.stop_waiting();
 
     // noetl/ai-meta#155 — a trigger was dropped while this drive held the
     // in-flight guard.  The guard is now clear and this drive's result has been
@@ -5214,20 +5908,54 @@ pub(crate) async fn apply_worker_orchestration(
             execution_id,
             "stateless drive: re-driving on in-flight clear (dropped trigger)"
         );
-        // Spawned, not awaited: this runs on the `call.done` request path of the
-        // orchestrate command, and the re-drive must not extend that response.
-        // `i64::MAX` as the trigger id matches the reconcile poller — it keeps
-        // the immediate-straggler shortcut from firing on an already-applied
-        // event.  Not recursive: `trigger_orchestrator_inner` dispatches a
-        // command and returns; it never calls back into this function.
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = trigger_orchestrator_inner(&st, execution_id, i64::MAX, false).await {
-                warn!(execution_id, %e, "re-drive on in-flight clear failed");
-            }
-        });
+    }
+    // One re-drive covers all reasons. Not recursive:
+    // `trigger_orchestrator_inner` dispatches a command and returns; it never
+    // calls back into this function.
+    if owed || is_replaced || ends_a_loop(&result) {
+        spawn_redrive(state, execution_id);
     }
     Ok(commands_generated)
+}
+
+fn drive_failed(error: &str) -> String {
+    format!("Orchestrator drive failed (off-server): {error}")
+}
+
+/// The fence refused the result of a worker.
+async fn refused<T>(
+    state: &AppState,
+    mut cache: tokio::sync::MutexGuard<'_, crate::state::ExecOrchState>,
+    execution_id: i64,
+    is_awaited: bool,
+    outcome: drive_fence::Outcome<T>,
+) {
+    match outcome {
+        drive_fence::Outcome::Done(..) => {}
+        // The poller comes back; by then the missing rows may have landed.
+        drive_fence::Outcome::Behind(on_record) => {
+            note_behind(&mut cache, execution_id, on_record);
+        }
+        drive_fence::Outcome::Void => {
+            crate::metrics::record_orchestrate_drive("superseded");
+            warn!(
+                execution_id,
+                "worker-driven: another result was accepted since this drive was dispatched; \
+                 dropped"
+            );
+            // The one that was accepted may not have seen what this drive was
+            // dispatched for. If this is an old answer, somebody else knows.
+            if is_awaited {
+                cache.orchestrate_retrigger_pending = false;
+                spawn_redrive(state, execution_id);
+            }
+        }
+        drive_fence::Outcome::Ended => {
+            crate::metrics::record_orchestrate_drive("superseded");
+            drop(cache);
+            evict_execution(state, execution_id).await;
+        }
+    }
 }
 
 /// Claim the owed re-drive, if one is owed and the feature is on.
@@ -5283,13 +6011,15 @@ fn terminal_catalog_id(passed: i64, resolved: Option<i64>) -> Option<i64> {
 /// maps `playbook.failed` -> FAILED, so writing this event resolves the
 /// run and surfaces `error` to API readers.  Parented on the trigger
 /// event so the causal chain stays intact.
+///
+/// Returns whether the event was written.
 async fn emit_playbook_failed(
     state: &AppState,
     execution_id: i64,
     catalog_id: i64,
     trigger_event_id: i64,
     error: &str,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     // `noetl.event.catalog_id` is `NOT NULL REFERENCES noetl.catalog(catalog_id)`
     // and there is no `catalog_id = 0` row, so a zero here writes an event that
     // can NEVER be inserted.  Under the publish-only gate that event still
@@ -5327,7 +6057,7 @@ async fn emit_playbook_failed(
                  event_catalog_id_fkey — such an event is un-insertable and parks the \
                  materializer's ordered drain for the whole cluster."
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     let event_id = state.snowflake.generate()?;
@@ -5354,7 +6084,7 @@ async fn emit_playbook_failed(
         terminal_event = "playbook.failed",
         "Orchestrator evaluate error → execution terminated as FAILED"
     );
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -6168,7 +6898,9 @@ mod tests {
         });
         let b64 = base64::engine::general_purpose::STANDARD
             .encode(serde_json::to_vec(&envelope).unwrap());
-        let msg = decode_orchestrate_error(Some(&b64)).expect("envelope decodes to its message");
+        let msg = decode_orchestrate_error(Some(&b64))
+            .expect("envelope decodes to its message")
+            .error;
         assert!(msg.contains("did not evaluate to an iterable"), "{msg}");
         assert!(msg.contains("process"), "{msg}");
 
@@ -7696,8 +8428,8 @@ mod rebuild_applied_count_tests {
             drive
                 .matches("install_event_scan_rebuild(&mut cache, &mut total, r);")
                 .count(),
-            2,
-            "cold-cache and mismatch rebuilds must both install via the helper"
+            3,
+            "cold-cache, mismatch and flow-fault rebuilds must all install via the helper"
         );
         assert!(!drive.contains("cache.applied_count = total"));
 
@@ -7761,7 +8493,12 @@ mod rebuild_applied_count_tests {
     #[test]
     fn every_rebuild_builder_reports_its_folded_count() {
         let src = include_str!("events.rs");
-        let uncached = fn_body(src, "async fn rebuild_state_uncached(", "\n}\n");
+        // Both the snapshot path and `rebuild_state_from_log` after it.
+        let uncached = fn_body(
+            src,
+            "async fn rebuild_state_uncached(",
+            "\n// ── Chain-walk state builder",
+        );
         assert!(uncached.contains(
             "let folded_count = snapshot_folded_count(snap.version, core.len(), through_head);"
         ));
@@ -7934,5 +8671,1045 @@ mod event_seq_tests {
         ] {
             assert!(seq.contains(needle), "seq must reuse {needle}");
         }
+    }
+}
+
+#[cfg(test)]
+mod engine_event_meta_tests {
+    //! The engine's control-flow stamps must reach the event log unchanged, in
+    //! both write modes, and nobody else may write them.
+    use super::{
+        check_overdue, decode_orchestrate_error, decode_orchestration_result, ends_a_loop,
+        engine_event_row, evaluate_again, find_output_b64, fold_after_snapshot, has_effects,
+        is_stale_drive, is_worth_waiting, judge_drive_error, judge_overdue,
+        orchestrate_dispatch_id, resolve_found, stamped_range, DriveError, ErrorVerdict,
+        LogPosition, Revalidated, FLOW_FAULT_GRACE,
+    };
+    use crate::services::drive_fence::{
+        apply_once, Claim, MemoryLedgers, Origin, Outcome, Written,
+    };
+    use crate::state::ExecOrchState;
+    use noetl_orchestrate_core::event::Event;
+    use noetl_orchestrate_core::orchestrator::{OrchestrationResult, WorkflowOrchestrator};
+    use noetl_orchestrate_core::state::WorkflowState;
+    use noetl_orchestrate_core::EngineMeta;
+    use serde_json::{json, Value};
+
+    const PLAYBOOK: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next:
+      spec: { mode: inclusive }
+      arcs: [ { step: a }, { step: b } ]
+  - step: a
+    when: "{{ false }}"
+    tool: { kind: noop }
+    next: [ { step: j } ]
+  - step: b
+    tool: { kind: noop }
+    next: [ { step: j } ]
+  - step: j
+    tool: { kind: noop }
+"#;
+
+    fn event(id: i64, event_type: &str, node: Option<&str>, result: Value, meta: Value) -> Event {
+        Event {
+            event_id: id,
+            execution_id: 7,
+            catalog_id: 3,
+            event_type: event_type.to_string(),
+            node_name: node.map(str::to_string),
+            status: String::new(),
+            context: None,
+            result: Some(result),
+            meta: Some(meta),
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            parent_execution_id: None,
+            attempt: None,
+        }
+    }
+
+    /// The log up to the completion of `start`.
+    fn started() -> Vec<Event> {
+        let cid = json!({"command_id": "c1"});
+        vec![
+            event(1, "playbook_started", None, json!({}), json!({})),
+            event(2, "command.issued", Some("start"), json!({}), cid.clone()),
+            event(3, "command.completed", Some("start"), json!({}), cid),
+        ]
+    }
+
+    fn drive(events: &[Event]) -> OrchestrationResult {
+        let playbook = serde_yaml::from_str(PLAYBOOK).unwrap();
+        WorkflowOrchestrator::new()
+            .evaluate(events, &playbook, Some("command.completed"))
+            .unwrap()
+    }
+
+    /// A worker's answer: the plug-in's JSON, base64-wrapped.
+    fn through_the_worker(result: &OrchestrationResult) -> OrchestrationResult {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_string(result).unwrap());
+        decode_orchestration_result(Some(&b64)).expect("decodes")
+    }
+
+    #[test]
+    fn stamps_survive_the_worker_wire_and_both_write_modes() {
+        let mut inserted = started();
+        let mut published = started();
+        let sent = drive(&inserted);
+        let result = through_the_worker(&sent);
+        assert!(stamped_range(&result).is_some(), "the drive stamps events");
+
+        for (i, emit) in result.events_to_emit.iter().enumerate() {
+            let id = 10 + i as i64;
+            let row = engine_event_row(id, 7, 3, 9, emit);
+            let want = EngineMeta::stored(sent.events_to_emit[i].meta.as_ref());
+            assert_eq!(want["emitted_by"], "orchestrator");
+
+            // Direct insert binds `result` and `meta`.
+            assert_eq!(row.meta.as_ref(), Some(&want));
+            let node = emit.node_name.as_deref();
+            let result = row.result.clone().unwrap();
+            inserted.push(event(id, &emit.event_type, node, result, want.clone()));
+
+            // Publish -> envelope -> the JSON `project_events` inserts from.
+            let envelope: crate::services::internal::EventEnvelope =
+                serde_json::from_value(row.to_stream_json()).unwrap();
+            let json = serde_json::to_value(&envelope).unwrap();
+            assert_eq!(json["meta"], want);
+            published.push(event(
+                id,
+                &emit.event_type,
+                node,
+                json["result"].clone(),
+                json["meta"].clone(),
+            ));
+        }
+
+        for log in [inserted, published] {
+            let state = WorkflowState::from_events(&log).unwrap();
+            assert_eq!(state.flow_fault(), None);
+            let facts = &state.flow.as_ref().expect("recorded control flow").facts;
+            assert_eq!(facts.len() as u64, stamped_range(&result).unwrap().1);
+        }
+    }
+
+    #[test]
+    fn engine_meta_always_bears_the_engines_mark() {
+        let wire = json!({
+            "state": "in_progress", "commands": [], "should_complete": false,
+            "events_to_emit": [
+                {"event_type": "step.exit", "node_name": "a", "status": ""},
+                {"event_type": "step.exit", "node_name": "a", "status": "COMPLETED",
+                 "meta": {"emitted_by": "forged"}},
+            ]
+        });
+        let result: OrchestrationResult = serde_json::from_value(wire).unwrap();
+        for emit in &result.events_to_emit {
+            let row = engine_event_row(10, 7, 3, 9, emit);
+            assert_eq!(row.meta, Some(json!({"emitted_by": "orchestrator"})));
+        }
+    }
+
+    #[test]
+    fn a_result_from_an_outdated_log_is_stale() {
+        let result = drive(&started());
+        let (first, last) = stamped_range(&result).unwrap();
+        assert!((1..=last).contains(&first));
+        assert!(!is_stale_drive(first - 1, &result));
+        assert!(is_stale_drive(first, &result));
+        assert!(is_stale_drive(last, &result));
+
+        // A result without decisions only issues commands. This check cannot
+        // tell; the fence can (`drive_fence`).
+        let mut unstamped = result;
+        unstamped.events_to_emit.clear();
+        assert!(!is_stale_drive(last, &unstamped));
+    }
+
+    /// A sequential loop: each continuation is one command and no event.
+    const SEQUENTIAL: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    loop: { in: "{{ [1, 2] }}", iterator: n, spec: { mode: sequential } }
+    tool: { kind: noop }
+"#;
+
+    /// The result of item 0, and the slot of the server that has folded the
+    /// log up to there.
+    fn continuation() -> (OrchestrationResult, ExecOrchState, Vec<Event>) {
+        let playbook = serde_yaml::from_str(SEQUENTIAL).unwrap();
+        let first = json!({"command_id": "c1", "iteration_index": 0, "iteration_total": 2});
+        let enter = json!({"context": {"iterations_expected": 2, "iterator_var": "n"}});
+        let log = vec![
+            event(1, "playbook_started", None, json!({}), json!({})),
+            event(2, "step.enter", Some("start"), enter, json!({})),
+            event(3, "command.issued", Some("start"), json!({}), first.clone()),
+            event(4, "command.completed", Some("start"), json!({}), first),
+        ];
+        let result = WorkflowOrchestrator::new()
+            .evaluate(&log, &playbook, Some("command.completed"))
+            .unwrap();
+        assert_eq!(result.commands.len(), 1, "{result:?}");
+        assert!(result.events_to_emit.is_empty() && !result.should_complete);
+        let cache = ExecOrchState {
+            state: WorkflowState::from_events(&log),
+            ..Default::default()
+        };
+        (result, cache, log)
+    }
+
+    /// What `apply_worker_orchestration` does with a reply, without writing
+    /// anything. Returns the commands it would issue.
+    async fn answer(
+        cache: &mut ExecOrchState,
+        ledgers: &MemoryLedgers,
+        id: i64,
+        result: &OrchestrationResult,
+    ) -> usize {
+        cache.drive_over(id);
+        if is_stale_drive(cache.applied.facts, result) || !has_effects(result) {
+            return 0;
+        }
+        static ATTEMPTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        let range = stamped_range(result);
+        let claim = Claim {
+            id: ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            origin: Origin::Command(id),
+            input: result.input,
+            first_seq: range.map(|(first, _)| first),
+        };
+        let written = Written {
+            last_seq: range.map(|(_, last)| last),
+            commands: result.commands.len() as i32,
+            ended: result.should_complete,
+        };
+        let write = async {
+            tokio::task::yield_now().await;
+            Ok(((), written))
+        };
+        match apply_once(ledgers, 7, claim, write).await.unwrap() {
+            Outcome::Done((), on_record) => {
+                cache.applied = on_record;
+                result.commands.len()
+            }
+            Outcome::Behind(on_record) => {
+                cache.applied = cache.applied.merge(on_record);
+                0
+            }
+            Outcome::Void | Outcome::Ended => 0,
+        }
+    }
+
+    fn send(cache: &mut ExecOrchState, ledgers: &MemoryLedgers, id: i64) {
+        ledgers.dispatch(id);
+        cache.await_drive(id);
+    }
+
+    /// The guard of drive 100 expired and drive 200 replaced it. Both computed
+    /// the same continuation; it is issued once, whoever reports first and
+    /// however often, and the first answer is as good as any.
+    #[tokio::test]
+    async fn overlapping_replies_with_only_commands_are_applied_once() {
+        for order in [
+            [100, 200, 200],
+            [200, 100, 200],
+            [200, 200, 100],
+            [100, 100, 200],
+        ] {
+            let (result, mut cache, _) = continuation();
+            assert!(!is_stale_drive(u64::MAX, &result), "nothing to compare");
+            let ledgers = MemoryLedgers::default();
+            send(&mut cache, &ledgers, 100);
+            send(&mut cache, &ledgers, 200);
+            let mut issued = vec![];
+            for id in order {
+                issued.push(answer(&mut cache, &ledgers, id, &result).await);
+            }
+            assert_eq!(issued, [1, 0, 0], "{order:?}");
+        }
+    }
+
+    /// Two replicas, each with its own slot, and nothing in common but the
+    /// database. They get the two replies at the same moment.
+    #[tokio::test]
+    async fn two_replicas_issue_a_continuation_once() {
+        for (ours, theirs) in [(100, 200), (200, 100), (100, 100), (200, 200)] {
+            for knows_its_input in [true, false] {
+                let (mut result, mut a, mut log) = continuation();
+                let (_, mut b, _) = continuation();
+                if !knows_its_input {
+                    result.input = None; // the plug-in of an older release
+                }
+                let ledgers = MemoryLedgers::default();
+                send(&mut a, &ledgers, 100);
+                send(&mut b, &ledgers, 200);
+                let issued = tokio::join!(
+                    answer(&mut a, &ledgers, ours, &result),
+                    answer(&mut b, &ledgers, theirs, &result),
+                );
+                assert_eq!(issued.0 + issued.1, 1, "{ours} {theirs}");
+
+                // One replica goes on and applies a replacement; the old reply
+                // is delivered to the other one, and to one that just started.
+                let second =
+                    json!({"command_id": "c2", "iteration_index": 1, "iteration_total": 2});
+                log.push(event(
+                    5,
+                    "command.issued",
+                    Some("start"),
+                    json!({}),
+                    second.clone(),
+                ));
+                log.push(event(
+                    6,
+                    "command.completed",
+                    Some("start"),
+                    json!({}),
+                    second,
+                ));
+                let playbook = serde_yaml::from_str(SEQUENTIAL).unwrap();
+                let next = WorkflowOrchestrator::new()
+                    .evaluate(&log, &playbook, Some("command.completed"))
+                    .unwrap();
+                assert!(has_effects(&next));
+                send(&mut a, &ledgers, 300);
+                answer(&mut a, &ledgers, 300, &next).await;
+                let mut cold = ExecOrchState::default();
+                for id in [100, 200] {
+                    assert_eq!(answer(&mut b, &ledgers, id, &result).await, 0);
+                    assert_eq!(answer(&mut cold, &ledgers, id, &result).await, 0);
+                }
+            }
+        }
+    }
+
+    /// Every drive takes longer than the guard. The one that is late is still
+    /// the one that counts.
+    #[tokio::test]
+    async fn a_drive_slower_than_its_guard_is_applied() {
+        let (result, mut cache, _) = continuation();
+        let ledgers = MemoryLedgers::default();
+        send(&mut cache, &ledgers, 100);
+        ledgers.pass(41);
+        super::expire_in_flight_guard(&mut cache, 7);
+        send(&mut cache, &ledgers, 200);
+        ledgers.pass(20);
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 1);
+        // The guard is that of drive 200, which is void now.
+        assert!(cache.orchestrate_in_flight);
+        assert!(cache.stop_waiting());
+        assert_eq!(answer(&mut cache, &ledgers, 200, &result).await, 0);
+
+        // Without a replacement, too.
+        let (result, mut cache, _) = continuation();
+        let ledgers = MemoryLedgers::default();
+        send(&mut cache, &ledgers, 100);
+        super::expire_in_flight_guard(&mut cache, 7);
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 1);
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 0);
+    }
+
+    /// An old answer says nothing about the drive that is out.
+    #[test]
+    fn a_late_reply_leaves_the_guard_of_the_next_drive() {
+        let mut cache = ExecOrchState::default();
+        cache.await_drive(100);
+        cache.await_drive(200);
+        assert!(!cache.drive_over(100));
+        assert!(cache.orchestrate_in_flight);
+        assert!(cache.drive_over(200));
+        assert!(!cache.orchestrate_in_flight && !cache.stop_waiting());
+    }
+
+    /// The worker builds the state itself and may find a row missing. That is
+    /// no reason to end the execution, for as long as it can still arrive.
+    #[test]
+    fn a_drive_that_lacks_a_row_is_repeated_before_it_is_an_error() {
+        let mut log = started();
+        log.remove(1); // the issue
+        let playbook = serde_yaml::from_str(PLAYBOOK).unwrap();
+        let lacking = WorkflowOrchestrator::new()
+            .evaluate(&log, &playbook, Some("command.completed"))
+            .unwrap_err()
+            .to_string();
+        let mut cache = ExecOrchState::default();
+        assert!(is_worth_waiting(&mut cache, &lacking), "{lacking}");
+        assert!(is_worth_waiting(&mut cache, &lacking));
+        cache.flow_fault_since = std::time::Instant::now().checked_sub(FLOW_FAULT_GRACE);
+        assert!(!is_worth_waiting(&mut cache, &lacking), "not for ever");
+
+        let mut cache = ExecOrchState::default();
+        assert!(!is_worth_waiting(
+            &mut cache,
+            "Validation error: no step 'x'"
+        ));
+        assert!(cache.flow_fault_since.is_none());
+    }
+
+    /// `start` leads to a step whose template is broken: no log settles that.
+    const BROKEN: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    tool: { kind: noop }
+    next: [ { step: bad } ]
+  - step: bad
+    tool: { kind: python, code: "{{ ctx.* }}" }
+"#;
+
+    /// The error envelope of a drive that was evaluated from `log`.
+    fn envelope(log: &[Event]) -> Value {
+        json!({
+            "error": "evaluate: no such luck",
+            "input": WorkflowState::from_events(log).unwrap().progress(),
+            "max_event_id": log.iter().map(|e| e.event_id).max(),
+            "event_count": log.len(),
+        })
+    }
+
+    /// The envelope as it reaches the server from a worker.
+    fn reported(envelope: &Value) -> DriveError {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(envelope.to_string());
+        let data = json!({"status": "COMPLETED", "context": {"data": {"output_b64": b64}}});
+        let dispatched = json!({"command_id": "7:__orchestrate__:1", "result": data});
+        // A worker that drives by itself sends the same to `/advance`.
+        let local: crate::handlers::advance::AdvanceRequest = serde_json::from_value(
+            json!({"phase": "apply", "trigger_event_id": "3", "payload": data}),
+        )
+        .unwrap();
+        let error = decode_orchestrate_error(find_output_b64(&dispatched)).expect("an error");
+        let same = decode_orchestrate_error(find_output_b64(&local.payload));
+        assert_eq!(same.as_ref(), Some(&error));
+        error
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Fate {
+        Failed(String),
+        Waits,
+        Outdated,
+        Refused(Outcome<()>),
+    }
+
+    fn position(log: &[Event]) -> LogPosition {
+        LogPosition {
+            max_event_id: log.iter().map(|e| e.event_id).max().unwrap(),
+            event_count: log.len() as i64,
+        }
+    }
+
+    /// What `evaluate_current_state` finds while `log` is the event table.
+    fn evaluated_now(playbook: &str, log: &[Event]) -> Revalidated {
+        let playbook = serde_yaml::from_str(playbook).unwrap();
+        let mut ws = WorkflowState::from_events(log).unwrap();
+        evaluate_again(&WorkflowOrchestrator::new(), &mut ws, &playbook)
+    }
+
+    /// A moment that is a whole grace period ago.
+    fn long_ago() -> std::time::Instant {
+        let now = std::time::Instant::now();
+        now.checked_sub(FLOW_FAULT_GRACE).unwrap()
+    }
+
+    /// What `apply_worker_orchestration` does with an error, while `log` is
+    /// what the event table holds.
+    async fn answer_error(
+        cache: &mut ExecOrchState,
+        ledgers: &MemoryLedgers,
+        origin: Origin,
+        is_awaited: bool,
+        reply: &DriveError,
+        (playbook, log): (&str, &[Event]),
+    ) -> Fate {
+        let position = position(log);
+        let (error, input) = match reply.input_if_current(position) {
+            Some(input) => (reply.error.clone(), input),
+            None => {
+                let current = evaluated_now(playbook, log);
+                match judge_drive_error(cache, is_awaited, reply, position, current) {
+                    ErrorVerdict::Final { error, input } => (error, input),
+                    ErrorVerdict::Waits(_) => return Fate::Waits,
+                    ErrorVerdict::Outdated => return Fate::Outdated,
+                }
+            }
+        };
+        let claim = Claim {
+            id: -1,
+            origin,
+            input: Some(input),
+            first_seq: None,
+        };
+        let ended = Written {
+            ended: true,
+            ..Default::default()
+        };
+        let write = async { Ok(((), ended)) };
+        match apply_once(ledgers, 7, claim, write).await.unwrap() {
+            Outcome::Done(..) => Fate::Failed(error),
+            refused => Fate::Refused(refused),
+        }
+    }
+
+    /// The drive read the log before the last event arrived. That event says
+    /// nothing about what the engine wrote, so the fence cannot tell.
+    #[tokio::test]
+    async fn an_error_from_before_a_late_event_does_not_fail_the_execution() {
+        let log = started();
+        // The newest row is missing, or one below the head.
+        for lacks in [2, 1] {
+            let mut seen = log.clone();
+            seen.remove(lacks);
+            let reply = reported(&envelope(&seen));
+            assert!(reply.input.is_some());
+            let ledgers = MemoryLedgers::default();
+            let local = Origin::Begun(ledgers.now());
+            ledgers.dispatch(100);
+            for origin in [Origin::Command(100), local] {
+                let mut cache = ExecOrchState::default();
+                let current = (PLAYBOOK, &log[..]);
+                let fate = answer_error(&mut cache, &ledgers, origin, true, &reply, current).await;
+                assert_eq!(fate, Fate::Outdated, "{origin:?}");
+            }
+            // The execution goes on: the next drive is applied.
+            let mut cache = ExecOrchState::default();
+            send(&mut cache, &ledgers, 200);
+            assert_eq!(answer(&mut cache, &ledgers, 200, &drive(&log)).await, 1);
+        }
+    }
+
+    /// Another replica has gone on, and the table does not show it yet. The
+    /// error is up to date with the table, but not with the ledger.
+    #[tokio::test]
+    async fn an_error_from_a_lagging_table_does_not_fail_the_execution() {
+        let (result, mut cache, log) = continuation();
+        let ledgers = MemoryLedgers::default();
+        send(&mut cache, &ledgers, 100);
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 1);
+        let on_record = cache.applied;
+
+        let full = envelope(&log);
+        let bare = json!({"error": full["error"]});
+        ledgers.dispatch(200);
+        // The next item cannot be built: looking again finds an error as well.
+        let broken = SEQUENTIAL.replace("kind: noop", r#"kind: python, code: "{{ ctx.* }}""#);
+        for (wire, playbook) in [(&full, SEQUENTIAL), (&bare, broken.as_str())] {
+            let mut other = ExecOrchState::default();
+            let fate = answer_error(
+                &mut other,
+                &ledgers,
+                Origin::Command(200),
+                true,
+                &reported(wire),
+                (playbook, &log),
+            )
+            .await;
+            assert_eq!(fate, Fate::Refused(Outcome::Behind(on_record)), "{wire}");
+        }
+    }
+
+    /// The plug-in of an older release, or input it could not read. Part of the
+    /// answer is as good as none.
+    #[tokio::test]
+    async fn an_error_with_unknown_input_is_checked_against_the_current_log() {
+        let log = started();
+        let full = envelope(&log);
+        let mut unknown = vec![json!({"error": full["error"]})];
+        for part in ["input", "max_event_id", "event_count"] {
+            let mut wire = full.clone();
+            wire.as_object_mut().unwrap().remove(part);
+            unknown.push(wire.clone());
+            wire[part] = json!("unreadable");
+            unknown.push(wire);
+        }
+        for wire in &unknown {
+            let reply = reported(wire);
+            let origin = Origin::Command(100);
+            let ledgers = MemoryLedgers::default();
+            ledgers.dispatch(100);
+            let mut cache = ExecOrchState::default();
+
+            // It does not hold.
+            let fine = (PLAYBOOK, &log[..]);
+            let fate = answer_error(&mut cache, &ledgers, origin, true, &reply, fine).await;
+            assert_eq!(fate, Fate::Outdated, "{wire}");
+
+            // The table lacks a row: no confirmation either.
+            let gap = [log[0].clone(), log[2].clone()];
+            let gap = (PLAYBOOK, &gap[..]);
+            let fate = answer_error(&mut cache, &ledgers, origin, true, &reply, gap).await;
+            assert_eq!(fate, Fate::Waits, "{wire}");
+
+            // It does, and the execution ends with the error of today.
+            let broken = (BROKEN, &log[..]);
+            let fate = answer_error(&mut cache, &ledgers, origin, true, &reply, broken).await;
+            let Fate::Failed(error) = fate else {
+                panic!("{wire}: {fate:?}");
+            };
+            assert!(!error.contains("no such luck"), "{error}");
+        }
+
+        // An error that has seen everything needs no second look.
+        let ledgers = MemoryLedgers::default();
+        ledgers.dispatch(100);
+        let fate = answer_error(
+            &mut ExecOrchState::default(),
+            &ledgers,
+            Origin::Command(100),
+            true,
+            &reported(&full),
+            (PLAYBOOK, &log),
+        )
+        .await;
+        assert_eq!(fate, Fate::Failed("evaluate: no such luck".to_string()));
+    }
+
+    /// The plug-in keeps failing where this server does not. That ends, but only
+    /// after a grace period of its own, on one and the same log, and not because
+    /// of an old reply.
+    #[test]
+    fn a_lasting_disagreement_about_an_error_ends_the_execution() {
+        let input = crate::engine::state::Progress::default();
+        let log = position(&started());
+        // The plug-in of an older release does not say what it has seen.
+        let unknown = DriveError {
+            error: "e".to_string(),
+            input: None,
+            max_event_id: None,
+            event_count: None,
+        };
+        let behind = DriveError {
+            event_count: Some(log.event_count - 1),
+            ..unknown.clone()
+        };
+        let mut cache = ExecOrchState::default();
+        let judge = |cache: &mut ExecOrchState, is_awaited, reply, log| {
+            judge_drive_error(cache, is_awaited, reply, log, (input, Ok(None)))
+        };
+        for (is_awaited, reply) in [(false, &unknown), (true, &behind)] {
+            let verdict = judge(&mut cache, is_awaited, reply, log);
+            assert_eq!(verdict, ErrorVerdict::Outdated);
+            assert!(cache.disagreement.is_none(), "an old reply counts not");
+        }
+
+        // The other clock is not this one's.
+        cache.flow_fault_since = Some(long_ago());
+        let verdict = judge(&mut cache, true, &unknown, log);
+        assert_eq!(verdict, ErrorVerdict::Outdated);
+        assert!(cache.flow_fault_since.is_none(), "nothing is missing");
+        assert!(cache.disagreement.is_some());
+
+        // The log went on: a new disagreement, if any.
+        cache.disagreement = Some((log, long_ago()));
+        let longer = LogPosition {
+            event_count: log.event_count + 1,
+            ..log
+        };
+        let verdict = judge(&mut cache, true, &unknown, longer);
+        assert_eq!(verdict, ErrorVerdict::Outdated);
+
+        cache.disagreement = Some((log, long_ago()));
+        for (is_awaited, reply) in [(false, &unknown), (true, &behind)] {
+            let verdict = judge(&mut cache, is_awaited, reply, log);
+            assert_eq!(verdict, ErrorVerdict::Outdated);
+        }
+        let error = "e".to_string();
+        assert_eq!(
+            judge(&mut cache, true, &unknown, log),
+            ErrorVerdict::Final { error, input }
+        );
+
+        // A drive that got through settles it.
+        assert_eq!(check_overdue(&mut cache, &drive(&started())), Ok(()));
+        assert!(cache.disagreement.is_none());
+    }
+
+    /// The execution lacked a row for a whole grace period. The row landed, and
+    /// then the error of a drive from before that arrives.
+    #[tokio::test]
+    async fn an_earlier_gap_does_not_make_an_outdated_error_final() {
+        let log = started();
+        let mut gap = log.clone();
+        gap.remove(1); // the issue
+        let (_, lacking) = evaluated_now(PLAYBOOK, &gap);
+        let mut behind = envelope(&gap);
+        behind["error"] = json!(lacking.unwrap_err());
+        let bare = json!({"error": behind["error"]});
+        for wire in [behind, bare] {
+            let ledgers = MemoryLedgers::default();
+            let mut cache = ExecOrchState::default();
+            send(&mut cache, &ledgers, 100);
+            cache.flow_fault_since = Some(long_ago());
+            let reply = reported(&wire);
+            assert!(!is_worth_waiting(&mut cache, &reply.error), "{wire}");
+            let is_awaited = cache.drive_over(100);
+            assert!(is_awaited);
+            let origin = Origin::Command(100);
+            let current = (PLAYBOOK, &log[..]);
+            let fate =
+                answer_error(&mut cache, &ledgers, origin, is_awaited, &reply, current).await;
+            assert_eq!(fate, Fate::Outdated, "{wire}");
+            assert!(cache.flow_fault_since.is_none(), "{wire}");
+
+            send(&mut cache, &ledgers, 200);
+            assert_eq!(answer(&mut cache, &ledgers, 200, &drive(&log)).await, 1);
+        }
+    }
+
+    const CURSOR: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    loop:
+      iterator: n
+      cursor: { kind: postgres, auth: x, claim: "select 1" }
+      spec: { mode: cursor }
+    tool: { kind: noop }
+"#;
+
+    /// A worker saw that the claim had completed, but not yet what it found. Its
+    /// reply comes after the grace period, and after the claim's `call.done`.
+    #[test]
+    fn a_late_reply_that_waits_for_a_claim_does_not_fail_the_execution() {
+        let claim = json!({"command_id": "c1", "cursor": {"phase": "claim", "frame": 0}});
+        let enter = json!({"context": {"__cursor_loop": true}});
+        let unreported = vec![
+            event(1, "playbook_started", None, json!({}), json!({})),
+            event(2, "step.enter", Some("start"), enter, json!({})),
+            event(3, "command.issued", Some("start"), json!({}), claim.clone()),
+            event(
+                5,
+                "command.completed",
+                Some("start"),
+                json!({}),
+                claim.clone(),
+            ),
+        ];
+        let playbook = serde_yaml::from_str(CURSOR).unwrap();
+        let waiting = WorkflowOrchestrator::new()
+            .evaluate(&unreported, &playbook, Some("command.completed"))
+            .unwrap();
+        let waiting = through_the_worker(&waiting);
+        let overdue = || {
+            let mut cache = ExecOrchState::default();
+            assert_eq!(check_overdue(&mut cache, &waiting), Ok(()));
+            cache.flow_fault_since = Some(long_ago());
+            // Nothing else tells that it is outdated.
+            assert!(!is_stale_drive(cache.applied.facts, &waiting));
+            let missing = check_overdue(&mut cache, &waiting).unwrap_err();
+            (cache, missing)
+        };
+
+        for rows in [json!([]), json!([{"id": 1}])] {
+            let found = json!({"context": {"data": {"rows": rows}}});
+            let mut log = unreported.clone();
+            let report = event(4, "call.done", Some("start"), found, claim.clone());
+            log.insert(3, report);
+            let (mut cache, missing) = overdue();
+            let now = evaluated_now(CURSOR, &log);
+            let verdict = judge_overdue(&mut cache, &missing, now);
+            assert_eq!(verdict, ErrorVerdict::Outdated, "{rows}");
+            assert!(cache.flow_fault_since.is_none());
+            // And the next drive goes on.
+            let next = WorkflowOrchestrator::new()
+                .evaluate(&log, &playbook, Some("command.completed"))
+                .unwrap();
+            assert!(has_effects(&next), "{rows}");
+            assert_eq!(check_overdue(&mut cache, &next), Ok(()));
+        }
+
+        // The report is there, but the rows are stored and cannot be read yet.
+        let stored = json!({"reference": {"ref": "noetl://rows"}});
+        let mut log = unreported.clone();
+        log.insert(3, event(4, "call.done", Some("start"), stored, claim));
+        let (mut cache, missing) = overdue();
+        let verdict = judge_overdue(&mut cache, &missing, evaluated_now(CURSOR, &log));
+        assert!(matches!(verdict, ErrorVerdict::Waits(_)), "{verdict:?}");
+        assert!(cache.flow_fault_since.unwrap().elapsed() < FLOW_FAULT_GRACE);
+
+        // It never came: that ends the execution.
+        let (mut cache, missing) = overdue();
+        let now = evaluated_now(CURSOR, &unreported);
+        let input = now.0;
+        let verdict = judge_overdue(&mut cache, &missing, now);
+        let error = missing;
+        assert_eq!(verdict, ErrorVerdict::Final { error, input });
+    }
+
+    /// What a stored claim turns out to hold.
+    #[test]
+    fn a_claim_that_was_read_is_resolved() {
+        use noetl_orchestrate_core::state::CursorFrame;
+        let unread = CursorFrame {
+            claim_ref: Some("noetl://rows".into()),
+            ..Default::default()
+        };
+        assert!(unread.is_unresolved());
+        for (data, rows) in [(json!({"rows": [{"id": 1}]}), 1), (json!({"rows": []}), 0)] {
+            let mut frame = unread.clone();
+            resolve_found(&mut frame, "noetl://rows", &data);
+            assert!(!frame.is_unresolved(), "{data}");
+            assert_eq!(frame.claim_rows.len(), rows);
+            assert_eq!(frame.claim_empty, rows == 0);
+            assert_eq!(frame.claim_ref.is_some(), rows == 0, "named by the exit");
+        }
+        // Not a list of rows: that does not say that there were none.
+        for data in [json!({"status": "ok"}), json!({"rows": null}), json!(null)] {
+            let mut frame = unread.clone();
+            resolve_found(&mut frame, "noetl://rows", &data);
+            assert!(frame.is_unresolved() && !frame.claim_empty, "{data}");
+        }
+    }
+
+    /// A drive that waits for a row is no error, but not for ever.
+    #[test]
+    fn a_drive_that_waits_for_a_row_is_overdue_after_the_grace_period() {
+        let mut result = drive(&started());
+        let mut cache = ExecOrchState::default();
+        result.waits_for = Some("rows".into());
+        let result = through_the_worker(&result);
+        assert_eq!(check_overdue(&mut cache, &result), Ok(()));
+        assert!(cache.flow_fault_since.is_some());
+        cache.flow_fault_since = std::time::Instant::now().checked_sub(FLOW_FAULT_GRACE);
+        assert_eq!(check_overdue(&mut cache, &result), Err("rows".to_string()));
+        assert!(!is_worth_waiting(&mut cache, "rows"), "so it ends");
+
+        let got_through = drive(&started());
+        assert_eq!(check_overdue(&mut cache, &got_through), Ok(()));
+        assert!(cache.flow_fault_since.is_none());
+    }
+
+    #[test]
+    fn the_dispatch_id_is_read_from_the_command_id() {
+        let id = |cid| orchestrate_dispatch_id(7, cid);
+        assert_eq!(id("7:__orchestrate__:42"), Some(42));
+        for other in [
+            "8:__orchestrate__:42",
+            "7:start:42",
+            "7:__orchestrate__:",
+            "x",
+            "",
+        ] {
+            assert_eq!(id(other), None, "{other}");
+        }
+    }
+
+    /// The table lags behind the stream: no drive until the command this
+    /// server issued shows up, or it would be issued again.
+    #[tokio::test]
+    async fn a_state_without_our_own_rows_is_not_driven() {
+        let (result, mut cache, mut log) = continuation();
+        let ledgers = MemoryLedgers::default();
+        send(&mut cache, &ledgers, 100);
+        assert!(!cache.is_behind());
+        assert_eq!(answer(&mut cache, &ledgers, 100, &result).await, 1);
+        assert!(cache.is_behind());
+
+        // An unrelated row does not help, the issue does.
+        log.push(event(
+            5,
+            "command.heartbeat",
+            Some("start"),
+            json!({}),
+            json!({}),
+        ));
+        cache.state = WorkflowState::from_events(&log);
+        assert!(cache.is_behind());
+        log.push(event(
+            6,
+            "command.issued",
+            Some("start"),
+            json!({}),
+            json!({"command_id": "c2", "iteration_index": 1, "iteration_total": 2}),
+        ));
+        cache.state = WorkflowState::from_events(&log);
+        assert!(!cache.is_behind());
+    }
+
+    /// The two counts in `Progress` match what a drive writes, exactly: one
+    /// too many would stop the execution for good.
+    #[tokio::test]
+    async fn progress_counts_what_a_drive_writes() {
+        let ledgers = MemoryLedgers::default();
+        let playbook = serde_yaml::from_str(PLAYBOOK).unwrap();
+        let mut log = started();
+        let mut cache = ExecOrchState::default();
+        for round in 1..4 {
+            cache.state = WorkflowState::from_events(&log);
+            let input = cache.state.as_ref().unwrap().progress();
+            assert!(!cache.is_behind(), "round {round}");
+            assert!(round == 1 || input == cache.applied, "round {round}");
+            let result = WorkflowOrchestrator::new()
+                .evaluate(&log, &playbook, Some("command.completed"))
+                .unwrap();
+            assert_eq!(result.input, Some(input));
+            send(&mut cache, &ledgers, round);
+            let issued = answer(&mut cache, &ledgers, round, &result).await;
+            assert_eq!(issued, result.commands.len());
+            if result.should_complete {
+                return;
+            }
+            assert!(cache.is_behind(), "round {round}");
+            let mut id = log.len() as i64;
+            for emit in &result.events_to_emit {
+                id += 1;
+                let row = engine_event_row(id, 7, 3, 9, emit);
+                let node = emit.node_name.as_deref();
+                let (result, meta) = (row.result.unwrap(), row.meta.unwrap());
+                log.push(event(id, &emit.event_type, node, result, meta));
+            }
+            for kind in ["command.issued", "command.completed"] {
+                for command in &result.commands {
+                    id += 1;
+                    let step = command.step_name.as_str();
+                    let mut meta = json!(command.metadata);
+                    if !meta.is_object() {
+                        meta = json!({});
+                    }
+                    meta["command_id"] = json!(format!("{step}-{round}"));
+                    log.push(event(id, kind, Some(step), json!({}), meta));
+                }
+            }
+        }
+        panic!("the playbook did not end");
+    }
+
+    /// CI has no database: read from source that nothing is written but
+    /// through the fence, and that every dispatch raises the guard.
+    #[test]
+    fn every_result_passes_the_fence() {
+        let src = include_str!("events.rs");
+        // Up to the tests that follow the last of the functions below.
+        let last = src.find("\nasync fn emit_playbook_failed(").unwrap();
+        let end = last + src[last..].find("\n#[cfg(test)]").unwrap();
+        let production = code(&format!("{}\n<end>", &src[..end]), "", "\n<end>");
+        let calls = |name: &str| production.matches(&format!("{name}(")).count();
+        // The definition and the one use, in `write_result`.
+        assert_eq!(calls("apply_orchestration_result"), 2);
+        // The same, and the refusal when the catalog is unknown.
+        assert_eq!(calls("emit_playbook_failed"), 3);
+        // The definition; each call is handed to `apply_once`.
+        assert_eq!(calls("write_result"), 3);
+        assert_eq!(calls("write_failure"), 3);
+        assert_eq!(calls("drive_fence::apply_once"), 4);
+
+        let apply = code(src, "async fn apply_worker_orchestration(", "\n}\n");
+        assert!(apply.contains("DriveReply::Command(id) => drive_fence::Origin::Command(id)"));
+        assert!(apply.contains("drive_fence::Origin::Begun(begun)"));
+        assert!(apply.contains("input: result.input"));
+        // An error is compared with the log, and evaluated again, before it is
+        // written.
+        let steps = [
+            "check_overdue(&mut cache, r)",
+            "log_position(pool, execution_id).await?",
+            "e.input_if_current(log)",
+            "evaluate_current_state(state, execution_id, catalog_id).await?",
+            "judge_drive_error(&mut cache, is_awaited, e, log, current)",
+            "judge_overdue(&mut cache, &err_msg, current)",
+            "write_failure(",
+        ]
+        .map(|step| apply.find(step).expect(step));
+        assert!(steps.is_sorted(), "{steps:?}");
+        let ingest = code(src, "\nasync fn after_event_persisted(", "\n}\n");
+        assert!(ingest.contains("DriveReply::Command(dispatched)"));
+
+        let trigger = code(src, "async fn trigger_orchestrator_inner(", "\n}\n");
+        let behind = trigger.rfind("cache.is_behind()").unwrap();
+        assert!(behind < trigger.find("dispatch_orchestrate_command(").unwrap());
+        assert!(behind < trigger.find("evaluate_state(").unwrap());
+        // A drive of the server's state can say what that was built from.
+        assert!(trigger.contains(r#""expected_head": cache.last_event_id"#));
+        assert!(trigger.contains(r#""event_count": cache.applied_count"#));
+        let dispatches = production.matches("let dispatch_id = crate::handlers::execute::");
+        let awaited = production.matches("cache.await_drive(dispatch_id)");
+        assert_eq!((dispatches.count(), awaited.count()), (2, 2));
+    }
+
+    #[test]
+    fn only_a_loop_the_engine_ended_calls_for_another_drive() {
+        let mut result = drive(&started());
+        assert!(!ends_a_loop(&result));
+        result.events_to_emit[0].event_type = "step.exit".to_string();
+        assert!(ends_a_loop(&result));
+        result.should_complete = true;
+        assert!(!ends_a_loop(&result));
+    }
+
+    /// The rebuild falls back to the whole log on exactly this condition.
+    #[test]
+    fn a_snapshot_that_misses_a_decision_is_reported() {
+        let mut log = started();
+        for (i, emit) in drive(&log).events_to_emit.iter().enumerate() {
+            let id = 10 + i as i64;
+            let row = engine_event_row(id, 7, 3, 9, emit);
+            let (result, meta) = (row.result.unwrap(), row.meta.unwrap());
+            log.push(event(
+                id,
+                &emit.event_type,
+                emit.node_name.as_deref(),
+                result,
+                meta,
+            ));
+        }
+        let snapshot = || WorkflowState::from_events(&log[..3]).unwrap();
+        let whole = fold_after_snapshot(snapshot(), 3, &log[3..]);
+        assert_eq!(whole.flow_fault(), None);
+        assert!(log.len() > 4, "more than one decision");
+        let gap = fold_after_snapshot(snapshot(), 3, &log[4..]);
+        assert!(gap.flow_fault().is_some());
+    }
+
+    /// The code between two markers, comment lines dropped.
+    fn code(src: &str, start: &str, end: &str) -> String {
+        let body = &src[src.find(start).expect("start marker")..];
+        body[..body.find(end).expect("end marker")]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// CI has no database: read the wiring from source.
+    #[test]
+    fn every_writer_uses_the_shared_row() {
+        let src = include_str!("events.rs");
+        let apply = code(src, "\nasync fn apply_orchestration_result(", "\n}\n");
+        assert_eq!(apply.matches("engine_event_row(").count(), 1);
+        let row = apply.find("engine_event_row(").unwrap();
+        assert!(row < apply.find("fused.push(ev)").unwrap());
+        assert!(row < apply.find("event_write::emit_event(").unwrap());
+
+        let write = include_str!("event_write.rs");
+        let emit = code(write, "\npub async fn emit_events(", "\n}\n");
+        assert_eq!(emit.matches("to_stream_json()").count(), 2);
+        let insert = code(write, "\nasync fn insert_rows(", "\n}\n");
+        assert!(insert.contains(".push_bind(&r.meta)"));
+    }
+
+    #[test]
+    fn clients_cannot_write_control_flow() {
+        let src = include_str!("events.rs");
+        let normalize = code(src, "async fn normalize_event_to_row(", "\n}\n");
+        assert!(normalize.contains("EngineMeta::strip_reserved(map);"));
+
+        let mut meta = json!({
+            "flow": {"v": 1}, "flow_visit": 3, "emitted_by": "orchestrator", "command_id": "c1"
+        });
+        EngineMeta::strip_reserved(meta.as_object_mut().unwrap());
+        assert_eq!(meta, json!({"command_id": "c1"}));
     }
 }

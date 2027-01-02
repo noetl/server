@@ -13,6 +13,7 @@ pub mod catalog_sources;
 pub mod cell_registry;
 pub mod certified_fold;
 pub mod credential;
+pub mod drive_fence;
 pub mod event;
 pub mod event_archive;
 pub mod execution;

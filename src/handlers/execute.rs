@@ -1810,7 +1810,10 @@ pub(crate) fn insert_template_strict(args: &mut serde_json::Value, on: bool) {
         return;
     }
     if let Some(map) = args.as_object_mut() {
-        map.insert("template_strict_types".to_string(), serde_json::Value::Bool(true));
+        map.insert(
+            "template_strict_types".to_string(),
+            serde_json::Value::Bool(true),
+        );
     }
 }
 
@@ -1825,6 +1828,9 @@ pub(crate) fn insert_template_strict(args: &mut serde_json::Value, on: bool) {
 /// exist in the playbook — `__orchestrate__` is infrastructure, not a workflow
 /// step, and its `command.*` events are ignored by `WorkflowState::apply_event`
 /// (the `ORCHESTRATE_META_STEP` guard) so it never pollutes the drive state.
+///
+/// Returns the dispatch id, the last part of the command id. The worker echoes
+/// the command id, so the result can be told from that of any other drive.
 pub(crate) async fn dispatch_orchestrate_command(
     state: &AppState,
     execution_id: i64,
@@ -1833,7 +1839,7 @@ pub(crate) async fn dispatch_orchestrate_command(
     input: serde_json::Value,
     playbook: &crate::playbook::types::Playbook,
     routing: &CommandRouting,
-) -> AppResult<()> {
+) -> AppResult<i64> {
     const STEP: &str = "__orchestrate__";
     let event_id = state.snowflake.generate()?;
     let command_id = format!("{execution_id}:{STEP}:{event_id}");
@@ -1914,7 +1920,7 @@ pub(crate) async fn dispatch_orchestrate_command(
     )
     .await?;
     crate::metrics::record_orchestrate_drive("dispatched");
-    Ok(())
+    Ok(event_id)
 }
 
 /// What [`dispatch_initial_plan`] dispatched.
@@ -2854,12 +2860,18 @@ mod tests {
         let mut off = base.clone();
         insert_template_strict(&mut off, false);
         assert_eq!(off, base, "off: the payload is unchanged");
-        assert!(off.get("template_strict_types").is_none(), "off: key absent");
+        assert!(
+            off.get("template_strict_types").is_none(),
+            "off: key absent"
+        );
 
         let mut on = base.clone();
         insert_template_strict(&mut on, true);
         assert_eq!(on["template_strict_types"], serde_json::json!(true));
-        assert_eq!(on.as_object().unwrap().len(), base.as_object().unwrap().len() + 1);
+        assert_eq!(
+            on.as_object().unwrap().len(),
+            base.as_object().unwrap().len() + 1
+        );
         assert_eq!(on["execution_id"], serde_json::json!(1), "other keys kept");
 
         // Not an object: left alone (no panic, nothing inserted).

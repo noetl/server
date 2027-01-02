@@ -18,6 +18,7 @@ use noetl_orchestrate_core::orchestrator::{
 };
 use noetl_orchestrate_core::playbook::Playbook;
 use noetl_orchestrate_core::state::WorkflowState;
+use noetl_orchestrate_core::EngineMeta;
 use serde_json::{json, Value};
 
 /// `start` is a cursor loop with the given `loop.spec.frame`; `after` follows
@@ -126,6 +127,19 @@ impl Execution {
 
     fn issue_all(&mut self, commands: &[Command]) -> Vec<String> {
         commands.iter().map(|c| self.issue(c)).collect()
+    }
+
+    /// Persist the events of a pass, as the server's `engine_event_row` does.
+    fn record(&mut self, pass: &OrchestrationResult) {
+        for e in &pass.events_to_emit {
+            let result = json!({"status": e.status, "context": e.context});
+            let meta = EngineMeta::stored(e.meta.as_ref());
+            self.push(
+                &e.event_type,
+                e.node_name.as_deref(),
+                json!({"result": result, "meta": meta}),
+            );
+        }
     }
 
     fn complete(&mut self, step: &str, command_id: &str) {
@@ -246,13 +260,19 @@ fn a_cursor_start_loop_runs_from_the_first_claim_to_the_next_step() {
     let pass = exec.drive();
     let exit = step_exit(&pass).expect("the drain emits step.exit");
     assert_eq!(exit.node_name.as_deref(), Some("start"));
-    assert_eq!(exit.context, Some(json!({"__cursor_drained": true})));
+    let drained = json!({"__cursor_drained": true, "frame": 1});
+    assert_eq!(exit.context, Some(drained), "the frame that found nothing");
+    assert!(pass.commands.is_empty(), "the exit is routed once recorded");
+    assert!(!pass.should_complete, "`after` has not run yet");
+    exec.record(&pass);
+
+    // The server drives again at once.
+    let pass = exec.drive();
     assert_eq!(command_steps(&pass), ["after"]);
     assert!(!pass.should_complete, "`after` has not run yet");
+    exec.record(&pass);
 
-    // Persist the drain, run `after`: the execution completes.
-    let exit_result = json!({"status": "COMPLETED", "context": exit.context});
-    exec.push("step.exit", Some("start"), json!({ "result": exit_result }));
+    // Run `after`: the execution completes.
     let after = exec.issue(&pass.commands[0]);
     exec.complete("after", &after);
     let pass = exec.drive();
@@ -273,7 +293,8 @@ fn an_empty_first_claim_drains_the_loop() {
     exec.complete_claim(&claim0, json!([]));
     let pass = exec.drive();
     assert!(step_exit(&pass).is_some());
-    assert_eq!(command_steps(&pass), ["after"]);
+    exec.record(&pass);
+    assert_eq!(command_steps(&exec.drive()), ["after"]);
 }
 
 /// Templated limits come from the `step.enter` on every later pass. The

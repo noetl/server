@@ -174,6 +174,73 @@ pub struct AppState {
     pub ehdb_event_publisher: Option<Arc<crate::event_bus::EhdbEventPublisher>>,
 }
 
+/// Which drive a worker's result answers. Both kinds are named by a snowflake
+/// id, so no two drives share one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveReply {
+    /// The `__orchestrate__` command with this dispatch id.
+    Command(i64),
+    /// The worker-local drive for the completion `trigger`, begun at this time
+    /// of the database's clock.
+    Local {
+        trigger: i64,
+        begun: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+impl DriveReply {
+    /// The id [`ExecOrchState::await_drive`] was called with.
+    pub fn id(&self) -> i64 {
+        match *self {
+            Self::Command(id) => id,
+            Self::Local { trigger, .. } => trigger,
+        }
+    }
+}
+
+impl ExecOrchState {
+    /// A drive goes out: the guard is up until it answers or takes too long.
+    /// Earlier ones may still answer. Which result may be written is not
+    /// decided here but by [`crate::services::drive_fence`].
+    pub fn await_drive(&mut self, id: i64) {
+        self.awaited = Some(id);
+        self.orchestrate_in_flight = true;
+        self.orchestrate_in_flight_since = Some(std::time::Instant::now());
+    }
+
+    /// The drive `id` is over. Lowers its guard, and only its own: a late
+    /// answer says nothing about the drive that is out now.
+    pub fn drive_over(&mut self, id: i64) -> bool {
+        let is_awaited = self.awaited == Some(id);
+        if is_awaited {
+            self.stop_waiting();
+        }
+        is_awaited
+    }
+
+    /// Lower the guard, whoever holds it. Returns whether a drive was out.
+    pub fn stop_waiting(&mut self) -> bool {
+        self.orchestrate_in_flight = false;
+        self.orchestrate_in_flight_since = None;
+        self.awaited.take().is_some()
+    }
+
+    /// Does the cached state lack something this server has written? The event
+    /// table follows the stream with a delay. A drive from such a state would
+    /// decide the same things again.
+    pub fn is_behind(&self) -> bool {
+        let state = self.state.as_ref();
+        state.is_some_and(|s| !s.progress().covers(&self.applied))
+    }
+}
+
+/// How far the event log of an execution goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogPosition {
+    pub max_event_id: i64,
+    pub event_count: i64,
+}
+
 /// Cached orchestrator state for one execution, advanced incrementally.
 #[derive(Default)]
 pub struct ExecOrchState {
@@ -247,6 +314,17 @@ pub struct ExecOrchState {
     /// that 8s wait into an immediate re-dispatch.  In-memory only, like the
     /// guard it shadows; a server restart re-derives the drive from the log.
     pub orchestrate_retrigger_pending: bool,
+    /// At least this much control flow and this many commands have been
+    /// written. Nothing is decided from a state that lacks some of it.
+    /// In-memory only, like the three fields below.
+    pub applied: crate::engine::state::Progress,
+    /// The drive this slot sent out last, until it answers.
+    pub awaited: Option<i64>,
+    /// Since when `state` has lacked a row its recorded control flow needs.
+    pub flow_fault_since: Option<std::time::Instant>,
+    /// The workers' drives fail where this server's evaluation does not: since
+    /// when, and on which log. Void as soon as the log goes on.
+    pub disagreement: Option<(LogPosition, std::time::Instant)>,
     // ⚠ `consecutive_reconcile_noops` USED to live here and was removed on
     // 2026-09-24. Storing the budget in this slot was the defect: there are six
     // `orch_cache.evict` sites and each reset it to zero, so it never reached
@@ -640,6 +718,8 @@ pub struct LocalDriveClaims {
     map: std::sync::Mutex<
         std::collections::HashMap<i64, (i64, LocalDrivePhase, std::time::Instant)>,
     >,
+    /// When each `Driving` entry was begun, by the database's clock.
+    begun: std::sync::Mutex<std::collections::HashMap<i64, chrono::DateTime<chrono::Utc>>>,
 }
 
 impl LocalDriveClaims {
@@ -691,7 +771,31 @@ impl LocalDriveClaims {
         }
     }
 
-    /// The phase of an entry, if any (tests + `apply` validation).
+    /// Keep the time a drive was begun for [`Self::take_begun`].
+    pub fn note_begun(&self, trigger_event_id: i64, at: chrono::DateTime<chrono::Utc>) {
+        let map = self.map.lock().unwrap();
+        let mut begun = self.begun.lock().unwrap();
+        if begun.len() >= Self::SWEEP_AT {
+            begun.retain(|t, _| matches!(map.get(t), Some((_, LocalDrivePhase::Driving, _))));
+        }
+        begun.insert(trigger_event_id, at);
+    }
+
+    /// `apply`: finish a `Driving` entry. Returns when it was begun, or `None`
+    /// if it is not driving (never began, swept, or applied already).
+    pub fn take_begun(&self, trigger_event_id: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+        let mut map = self.map.lock().unwrap();
+        let begun = self.begun.lock().unwrap().remove(&trigger_event_id);
+        let entry = map.get_mut(&trigger_event_id)?;
+        if entry.1 != LocalDrivePhase::Driving {
+            return None;
+        }
+        entry.1 = LocalDrivePhase::Done;
+        entry.2 = std::time::Instant::now();
+        begun
+    }
+
+    /// The phase of an entry, if any (tests + `abort` validation).
     pub fn phase(&self, trigger_event_id: i64) -> Option<LocalDrivePhase> {
         self.map.lock().unwrap().get(&trigger_event_id).map(|e| e.1)
     }

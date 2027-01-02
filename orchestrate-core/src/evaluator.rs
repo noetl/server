@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::playbook::{NextSpec, Step};
+use crate::playbook::{CanonicalNextTarget, NextSpec, Step};
 use crate::template::TemplateRenderer;
 
 /// Result of evaluating a condition.
@@ -41,6 +41,33 @@ pub struct EvaluationResult {
 }
 
 impl EvaluationResult {
+    /// The result for arc `index` of `step` as if it had matched, without
+    /// evaluating its `when`. Positions are those of the results returned by
+    /// [`ConditionEvaluator::evaluate_next`]. `None` if there is no such arc.
+    pub(crate) fn taken(step: &Step, index: usize) -> Option<Self> {
+        Some(match step.next.as_ref()? {
+            NextSpec::Single(name) if index == 0 => Self::matched(name, None),
+            NextSpec::Single(_) => return None,
+            NextSpec::List(names) => Self::matched(names.get(index)?, None),
+            NextSpec::Router(router) => {
+                let arc = router.arcs.get(index)?;
+                Self::matched_with_set(&arc.step, arc.set_vars.clone())
+            }
+            NextSpec::Targets(targets) => Self::matched_target(targets.get(index)?),
+        })
+    }
+
+    /// Matched result for a legacy target. `args` are a plain pass-through (no
+    /// rendering, no scope-stripping) for back-compat with fixtures that use
+    /// the Targets format; new playbooks use `NextArc.set_vars` (`set:`).
+    fn matched_target(target: &CanonicalNextTarget) -> Self {
+        let args = target
+            .args
+            .as_ref()
+            .map(|args| serde_json::to_value(args).unwrap_or(serde_json::Value::Null));
+        Self::matched(&target.step, args)
+    }
+
     /// Create a matched result (legacy Targets path, plain with_params).
     pub fn matched(next_step: &str, with_params: Option<serde_json::Value>) -> Self {
         Self {
@@ -126,6 +153,22 @@ impl NextMode {
     }
 }
 
+/// Does `step` take only the first of its arcs that matches? A router's own
+/// mode overrides the step's `next_mode`. A single name and a plain list have
+/// no mode: all of it is taken.
+pub(crate) fn is_exclusive(step: &Step) -> bool {
+    let of_step = step.spec.as_ref().and_then(|s| s.next_mode.as_ref());
+    let mode = match &step.next {
+        None | Some(NextSpec::Single(_) | NextSpec::List(_)) => return false,
+        Some(NextSpec::Router(router)) => {
+            let own = router.spec.as_ref().and_then(|s| s.mode.as_ref());
+            own.or(of_step)
+        }
+        Some(NextSpec::Targets(_)) => of_step,
+    };
+    mode.map(|m| NextMode::parse(m)).unwrap_or_default() == NextMode::Exclusive
+}
+
 /// Condition evaluator for workflow transitions (canonical format).
 pub struct ConditionEvaluator {
     renderer: TemplateRenderer,
@@ -183,13 +226,7 @@ impl ConditionEvaluator {
     ) -> CoreResult<Vec<EvaluationResult>> {
         let mut results = Vec::new();
 
-        // Determine next_mode
-        let next_mode = step
-            .spec
-            .as_ref()
-            .and_then(|s| s.next_mode.as_ref())
-            .map(|m| NextMode::parse(m))
-            .unwrap_or_default();
+        let exclusive = is_exclusive(step);
 
         match &step.next {
             Some(NextSpec::Single(next_step)) => {
@@ -204,14 +241,6 @@ impl ConditionEvaluator {
             }
             Some(NextSpec::Router(router)) => {
                 // Canonical v10 format: router with spec and arcs
-                // Determine mode from router spec (overrides step-level next_mode)
-                let router_mode = router
-                    .spec
-                    .as_ref()
-                    .and_then(|s| s.mode.as_ref())
-                    .map(|m| NextMode::parse(m))
-                    .unwrap_or(next_mode);
-
                 // #67 fix: emit `EvaluationResult { matched: false,
                 // next_step: Some(...) }` for arcs that don't fire
                 // (either because exclusive mode already picked an
@@ -251,7 +280,7 @@ impl ConditionEvaluator {
                         // remaining arcs surface as
                         // not_matched_with_target (the trip wire for
                         // step.skipped emission).
-                        if router_mode == NextMode::Exclusive {
+                        if exclusive {
                             exclusive_matched = true;
                         }
                     } else {
@@ -280,19 +309,12 @@ impl ConditionEvaluator {
                     };
 
                     if should_transition {
-                        let with_params = target.args.as_ref().map(|args| {
-                            serde_json::to_value(args).unwrap_or(serde_json::Value::Null)
-                        });
-                        // NOTE: legacy CanonicalNextTarget.args is retained as a plain
-                        // pass-through (no scope-stripping) for back-compat with any
-                        // existing fixtures that use the Targets format.  New playbooks
-                        // use NextArc.set_vars (YAML key: `set:`).
-                        results.push(EvaluationResult::matched(&target.step, with_params));
+                        results.push(EvaluationResult::matched_target(target));
 
                         // In exclusive mode, first match wins — but
                         // continue iterating to surface the unmatched
                         // siblings (see Router branch above).
-                        if next_mode == NextMode::Exclusive {
+                        if exclusive {
                             exclusive_matched = true;
                         }
                     } else {

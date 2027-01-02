@@ -43,8 +43,8 @@ fn every_drive_playbook_load_goes_through_the_gated_helper() {
     assert_eq!(
         src.matches("load_playbook_for_drive(state, catalog_id).await?")
             .count(),
-        3,
-        "dispatch, in-process trigger and worker apply"
+        4,
+        "dispatch, in-process trigger, worker apply and worker revalidation"
     );
     let helper = &src[src.find("async fn load_playbook_for_drive(").unwrap()..];
     assert!(helper.contains("if state.config.playbook_parse_cache {"));
