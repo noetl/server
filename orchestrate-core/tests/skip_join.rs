@@ -3343,6 +3343,52 @@ fn an_uncorrelated_worker_row_does_not_look_like_an_older_server() {
     assert!(refused.contains("older server"), "{refused}");
 }
 
+/// A custom event may bear any node name. If that is no step, no decision will
+/// ever follow it, so the first one must not wait.
+#[test]
+fn a_custom_event_does_not_block_the_first_decision() {
+    for noted_first in [true, false] {
+        let mut sim = Sim::new(&chain());
+        let note = |sim: &mut Sim| {
+            let said = json!({"text": "hello"});
+            sim.push("custom.note", Some("something"), said, Value::Null);
+        };
+        if noted_first {
+            note(&mut sim);
+        }
+        sim.settle("start", "command.completed");
+        if !noted_first {
+            note(&mut sim);
+        }
+        let state = sim.state();
+        assert_eq!(state.flow_fault(), None);
+        assert!(state.opening.early.is_empty());
+        assert!(!state.steps.contains_key("something"));
+        for cut in 0..=sim.events.len() {
+            let mut state = fold_from_snapshot(&sim.events, cut);
+            assert_eq!(commands_of(&sim, &mut state), ["a"], "{cut}");
+        }
+        // Nor anything after it.
+        sim.drive();
+        let sim = sim.finish(&[]);
+        assert_eq!(sim.count("run(z)"), 1);
+    }
+
+    // A worker's row about a step that the playbook does not have.
+    let mut sim = Sim::new(&chain());
+    sim.push("step.enter", Some("something"), json!({}), Value::Null);
+    sim.settle("start", "command.completed");
+    let pass = sim.evaluate(Some("command.completed")).unwrap();
+    assert_eq!(pass.commands[0].step_name, "a");
+    for event in &pass.events_to_emit {
+        sim.store(event);
+    }
+    sim.issue("a", json!(pass.commands[0].metadata));
+    sim.settle("a", "command.completed");
+    assert_eq!(sim.state().flow_fault(), None);
+    assert_eq!(commands_of(&sim, &mut sim.state()), ["z"]);
+}
+
 /// `start -> cur -> z`, and the claim of frame 0 is out.
 fn claiming() -> Sim {
     let wf = step("start", &to(&["cur"]))

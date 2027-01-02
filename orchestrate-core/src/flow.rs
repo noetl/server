@@ -180,8 +180,10 @@ pub struct Fact {
 /// held against the earliest moment at which the visit can have been complete,
 /// see [`Outcomes::complete_at`]: any report from then on may have been the one
 /// that the drive saw complete it.
+///
+/// Unknown fields are ignored: snapshots written by earlier builds also hold
+/// `last` and `resumed_by`, which the reports have made redundant.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Outcomes {
     /// Command (or the callback that ended it) -> the events that reported it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1225,5 +1227,28 @@ impl<'g> Plan<'g> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A snapshot as builds wrote it that still kept `last` and `resumed_by`.
+    #[test]
+    fn outcomes_of_an_earlier_snapshot_are_read() {
+        let reports = serde_json::json!({"c1": [4, 9], "cb": [7]});
+        let old = serde_json::json!({"reports": reports, "last": "c1", "resumed_by": "cb"});
+        let read: Outcomes = serde_json::from_value(old.clone()).unwrap();
+        assert!(read.has(9) && read.has(7));
+        let now = serde_json::json!({ "reports": reports });
+        assert_eq!(serde_json::to_value(&read).unwrap(), now);
+
+        // Inside the flow, and for a plain step: that one's key is empty.
+        let plain = serde_json::json!({"reports": {"": [3]}, "last": ""});
+        let flow = serde_json::json!({"outcomes": {"0": plain, "2": old}});
+        let flow: Flow = serde_json::from_value(flow).unwrap();
+        assert!(flow.outcomes[&0].has(3));
+        assert_eq!(flow.outcomes[&2], read);
     }
 }

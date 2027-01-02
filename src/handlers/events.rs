@@ -18,7 +18,7 @@ use noetl_orchestrate_core::EngineMeta;
 use crate::error::{AppError, AppResult};
 use crate::sanitize::sanitize_sensitive_data;
 use crate::services::drive_fence;
-use crate::state::{AppState, DriveReply};
+use crate::state::{AppState, DriveReply, LogPosition};
 
 /// Deserialize a snowflake-id field that may arrive on the wire as
 /// either a JSON string (the historical browser-facing shape) or a
@@ -4009,11 +4009,13 @@ fn is_worth_waiting(cache: &mut crate::state::ExecOrchState, drive_error: &str) 
 }
 
 /// A drive got through. An error if it has lacked something for too long, see
-/// `OrchestrationResult::waits_for`. Until then, what it decided holds.
+/// `OrchestrationResult::waits_for`. Until then, what it decided holds. What a
+/// worker evaluated may be outdated, see [`judge_overdue`].
 fn check_overdue(
     cache: &mut crate::state::ExecOrchState,
     result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
 ) -> Result<(), String> {
+    cache.disagreement = None;
     match &result.waits_for {
         None => cache.flow_fault_since = None,
         Some(missing) if !is_within_grace(cache) => return Err(missing.clone()),
@@ -5261,13 +5263,12 @@ impl DriveError {
             self.max_event_id? >= log.max_event_id && self.event_count? >= log.event_count;
         self.input.filter(|_| is_current)
     }
-}
 
-/// How far the event log of an execution goes.
-#[derive(Debug, Clone, Copy)]
-struct LogPosition {
-    max_event_id: i64,
-    event_count: i64,
+    /// Does it say that it had not seen all of this log?
+    fn is_behind(&self, log: LogPosition) -> bool {
+        self.max_event_id.is_some_and(|id| id < log.max_event_id)
+            || self.event_count.is_some_and(|n| n < log.event_count)
+    }
 }
 
 async fn log_position(pool: &crate::db::DbPool, execution_id: i64) -> AppResult<LogPosition> {
@@ -5284,12 +5285,26 @@ async fn log_position(pool: &crate::db::DbPool, execution_id: i64) -> AppResult<
 }
 
 /// The drive repeated here on the current log: what that holds, and the error
-/// if there still is one.
-type Revalidated = (crate::engine::state::Progress, Result<(), String>);
+/// if there still is one, else what it waits for.
+type Revalidated = (
+    crate::engine::state::Progress,
+    Result<Option<String>, String>,
+);
 
 /// The trigger to evaluate with again. This one looks at every step; without
 /// one, the next item of a loop would be left out, and an error in it.
 const REVALIDATE_AS: &str = "command.completed";
+
+/// Evaluate `ws`, the current state, without writing anything.
+fn evaluate_again(
+    orchestrator: &noetl_orchestrate_core::orchestrator::WorkflowOrchestrator,
+    ws: &mut crate::engine::state::WorkflowState,
+    playbook: &crate::playbook::types::Playbook,
+) -> Revalidated {
+    let evaluated = orchestrator.evaluate_state(ws, None, playbook, Some(REVALIDATE_AS));
+    let outcome = evaluated.map(|r| r.waits_for).map_err(|e| e.to_string());
+    (ws.progress(), outcome)
+}
 
 async fn evaluate_current_state(
     state: &AppState,
@@ -5316,14 +5331,10 @@ async fn evaluate_current_state(
         state.config.atomic_item_context,
         state.config.template_options,
     );
-    let evaluated = orchestrator.evaluate_state(&mut ws, None, &playbook, Some(REVALIDATE_AS));
-    Ok((
-        ws.progress(),
-        evaluated.map(|_| ()).map_err(|e| e.to_string()),
-    ))
+    Ok(evaluate_again(&orchestrator, &mut ws, &playbook))
 }
 
-/// What to do about a [`DriveError`].
+/// What to do about a [`DriveError`], or a drive that waited for too long.
 #[derive(Debug, PartialEq)]
 enum ErrorVerdict {
     /// It ends the execution, if the fence lets it. Computed from `input`.
@@ -5338,24 +5349,65 @@ enum ErrorVerdict {
 }
 
 /// An error that may have been evaluated from an outdated log was evaluated
-/// again. That decides, with one exception: if the drive that is out now keeps
-/// failing where this server does not, the two disagree for good, and the
-/// execution must not hang for ever.
+/// again, on a log that goes at least to `log`. That decides, with one
+/// exception: if one awaited drive after the other fails where this server does
+/// not, while the log stays the same, the two disagree for good, and the
+/// execution must not hang for ever. A reply that is behind the log is no sign
+/// of that, and how long a row was missing before does not count either.
 fn judge_drive_error(
     cache: &mut crate::state::ExecOrchState,
     is_awaited: bool,
-    reported: &str,
+    reported: &DriveError,
+    log: LogPosition,
     (input, revalidated): Revalidated,
 ) -> ErrorVerdict {
     match revalidated {
         Err(e) if is_worth_waiting(cache, &e) => ErrorVerdict::Waits(e),
         Err(error) => ErrorVerdict::Final { error, input },
-        Ok(()) if is_awaited && !is_within_grace(cache) => ErrorVerdict::Final {
-            error: reported.to_string(),
-            input,
-        },
-        Ok(()) => ErrorVerdict::Outdated,
+        Ok(waits_for) => {
+            if waits_for.is_none() {
+                cache.flow_fault_since = None;
+            }
+            let disagrees = is_awaited && !reported.is_behind(log);
+            if disagrees && !is_disagreement_within_grace(cache, log) {
+                let error = reported.error.clone();
+                return ErrorVerdict::Final { error, input };
+            }
+            ErrorVerdict::Outdated
+        }
     }
+}
+
+/// Is there still time for a worker and this server to agree about `log`? The
+/// first disagreement about it starts the clock.
+fn is_disagreement_within_grace(cache: &mut crate::state::ExecOrchState, log: LogPosition) -> bool {
+    let since = match cache.disagreement {
+        Some((about, since)) if about == log => since,
+        _ => std::time::Instant::now(),
+    };
+    cache.disagreement = Some((log, since));
+    since.elapsed() < FLOW_FAULT_GRACE
+}
+
+/// A worker's drive has waited for `missing` for too long, and was evaluated
+/// again. That ends the execution only if the current log still lacks the same.
+/// Something else that is missing gets its own time.
+fn judge_overdue(
+    cache: &mut crate::state::ExecOrchState,
+    missing: &str,
+    (input, revalidated): Revalidated,
+) -> ErrorVerdict {
+    let other = match revalidated {
+        Ok(None) => {
+            cache.flow_fault_since = None;
+            return ErrorVerdict::Outdated;
+        }
+        Ok(Some(still)) if still != missing => still,
+        Err(e) if noetl_orchestrate_core::state::may_pass(&e) => e,
+        Ok(Some(error)) | Err(error) => return ErrorVerdict::Final { error, input },
+    };
+    cache.flow_fault_since = Some(std::time::Instant::now());
+    ErrorVerdict::Waits(other)
 }
 
 /// Apply the `OrchestrationResult` a worker computed for the worker-driven drive
@@ -5480,7 +5532,7 @@ pub(crate) async fn apply_worker_orchestration(
     let current = decoded
         .as_ref()
         .filter(|r| !is_stale_drive(cache.applied.facts, r));
-    let overdue = current.and_then(|r| Some((check_overdue(&mut cache, r).err()?, r.input)));
+    let overdue = current.and_then(|r| check_overdue(&mut cache, r).err());
     if overdue.is_some() {
         decoded = None;
     }
@@ -5499,12 +5551,12 @@ pub(crate) async fn apply_worker_orchestration(
         // off-server drive must do the same so a malformed playbook fails loudly.
         let reported = match overdue {
             // No error of the drive: it got through, and the wait is over.
-            Some((missing, input)) => Some((missing, input, None)),
+            Some(missing) => Some((missing, None)),
             None => decode_orchestrate_error(find_output_b64(payload))
-                .map(|e| (e.error.clone(), e.input, Some(e))),
+                .map(|e| (e.error.clone(), Some(e))),
         };
-        if let Some((mut err_msg, mut input, drive_error)) = reported {
-            if is_worth_waiting(&mut cache, &err_msg) {
+        if let Some((mut err_msg, drive_error)) = reported {
+            if drive_error.is_some() && is_worth_waiting(&mut cache, &err_msg) {
                 crate::metrics::record_orchestrate_drive("drive_waits");
                 warn!(
                     execution_id,
@@ -5542,19 +5594,22 @@ pub(crate) async fn apply_worker_orchestration(
                 return Ok(0);
             }
             // Something may have arrived since the drive was dispatched that
-            // settles the error. Only one that holds for the current log is
-            // final.
-            if let Some(drive_error) = drive_error {
-                input = drive_error.input_if_current(log_position(pool, execution_id).await?);
-                if input.is_none() {
+            // settles the error, or that the drive waited for. Only what holds
+            // for the current log is final.
+            let log = log_position(pool, execution_id).await?;
+            let known = drive_error.as_ref().and_then(|e| e.input_if_current(log));
+            let input = match known {
+                Some(input) => input,
+                None => {
                     let current = evaluate_current_state(state, execution_id, catalog_id).await?;
-                    match judge_drive_error(&mut cache, is_awaited, &err_msg, current) {
-                        ErrorVerdict::Final {
-                            error,
-                            input: current,
-                        } => {
+                    let verdict = match &drive_error {
+                        Some(e) => judge_drive_error(&mut cache, is_awaited, e, log, current),
+                        None => judge_overdue(&mut cache, &err_msg, current),
+                    };
+                    match verdict {
+                        ErrorVerdict::Final { error, input } => {
                             err_msg = error;
-                            input = Some(current);
+                            input
                         }
                         ErrorVerdict::Waits(missing) => {
                             crate::metrics::record_orchestrate_drive("drive_waits");
@@ -5571,8 +5626,8 @@ pub(crate) async fn apply_worker_orchestration(
                             warn!(
                                 execution_id,
                                 error = %err_msg,
-                                "worker-driven: the current event log does not bear out the \
-                                 error of this drive; dropped, reconcile will re-drive"
+                                "worker-driven: the current event log does not bear out what \
+                                 this drive reported; dropped, reconcile will re-drive"
                             );
                             // What arrived meanwhile may have asked for a drive.
                             // If another one is out, it pays that debt.
@@ -5590,7 +5645,7 @@ pub(crate) async fn apply_worker_orchestration(
                         }
                     }
                 }
-            }
+            };
             let msg = drive_failed(&err_msg);
             warn!(
                 execution_id,
@@ -5603,7 +5658,7 @@ pub(crate) async fn apply_worker_orchestration(
             let claim = drive_fence::Claim {
                 id: state.snowflake.generate()?,
                 origin,
-                input,
+                input: Some(input),
                 first_seq: None,
             };
             let failure = write_failure(state, execution_id, catalog_id, trigger_event_id, &msg);
@@ -8625,9 +8680,10 @@ mod engine_event_meta_tests {
     //! both write modes, and nobody else may write them.
     use super::{
         check_overdue, decode_orchestrate_error, decode_orchestration_result, ends_a_loop,
-        engine_event_row, find_output_b64, fold_after_snapshot, has_effects, is_stale_drive,
-        is_worth_waiting, judge_drive_error, orchestrate_dispatch_id, resolve_found, stamped_range,
-        DriveError, ErrorVerdict, LogPosition, FLOW_FAULT_GRACE, REVALIDATE_AS,
+        engine_event_row, evaluate_again, find_output_b64, fold_after_snapshot, has_effects,
+        is_stale_drive, is_worth_waiting, judge_drive_error, judge_overdue,
+        orchestrate_dispatch_id, resolve_found, stamped_range, DriveError, ErrorVerdict,
+        LogPosition, Revalidated, FLOW_FAULT_GRACE,
     };
     use crate::services::drive_fence::{
         apply_once, Claim, MemoryLedgers, Origin, Outcome, Written,
@@ -9048,6 +9104,26 @@ workflow:
         Refused(Outcome<()>),
     }
 
+    fn position(log: &[Event]) -> LogPosition {
+        LogPosition {
+            max_event_id: log.iter().map(|e| e.event_id).max().unwrap(),
+            event_count: log.len() as i64,
+        }
+    }
+
+    /// What `evaluate_current_state` finds while `log` is the event table.
+    fn evaluated_now(playbook: &str, log: &[Event]) -> Revalidated {
+        let playbook = serde_yaml::from_str(playbook).unwrap();
+        let mut ws = WorkflowState::from_events(log).unwrap();
+        evaluate_again(&WorkflowOrchestrator::new(), &mut ws, &playbook)
+    }
+
+    /// A moment that is a whole grace period ago.
+    fn long_ago() -> std::time::Instant {
+        let now = std::time::Instant::now();
+        now.checked_sub(FLOW_FAULT_GRACE).unwrap()
+    }
+
     /// What `apply_worker_orchestration` does with an error, while `log` is
     /// what the event table holds.
     async fn answer_error(
@@ -9058,24 +9134,12 @@ workflow:
         reply: &DriveError,
         (playbook, log): (&str, &[Event]),
     ) -> Fate {
-        let position = LogPosition {
-            max_event_id: log.iter().map(|e| e.event_id).max().unwrap(),
-            event_count: log.len() as i64,
-        };
+        let position = position(log);
         let (error, input) = match reply.input_if_current(position) {
             Some(input) => (reply.error.clone(), input),
             None => {
-                let playbook = serde_yaml::from_str(playbook).unwrap();
-                let mut ws = WorkflowState::from_events(log).unwrap();
-                let evaluated = WorkflowOrchestrator::new().evaluate_state(
-                    &mut ws,
-                    None,
-                    &playbook,
-                    Some(REVALIDATE_AS),
-                );
-                let evaluated = evaluated.map(|_| ()).map_err(|e| e.to_string());
-                let current = (ws.progress(), evaluated);
-                match judge_drive_error(cache, is_awaited, &reply.error, current) {
+                let current = evaluated_now(playbook, log);
+                match judge_drive_error(cache, is_awaited, reply, position, current) {
                     ErrorVerdict::Final { error, input } => (error, input),
                     ErrorVerdict::Waits(_) => return Fate::Waits,
                     ErrorVerdict::Outdated => return Fate::Outdated,
@@ -9212,25 +9276,178 @@ workflow:
         assert_eq!(fate, Fate::Failed("evaluate: no such luck".to_string()));
     }
 
-    /// The plug-in keeps failing where this server does not. That ends, but not
-    /// because of an old reply.
+    /// The plug-in keeps failing where this server does not. That ends, but only
+    /// after a grace period of its own, on one and the same log, and not because
+    /// of an old reply.
     #[test]
     fn a_lasting_disagreement_about_an_error_ends_the_execution() {
         let input = crate::engine::state::Progress::default();
-        let mut cache = ExecOrchState::default();
-        let judge = |cache: &mut ExecOrchState, is_awaited| {
-            judge_drive_error(cache, is_awaited, "e", (input, Ok(())))
+        let log = position(&started());
+        // The plug-in of an older release does not say what it has seen.
+        let unknown = DriveError {
+            error: "e".to_string(),
+            input: None,
+            max_event_id: None,
+            event_count: None,
         };
-        assert_eq!(judge(&mut cache, false), ErrorVerdict::Outdated);
-        assert!(cache.flow_fault_since.is_none(), "an old reply counts not");
-        assert_eq!(judge(&mut cache, true), ErrorVerdict::Outdated);
-        cache.flow_fault_since = std::time::Instant::now().checked_sub(FLOW_FAULT_GRACE);
-        assert_eq!(judge(&mut cache, false), ErrorVerdict::Outdated);
+        let behind = DriveError {
+            event_count: Some(log.event_count - 1),
+            ..unknown.clone()
+        };
+        let mut cache = ExecOrchState::default();
+        let judge = |cache: &mut ExecOrchState, is_awaited, reply, log| {
+            judge_drive_error(cache, is_awaited, reply, log, (input, Ok(None)))
+        };
+        for (is_awaited, reply) in [(false, &unknown), (true, &behind)] {
+            let verdict = judge(&mut cache, is_awaited, reply, log);
+            assert_eq!(verdict, ErrorVerdict::Outdated);
+            assert!(cache.disagreement.is_none(), "an old reply counts not");
+        }
+
+        // The other clock is not this one's.
+        cache.flow_fault_since = Some(long_ago());
+        let verdict = judge(&mut cache, true, &unknown, log);
+        assert_eq!(verdict, ErrorVerdict::Outdated);
+        assert!(cache.flow_fault_since.is_none(), "nothing is missing");
+        assert!(cache.disagreement.is_some());
+
+        // The log went on: a new disagreement, if any.
+        cache.disagreement = Some((log, long_ago()));
+        let longer = LogPosition {
+            event_count: log.event_count + 1,
+            ..log
+        };
+        let verdict = judge(&mut cache, true, &unknown, longer);
+        assert_eq!(verdict, ErrorVerdict::Outdated);
+
+        cache.disagreement = Some((log, long_ago()));
+        for (is_awaited, reply) in [(false, &unknown), (true, &behind)] {
+            let verdict = judge(&mut cache, is_awaited, reply, log);
+            assert_eq!(verdict, ErrorVerdict::Outdated);
+        }
         let error = "e".to_string();
         assert_eq!(
-            judge(&mut cache, true),
+            judge(&mut cache, true, &unknown, log),
             ErrorVerdict::Final { error, input }
         );
+
+        // A drive that got through settles it.
+        assert_eq!(check_overdue(&mut cache, &drive(&started())), Ok(()));
+        assert!(cache.disagreement.is_none());
+    }
+
+    /// The execution lacked a row for a whole grace period. The row landed, and
+    /// then the error of a drive from before that arrives.
+    #[tokio::test]
+    async fn an_earlier_gap_does_not_make_an_outdated_error_final() {
+        let log = started();
+        let mut gap = log.clone();
+        gap.remove(1); // the issue
+        let (_, lacking) = evaluated_now(PLAYBOOK, &gap);
+        let mut behind = envelope(&gap);
+        behind["error"] = json!(lacking.unwrap_err());
+        let bare = json!({"error": behind["error"]});
+        for wire in [behind, bare] {
+            let ledgers = MemoryLedgers::default();
+            let mut cache = ExecOrchState::default();
+            send(&mut cache, &ledgers, 100);
+            cache.flow_fault_since = Some(long_ago());
+            let reply = reported(&wire);
+            assert!(!is_worth_waiting(&mut cache, &reply.error), "{wire}");
+            let is_awaited = cache.drive_over(100);
+            assert!(is_awaited);
+            let origin = Origin::Command(100);
+            let current = (PLAYBOOK, &log[..]);
+            let fate =
+                answer_error(&mut cache, &ledgers, origin, is_awaited, &reply, current).await;
+            assert_eq!(fate, Fate::Outdated, "{wire}");
+            assert!(cache.flow_fault_since.is_none(), "{wire}");
+
+            send(&mut cache, &ledgers, 200);
+            assert_eq!(answer(&mut cache, &ledgers, 200, &drive(&log)).await, 1);
+        }
+    }
+
+    const CURSOR: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    loop:
+      iterator: n
+      cursor: { kind: postgres, auth: x, claim: "select 1" }
+      spec: { mode: cursor }
+    tool: { kind: noop }
+"#;
+
+    /// A worker saw that the claim had completed, but not yet what it found. Its
+    /// reply comes after the grace period, and after the claim's `call.done`.
+    #[test]
+    fn a_late_reply_that_waits_for_a_claim_does_not_fail_the_execution() {
+        let claim = json!({"command_id": "c1", "cursor": {"phase": "claim", "frame": 0}});
+        let enter = json!({"context": {"__cursor_loop": true}});
+        let unreported = vec![
+            event(1, "playbook_started", None, json!({}), json!({})),
+            event(2, "step.enter", Some("start"), enter, json!({})),
+            event(3, "command.issued", Some("start"), json!({}), claim.clone()),
+            event(
+                5,
+                "command.completed",
+                Some("start"),
+                json!({}),
+                claim.clone(),
+            ),
+        ];
+        let playbook = serde_yaml::from_str(CURSOR).unwrap();
+        let waiting = WorkflowOrchestrator::new()
+            .evaluate(&unreported, &playbook, Some("command.completed"))
+            .unwrap();
+        let waiting = through_the_worker(&waiting);
+        let overdue = || {
+            let mut cache = ExecOrchState::default();
+            assert_eq!(check_overdue(&mut cache, &waiting), Ok(()));
+            cache.flow_fault_since = Some(long_ago());
+            // Nothing else tells that it is outdated.
+            assert!(!is_stale_drive(cache.applied.facts, &waiting));
+            let missing = check_overdue(&mut cache, &waiting).unwrap_err();
+            (cache, missing)
+        };
+
+        for rows in [json!([]), json!([{"id": 1}])] {
+            let found = json!({"context": {"data": {"rows": rows}}});
+            let mut log = unreported.clone();
+            let report = event(4, "call.done", Some("start"), found, claim.clone());
+            log.insert(3, report);
+            let (mut cache, missing) = overdue();
+            let now = evaluated_now(CURSOR, &log);
+            let verdict = judge_overdue(&mut cache, &missing, now);
+            assert_eq!(verdict, ErrorVerdict::Outdated, "{rows}");
+            assert!(cache.flow_fault_since.is_none());
+            // And the next drive goes on.
+            let next = WorkflowOrchestrator::new()
+                .evaluate(&log, &playbook, Some("command.completed"))
+                .unwrap();
+            assert!(has_effects(&next), "{rows}");
+            assert_eq!(check_overdue(&mut cache, &next), Ok(()));
+        }
+
+        // The report is there, but the rows are stored and cannot be read yet.
+        let stored = json!({"reference": {"ref": "noetl://rows"}});
+        let mut log = unreported.clone();
+        log.insert(3, event(4, "call.done", Some("start"), stored, claim));
+        let (mut cache, missing) = overdue();
+        let verdict = judge_overdue(&mut cache, &missing, evaluated_now(CURSOR, &log));
+        assert!(matches!(verdict, ErrorVerdict::Waits(_)), "{verdict:?}");
+        assert!(cache.flow_fault_since.unwrap().elapsed() < FLOW_FAULT_GRACE);
+
+        // It never came: that ends the execution.
+        let (mut cache, missing) = overdue();
+        let now = evaluated_now(CURSOR, &unreported);
+        let input = now.0;
+        let verdict = judge_overdue(&mut cache, &missing, now);
+        let error = missing;
+        assert_eq!(verdict, ErrorVerdict::Final { error, input });
     }
 
     /// What a stored claim turns out to hold.
@@ -9397,9 +9614,12 @@ workflow:
         // An error is compared with the log, and evaluated again, before it is
         // written.
         let steps = [
-            "drive_error.input_if_current(log_position(pool, execution_id).await?)",
+            "check_overdue(&mut cache, r)",
+            "log_position(pool, execution_id).await?",
+            "e.input_if_current(log)",
             "evaluate_current_state(state, execution_id, catalog_id).await?",
-            "judge_drive_error(&mut cache, is_awaited, &err_msg, current)",
+            "judge_drive_error(&mut cache, is_awaited, e, log, current)",
+            "judge_overdue(&mut cache, &err_msg, current)",
             "write_failure(",
         ]
         .map(|step| apply.find(step).expect(step));

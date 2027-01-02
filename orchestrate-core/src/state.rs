@@ -892,9 +892,11 @@ impl Opening {
         early.any(|e| e.node_name.as_deref() == Some(step))
     }
 
-    /// What is missing, if anything is early.
-    pub(crate) fn gap(&self) -> Option<String> {
-        self.early.first().map(missing_cause)
+    /// What is missing, if anything is early. No decision ever follows a row
+    /// whose node name is none of the playbook's steps.
+    pub(crate) fn gap(&self, is_step: impl Fn(&str) -> bool) -> Option<String> {
+        let of_step = |e: &&Event| e.node_name.as_deref().is_some_and(&is_step);
+        self.early.iter().find(of_step).map(missing_cause)
     }
 
     /// The flow that begins after it.
@@ -1162,6 +1164,13 @@ fn ends_playbook(event: &Event) -> bool {
 fn is_execution_level(event: &Event) -> bool {
     let scope = event.event_type.split(['.', '_']).next();
     matches!(scope, Some("playbook" | "execution" | "workflow"))
+}
+
+/// Can this row begin or advance a step? Any other, like a custom event, may
+/// bear a node name that no step has, and no decision ever follows it.
+fn is_about_a_step(event: &Event) -> bool {
+    let scope = event.event_type.split(['.', '_']).next();
+    matches!(scope, Some("step" | "command" | "call" | "action" | "task"))
 }
 
 /// Is this the `step.enter` of a loop, as the server writes it? A worker's own
@@ -1451,7 +1460,7 @@ impl WorkflowState {
         !["start", Self::ORCHESTRATE_META_STEP].contains(&name)
             && !EngineMeta::is_engine(meta)
             && event.event_type != "command.issued"
-            && !is_execution_level(event)
+            && is_about_a_step(event)
             && self.steps.get(name).is_none_or(|s| s.visit.is_none())
     }
 
@@ -1559,7 +1568,9 @@ impl WorkflowState {
                     if cid.is_some() {
                         return Ok(Gate::Hold);
                     }
-                    self.opening.early.push(event.clone());
+                    if is_about_a_step(event) {
+                        self.opening.early.push(event.clone());
+                    }
                 }
             }
             if name == Some("start") {

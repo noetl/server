@@ -827,7 +827,7 @@ impl WorkflowOrchestrator {
                 unrecorded.join(", ")
             )));
         }
-        if let Some(gap) = state.opening.gap() {
+        if let Some(gap) = state.opening.gap(|name| steps.contains_key(name)) {
             return Err(invalid_flow(gap));
         }
         let graph = Graph::new(workflow);

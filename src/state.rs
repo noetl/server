@@ -234,6 +234,13 @@ impl ExecOrchState {
     }
 }
 
+/// How far the event log of an execution goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogPosition {
+    pub max_event_id: i64,
+    pub event_count: i64,
+}
+
 /// Cached orchestrator state for one execution, advanced incrementally.
 #[derive(Default)]
 pub struct ExecOrchState {
@@ -309,12 +316,15 @@ pub struct ExecOrchState {
     pub orchestrate_retrigger_pending: bool,
     /// At least this much control flow and this many commands have been
     /// written. Nothing is decided from a state that lacks some of it.
-    /// In-memory only, like the two fields below.
+    /// In-memory only, like the three fields below.
     pub applied: crate::engine::state::Progress,
     /// The drive this slot sent out last, until it answers.
     pub awaited: Option<i64>,
     /// Since when `state` has lacked a row its recorded control flow needs.
     pub flow_fault_since: Option<std::time::Instant>,
+    /// The workers' drives fail where this server's evaluation does not: since
+    /// when, and on which log. Void as soon as the log goes on.
+    pub disagreement: Option<(LogPosition, std::time::Instant)>,
     // ⚠ `consecutive_reconcile_noops` USED to live here and was removed on
     // 2026-09-24. Storing the budget in this slot was the defect: there are six
     // `orch_cache.evict` sites and each reset it to zero, so it never reached
