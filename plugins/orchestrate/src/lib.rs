@@ -4,7 +4,7 @@
 //! plug-in ABI. Input bytes are a JSON [`OrchestrateInput`] (the bounded event
 //! slice + the playbook + the trigger event type); output bytes are the JSON
 //! [`OrchestrationResult`](noetl_orchestrate_core::orchestrator::OrchestrationResult)
-//! (or a JSON error envelope `{"error": "..."}`).
+//! (or a JSON error envelope, [`OrchestrateError`]).
 //!
 //! The whole drive core — the condition evaluator and the minijinja template
 //! engine included — is wasm-resident (noetl/ai-meta#109), so this plug-in
@@ -21,7 +21,7 @@
 use noetl_orchestrate_core::event::Event;
 use noetl_orchestrate_core::orchestrator::{OrchestrationResult, WorkflowOrchestrator};
 use noetl_orchestrate_core::playbook::Playbook;
-use noetl_orchestrate_core::state::WorkflowState;
+use noetl_orchestrate_core::state::{Progress, WorkflowState};
 use noetl_orchestrate_core::template::TemplateOptions;
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,14 @@ pub struct OrchestrateStateInput {
     /// (false); serialized only when `true`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub template_strict_types: bool,
+    /// The highest event id folded into `state`. A state does not say so
+    /// itself; it is only handed back in an [`OrchestrateError`]. `None` from
+    /// an older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<i64>,
+    /// How many events are folded into `state`; see `expected_head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_count: Option<u64>,
 }
 
 /// The drive for one input: atomic-item-context and template options as the
@@ -98,26 +106,90 @@ fn orchestrator_for(
 
 /// The error envelope returned when evaluation fails, so the scheduler can tell
 /// a real `OrchestrationResult` from a drive error without a side channel.
+///
+/// It also says what the drive was evaluated from, so that the host can tell an
+/// error that still holds from one that later events have settled. A part is
+/// absent only if the input does not reveal it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OrchestrateError {
     pub error: String,
+    #[serde(flatten)]
+    pub evaluated: Evaluated,
+}
+
+/// What a drive was evaluated from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evaluated {
+    /// What the engine had written, as in `OrchestrationResult::input`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Progress>,
+    /// The highest event id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_event_id: Option<i64>,
+    /// The number of events. An event with a lower id can arrive late, which
+    /// the highest id does not show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_count: Option<u64>,
+}
+
+impl Evaluated {
+    fn from_log(events: &[Event]) -> Self {
+        Self {
+            input: WorkflowState::from_events(events).map(|state| state.progress()),
+            max_event_id: events.iter().map(|e| e.event_id).max(),
+            event_count: Some(events.len() as u64),
+        }
+    }
+
+    fn from_state(state: &WorkflowState, head: Option<i64>, count: Option<u64>) -> Self {
+        Self {
+            input: Some(state.progress()),
+            max_event_id: head,
+            event_count: count,
+        }
+    }
+}
+
+/// The part of an [`OrchestrateInput`] that [`Evaluated`] needs, for input that
+/// does not decode as a whole.
+#[derive(Deserialize)]
+struct LogOnly {
+    events: Vec<Event>,
+}
+
+/// The same for an [`OrchestrateStateInput`].
+#[derive(Deserialize)]
+struct StateOnly {
+    state: WorkflowState,
+    #[serde(default)]
+    expected_head: Option<i64>,
+    #[serde(default)]
+    event_count: Option<u64>,
+}
+
+fn error_envelope(error: String, evaluated: Evaluated) -> Vec<u8> {
+    serde_json::to_vec(&OrchestrateError { error, evaluated })
+        .unwrap_or_else(|_| br#"{"error":"failed to serialize orchestrate error"}"#.to_vec())
 }
 
 /// The pure round-trip: decode input bytes → run the drive → encode output
 /// bytes. Native-testable (the in-process half of the shadow-diff); the wasm
 /// `run` export is a thin linear-memory wrapper over this.
 pub fn orchestrate(input: &[u8]) -> Vec<u8> {
-    match orchestrate_inner(input) {
-        Ok(bytes) => bytes,
-        Err(msg) => serde_json::to_vec(&OrchestrateError { error: msg }).unwrap_or_else(|_| {
-            br#"{"error":"failed to serialize orchestrate error"}"#.to_vec()
-        }),
-    }
+    let parsed: OrchestrateInput = match serde_json::from_slice(input) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            let evaluated = serde_json::from_slice::<LogOnly>(input)
+                .map(|log| Evaluated::from_log(&log.events))
+                .unwrap_or_default();
+            return error_envelope(format!("decode OrchestrateInput: {e}"), evaluated);
+        }
+    };
+    orchestrate_inner(input, &parsed)
+        .unwrap_or_else(|e| error_envelope(e, Evaluated::from_log(&parsed.events)))
 }
 
-fn orchestrate_inner(input: &[u8]) -> Result<Vec<u8>, String> {
-    let parsed: OrchestrateInput =
-        serde_json::from_slice(input).map_err(|e| format!("decode OrchestrateInput: {e}"))?;
+fn orchestrate_inner(input: &[u8], parsed: &OrchestrateInput) -> Result<Vec<u8>, String> {
     reject_duplicate_keys(input, "OrchestrateInput")?;
     let orchestrator = orchestrator_for(parsed.atomic_item_context, parsed.template_strict_types);
     let result: OrchestrationResult = orchestrator
@@ -134,17 +206,23 @@ fn orchestrate_inner(input: &[u8]) -> Result<Vec<u8>, String> {
 /// `evaluate_state` on its (owned) state → encode the `OrchestrationResult`.
 /// The in-server shadow's wasm entry point.
 pub fn orchestrate_state(input: &[u8]) -> Vec<u8> {
-    match orchestrate_state_inner(input) {
-        Ok(bytes) => bytes,
-        Err(msg) => serde_json::to_vec(&OrchestrateError { error: msg }).unwrap_or_else(|_| {
-            br#"{"error":"failed to serialize orchestrate error"}"#.to_vec()
-        }),
-    }
+    let mut parsed: OrchestrateStateInput = match serde_json::from_slice(input) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            let evaluated = serde_json::from_slice::<StateOnly>(input)
+                .map(|s| Evaluated::from_state(&s.state, s.expected_head, s.event_count))
+                .unwrap_or_default();
+            return error_envelope(format!("decode OrchestrateStateInput: {e}"), evaluated);
+        }
+    };
+    let evaluated = Evaluated::from_state(&parsed.state, parsed.expected_head, parsed.event_count);
+    orchestrate_state_inner(input, &mut parsed).unwrap_or_else(|e| error_envelope(e, evaluated))
 }
 
-fn orchestrate_state_inner(input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut parsed: OrchestrateStateInput =
-        serde_json::from_slice(input).map_err(|e| format!("decode OrchestrateStateInput: {e}"))?;
+fn orchestrate_state_inner(
+    input: &[u8],
+    parsed: &mut OrchestrateStateInput,
+) -> Result<Vec<u8>, String> {
     reject_duplicate_keys(input, "OrchestrateStateInput")?;
     let orchestrator = orchestrator_for(parsed.atomic_item_context, parsed.template_strict_types);
     let result: OrchestrationResult = orchestrator
@@ -383,6 +461,8 @@ workflow:
             trigger_event_type: trigger.clone(),
             atomic_item_context: false,
             template_strict_types: false,
+            expected_head: None,
+            event_count: None,
         })
         .unwrap();
         let log = serde_json::to_vec(&OrchestrateInput {
@@ -449,6 +529,8 @@ workflow:
             trigger_event_type: None,
             atomic_item_context: false,
             template_strict_types: false,
+            expected_head: None,
+            event_count: None,
         };
         let out = orchestrate_state(&serde_json::to_vec(&input).unwrap());
         let plugin: OrchestrationResult =
@@ -510,6 +592,8 @@ workflow:
                 trigger_event_type: None,
                 atomic_item_context: false,
                 template_strict_types: strict,
+                expected_head: None,
+                event_count: None,
             };
             let out = orchestrate_state(&serde_json::to_vec(&input).unwrap());
             let plugin: OrchestrationResult =
@@ -535,6 +619,8 @@ workflow:
             trigger_event_type: None,
             atomic_item_context: false,
             template_strict_types: true,
+            expected_head: None,
+            event_count: None,
         })
         .unwrap();
         old.as_object_mut().unwrap().remove("template_strict_types");
@@ -580,6 +666,91 @@ workflow:
         let out2 = orchestrate_state(b"not json");
         let err2: OrchestrateError = serde_json::from_slice(&out2).expect("error envelope");
         assert!(err2.error.contains("decode OrchestrateStateInput"), "{}", err2.error);
+    }
+
+    /// Every error says what it was evaluated from, at both entry points and at
+    /// each stage that can fail.
+    #[test]
+    fn error_envelopes_carry_the_input_progress() {
+        let event = |id: i64, event_type: &str, command: Option<&str>| {
+            serde_json::json!({
+                "event_id": id, "execution_id": 1, "catalog_id": 2,
+                "event_type": event_type, "node_name": command.map(|_| "start"),
+                "status": "", "context": null, "result": null,
+                "meta": command.map(|c| serde_json::json!({ "command_id": c })),
+                "timestamp": "1970-01-01T00:00:00Z",
+                "parent_execution_id": null, "attempt": null,
+            })
+        };
+        // The last row to arrive has not the highest id.
+        let events = serde_json::json!([
+            event(1, "playbook_started", None),
+            event(2, "command.issued", Some("c1")),
+            event(40, "command.completed", Some("c1")),
+            event(30, "call.done", Some("c1")),
+        ]);
+        let folded: Vec<Event> = serde_json::from_value(events.clone()).unwrap();
+        let state = WorkflowState::from_events(&folded).unwrap();
+        let want = Evaluated {
+            input: Some(Progress {
+                facts: 0,
+                commands: 1,
+            }),
+            max_event_id: Some(40),
+            event_count: Some(4),
+        };
+
+        let playbook = |next: &str| {
+            format!(
+                r#"{{"apiVersion":"noetl.io/v2","kind":"Playbook","metadata":{{"name":"t"}},"workflow":[{{"step":"start","tool":{{"kind":"noop"}},"next":{next}}},{{"step":"bad","tool":{{"kind":"python","code":"{{{{ ctx.* }}}}"}}}}]}}"#
+            )
+        };
+        let cases = [
+            ("evaluate", playbook(r#"{"arcs":[{"step":"bad"}]}"#)),
+            ("decode", playbook(r#"{"arcs":[],"arcs":[]}"#)),
+            (
+                "decode",
+                playbook(r#"{"arcs":[{"step":"end","set":{"x":1,"x":2}}]}"#),
+            ),
+            ("decode", r#"{"not":"a playbook"}"#.to_string()),
+        ];
+        let state = serde_json::to_string(&state).unwrap();
+        for (stage, playbook) in cases {
+            let trigger = r#""trigger_event_type":"command.completed""#;
+            let log = format!(r#"{{"events":{events},{trigger},"playbook":{playbook}}}"#);
+            let built = format!(
+                r#"{{"state":{state},"expected_head":40,"event_count":4,{trigger},"playbook":{playbook}}}"#
+            );
+            for out in [
+                orchestrate(log.as_bytes()),
+                orchestrate_state(built.as_bytes()),
+            ] {
+                let envelope: OrchestrateError = serde_json::from_slice(&out).expect("an error");
+                assert!(envelope.error.starts_with(stage), "{}", envelope.error);
+                assert_eq!(envelope.evaluated, want, "{playbook}");
+                // The names the server reads.
+                let wire: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(
+                    wire["input"],
+                    serde_json::json!({"facts": 0, "commands": 1})
+                );
+                assert_eq!(wire["max_event_id"], 40);
+                assert_eq!(wire["event_count"], 4);
+            }
+
+            // An older host does not say which events the state holds.
+            let old = built.replace(r#""expected_head":40,"event_count":4,"#, "");
+            let out = orchestrate_state(old.as_bytes());
+            let envelope: OrchestrateError = serde_json::from_slice(&out).expect("an error");
+            assert_eq!(envelope.evaluated.input, want.input);
+            assert_eq!(envelope.evaluated.max_event_id, None);
+            assert_eq!(envelope.evaluated.event_count, None);
+        }
+        // Nothing to go by, and the envelope of an older plug-in.
+        for out in [orchestrate(b"not json"), br#"{"error":"x"}"#.to_vec()] {
+            let envelope: OrchestrateError = serde_json::from_slice(&out).expect("an error");
+            assert_eq!(envelope.evaluated, Evaluated::default());
+        }
     }
 
     /// An `OrchestrateInput` (no events) around a playbook whose start step

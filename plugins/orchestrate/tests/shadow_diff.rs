@@ -316,6 +316,8 @@ fn strict_types_state_input(strict: Option<bool>) -> serde_json::Value {
         trigger_event_type: None,
         atomic_item_context: false,
         template_strict_types: false,
+        expected_head: None,
+        event_count: None,
     };
     with_strict(serde_json::to_value(input).unwrap(), strict)
 }

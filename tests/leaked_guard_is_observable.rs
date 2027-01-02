@@ -12,6 +12,7 @@
 
 const EVENTS_RS: &str = include_str!("../src/handlers/events.rs");
 const STATE_RS: &str = include_str!("../src/state.rs");
+const ADVANCE_RS: &str = include_str!("../src/handlers/advance.rs");
 
 /// Source with comments stripped — this crate documents the hazard in prose, and
 /// a matcher that reads prose as code reports the warning as the defect.
@@ -20,8 +21,9 @@ const STATE_RS: &str = include_str!("../src/state.rs");
 /// ⚠ Not cosmetic, and not as simple as truncating at the first `#[cfg(test)]`:
 /// `events.rs` INTERLEAVES test modules with production code (the first is at
 /// line ~2073, while the guard's set sites are at ~3155 and ~3742). Truncating
-/// would hide the very code being checked. So each test module is removed by
-/// brace matching.
+/// would hide the very code being checked. So each test module is removed up to
+/// its closing brace: the first one in column 0, as rustfmt leaves it. Counting
+/// braces would end too early, at a `"\n}\n"` in a string of a test.
 ///
 /// The counts here are of set/clear sites, and test fixtures legitimately assign
 /// `orchestrate_in_flight_since` to build scenarios — scanning them makes the
@@ -33,24 +35,17 @@ fn production_code(src: &str) -> String {
     let mut rest = code.as_str();
     while let Some(i) = rest.find("#[cfg(test)]") {
         out.push_str(&rest[..i]);
-        // Skip to the module's opening brace, then match to its close.
         let after = &rest[i..];
-        let Some(open) = after.find('{') else { break };
-        let mut depth = 0usize;
-        let mut end = None;
-        for (off, ch) in after[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + off + 1);
-                        break;
-                    }
-                }
-                _ => {}
+        // An item without a body ends with its semicolon.
+        let end = match after.find(['{', ';']) {
+            Some(at) if after[at..].starts_with(';') => Some(at + 1),
+            Some(_) if out.is_empty() || out.ends_with('\n') => {
+                after.find("\n}").map(|at| at + "\n}".len())
             }
-        }
+            // Inside of an `impl`, say.
+            Some(_) => Some(fn_at(after, 0).len()),
+            None => None,
+        };
         match end {
             Some(e) => rest = &after[e..],
             None => break,
@@ -70,30 +65,167 @@ fn code_only(src: &str) -> String {
         .join("\n")
 }
 
-/// ⭐ Every site that sets the guard must stamp the clock, and the site that
+/// The production code of every source file of the server, by path.
+fn all_production_code() -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("source directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let src = std::fs::read_to_string(&path).expect("source file");
+                files.push((path.display().to_string(), production_code(&src)));
+            }
+        }
+    }
+    files
+}
+
+/// The text from the `fn` that encloses `at` to the end of its body.
+fn enclosing_fn(code: &str, at: usize) -> &str {
+    let start = code[..at].rfind("fn ").expect("an enclosing function");
+    fn_at(code, start)
+}
+
+/// The function whose signature contains `signature`.
+fn fn_named<'a>(code: &'a str, signature: &str) -> &'a str {
+    fn_at(code, code.find(signature).expect(signature))
+}
+
+fn fn_at(code: &str, start: usize) -> &str {
+    let body = &code[start..];
+    let open = body.find('{').expect("a body");
+    let mut depth = 0usize;
+    for (i, ch) in body[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return &body[..open + i + 1];
+        }
+    }
+    body
+}
+
+/// How many sites raise and lower the guard, and what is wrong with them: one
+/// that leaves the clock as it was, or that the check cannot judge.
+fn guard_sites(code: &str) -> (usize, usize, Vec<String>) {
+    let (mut sets, mut clears, mut wrong) = (0, 0, Vec::new());
+    for (at, found) in code.match_indices("orchestrate_in_flight = ") {
+        let value = &code[at + found.len()..];
+        let clock = if value.starts_with("true;") {
+            sets += 1;
+            "orchestrate_in_flight_since = Some(std::time::Instant::now());"
+        } else if value.starts_with("false;") {
+            clears += 1;
+            "orchestrate_in_flight_since = None;"
+        } else {
+            wrong.push(format!(
+                "neither raised nor lowered: {}",
+                enclosing_fn(code, at)
+            ));
+            continue;
+        };
+        // Right after the flag, so that nothing can return in between.
+        let next = value.split_once(';').map_or("", |(_, rest)| rest);
+        let next = next.trim_start().split_inclusive(';').next().unwrap_or("");
+        if !next.ends_with(clock) || next.contains(['{', '}']) {
+            wrong.push(format!("the clock is not kept: {}", enclosing_fn(code, at)));
+        }
+    }
+    // A literal would raise it past both checks.
+    for (at, _) in code.match_indices("orchestrate_in_flight: true") {
+        wrong.push(format!("raised in a literal: {}", enclosing_fn(code, at)));
+    }
+    (sets, clears, wrong)
+}
+
+/// ⭐ Every site that sets the guard must stamp the clock, and every site that
 /// clears it must clear the clock.
+///
+/// An unstamped guard reports an age of 0 forever, so it never crosses the stale
+/// threshold and the leak gauge reads a confident 0 while executions sit
+/// stranded (noetl/server#447). A stale timestamp left behind would make the
+/// NEXT drive look instantly old.
+///
+/// The sites are methods of `ExecOrchState` now; the whole crate is searched, so
+/// that one added anywhere is seen.
 #[test]
 fn the_guard_clock_is_stamped_and_cleared_with_the_flag() {
-    let code = production_code(EVENTS_RS);
+    let (mut sets, mut clears) = (Vec::new(), Vec::new());
+    for (path, code) in all_production_code() {
+        let (raised, lowered, wrong) = guard_sites(&code);
+        assert!(wrong.is_empty(), "{path}:\n{}", wrong.join("\n"));
+        sets.extend(vec![path.clone(); raised]);
+        clears.extend(vec![path; lowered]);
+    }
+    // `await_drive`, and `stop_waiting` and `expire_in_flight_guard`. Another
+    // site is not wrong, but the test below has to know it.
+    assert_eq!(sets.len(), 1, "has the guard been renamed? {sets:?}");
+    assert_eq!(clears.len(), 2, "has the guard been renamed? {clears:?}");
+    let state = production_code(STATE_RS);
+    assert_eq!(guard_sites(fn_named(&state, "fn await_drive(")).0, 1);
+    assert_eq!(guard_sites(fn_named(&state, "fn stop_waiting(")).1, 1);
+}
 
-    let sets = code.matches("orchestrate_in_flight = true").count();
-    let stamps = code.matches("orchestrate_in_flight_since = Some(").count();
-    assert!(sets > 0, "no set site found — has the guard been renamed?");
-    assert_eq!(
-        stamps, sets,
-        "{sets} site(s) set the in-flight guard but only {stamps} stamp \
-         `orchestrate_in_flight_since`. An unstamped guard reports an age of 0 \
-         forever, so it never crosses the stale threshold and the leak gauge \
-         reads a confident 0 while executions sit stranded (noetl/server#447)."
-    );
+/// ⭐ Every drive that goes out must raise the guard, and every way a drive can
+/// end must lower it. A correct pair of methods that nobody calls leaks as
+/// silently as an unstamped flag.
+#[test]
+fn every_drive_raises_the_guard_and_its_end_lowers_it() {
+    let events = production_code(EVENTS_RS);
+    let advance = production_code(ADVANCE_RS);
+    let all = all_production_code();
+    let calls = |call: &str| -> usize { all.iter().map(|(_, c)| c.matches(call).count()).sum() };
 
-    let clears = code.matches("orchestrate_in_flight = false").count();
-    let unstamps = code.matches("orchestrate_in_flight_since = None").count();
+    // Dispatched to the pool: raised under the id the reply will name.
+    let sent = calls("::dispatch_orchestrate_command(");
+    assert!(sent > 0, "no dispatch found: has it been renamed?");
+    for (at, _) in events.match_indices("let dispatch_id =") {
+        let rest = &events[at..];
+        let end = rest.find(".await?;").expect("a dispatch") + ".await?;".len();
+        assert!(
+            rest[end..]
+                .trim_start()
+                .starts_with("cache.await_drive(dispatch_id);"),
+            "a dispatch does not raise the guard at once"
+        );
+    }
     assert_eq!(
-        unstamps, clears,
-        "{clears} site(s) clear the guard but only {unstamps} clear the clock; a \
-         stale timestamp left behind would make the NEXT drive look instantly old"
+        events.matches("cache.await_drive(dispatch_id)").count(),
+        sent
     );
+    // Driven by the worker itself.
+    let begin = fn_named(&advance, "async fn begin(");
+    assert_eq!(
+        begin.matches("cache.await_drive(trigger_event_id)").count(),
+        1
+    );
+    assert_eq!(calls(".await_drive("), sent + 1, "an unknown way to drive");
+
+    // Answered: lowered before anything can return.
+    let apply = fn_named(&events, "async fn apply_worker_orchestration(");
+    let lowered = apply
+        .find("cache.drive_over(reply.id())")
+        .expect("an answer does not lower the guard");
+    for exit in ["return ", "?;", "?)"] {
+        assert!(
+            apply.find(exit).is_none_or(|at| lowered < at),
+            "`{exit}` can leave the guard up"
+        );
+    }
+    // Given up by the worker, or abandoned.
+    for end in ["async fn abort(", "local_drive.take_abandoned("] {
+        let from = advance.find(end).expect(end);
+        let body = enclosing_fn(&advance, from + "async fn ".len());
+        assert_eq!(body.matches("cache.drive_over(").count(), 1, "{end}");
+    }
+    let state = production_code(STATE_RS);
+    assert!(fn_named(&state, "fn drive_over(").contains("self.stop_waiting()"));
 }
 
 /// The field must exist on the cached state, or nothing above compiles meaning.
@@ -157,6 +289,32 @@ fn the_matchers_can_actually_fail() {
         "an unstamped set site must be visible to the matcher"
     );
 
+    // A test module is removed whole, and nothing after it.
+    let mixed = "fn a() {}\n#[cfg(test)]\nmod t {\n    const END: &str = \"\\n}\\n\";\n    \
+                 fn x() {}\n}\nfn b() {}\n";
+    assert_eq!(production_code(mixed), "fn a() {}\n\nfn b() {}");
+
+    // The check itself, on each way to get it wrong.
+    let site = |body: &str| format!("fn f() {{\n    {body}\n}}\n");
+    let stamp = "c.orchestrate_in_flight_since = Some(std::time::Instant::now());";
+    let good = site(&format!("c.orchestrate_in_flight = true;\n    {stamp}"));
+    assert_eq!(guard_sites(&good), (1, 0, vec![]));
+    let good = site("c.orchestrate_in_flight = false;\n    c.orchestrate_in_flight_since = None;");
+    assert_eq!(guard_sites(&good), (0, 1, vec![]));
+    for bad in [
+        "c.orchestrate_in_flight = true;".to_string(),
+        "c.orchestrate_in_flight = false;".to_string(),
+        "c.orchestrate_in_flight = up;".to_string(),
+        "c.orchestrate_in_flight = true;\n    c.orchestrate_in_flight_since = None;".to_string(),
+        format!("c.orchestrate_in_flight = false;\n    {stamp}"),
+        format!("c.orchestrate_in_flight = true;\n    g()?;\n    {stamp}"),
+        "S { orchestrate_in_flight: true }".to_string(),
+    ] {
+        // Two functions: a neighbour must not make up for it.
+        let code = site(&bad) + &site(stamp);
+        assert_eq!(guard_sites(&code).2.len(), 1, "{bad}");
+    }
+
     let discussed = "/// we set orchestrate_in_flight = true here\nfn f() {}";
     assert_eq!(
         code_only(discussed)
@@ -195,6 +353,16 @@ fn every_skip_site_consults_the_expiry() {
          whether it has EXPIRED first. A skip site that reads the raw flag will \
          strand the execution forever exactly as before — the guard has one \
          clear path (on apply) and a drive that is never applied never clears it."
+    );
+
+    // The same for a worker that wants to drive by itself.
+    let advance = production_code(ADVANCE_RS);
+    let begin = fn_named(&advance, "async fn begin(");
+    let expiry = begin.find("expire_in_flight_guard(&mut cache, execution_id)");
+    let skip = begin.find("if cache.orchestrate_in_flight {");
+    assert!(
+        expiry.expect("no expiry") < skip.expect("no skip"),
+        "a local drive steps aside for a guard that may have expired"
     );
 }
 
