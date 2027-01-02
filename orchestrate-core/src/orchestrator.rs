@@ -969,12 +969,20 @@ impl WorkflowOrchestrator {
                     continue; // claim in flight; its completion re-triggers us
                 }
                 let k = frame.claim_rows.len();
+                if k == 0 && info.cursor_commands_in_flight() > 0 {
+                    continue; // the exit says that nothing is left
+                }
                 if k == 0 {
                     // DRAIN — the claim found no more work.
                     let visit = info.visit.unwrap_or_default();
                     let (_, meta) = plan.commit(Op::Exit(visit), None).map_err(invalid_flow)?;
                     events_to_emit.push(EventToEmit {
-                        context: Some(serde_json::json!({ "__cursor_drained": true })),
+                        // The frame whose claim found nothing. The fold
+                        // accepts the exit only if its claim did.
+                        context: Some(serde_json::json!({
+                            "__cursor_drained": true,
+                            "frame": frame_idx,
+                        })),
                         result: Some(serde_json::json!({
                             "cursor": "drained",
                             "frames": frame_idx
@@ -5118,13 +5126,14 @@ workflow:
         seq: &mut i64,
         t0: chrono::DateTime<Utc>,
     ) {
+        let command_id = format!("{step_name}-{}", *seq + 1);
         for ev in ["command.issued", "call.done", "command.completed"] {
             *seq += 1;
             let mut e = make_event(ev, Some(step_name));
             e.event_id = *seq;
             e.event_id = *seq;
             e.timestamp = t0 + chrono::Duration::milliseconds(*seq);
-            e.meta = Some(serde_json::json!({ "command_id": format!("{step_name}-{seq}") }));
+            e.meta = Some(serde_json::json!({ "command_id": command_id }));
             if ev == "call.done" {
                 e.result = Some(done_result.clone());
             }
@@ -5340,18 +5349,29 @@ workflow:
         work_done.event_id = 4;
         work_done.timestamp = t0 + chrono::Duration::seconds(2);
 
+        let mut gate_issued = make_event("command.issued", Some("gate"));
+        gate_issued.event_id = 5;
+        gate_issued.timestamp = t0 + chrono::Duration::seconds(2);
+        gate_issued.meta = Some(serde_json::json!({ "command_id": "gate-1" }));
+
         let mut gate_call = make_event("call.done", Some("gate"));
-        gate_call.event_id = 5;
+        gate_call.event_id = 6;
         gate_call.timestamp = t0 + chrono::Duration::seconds(3);
         gate_call.result = Some(serde_json::json!({ "next_counter": 1 }));
 
         let mut gate_done = make_event("command.completed", Some("gate"));
-        gate_done.event_id = 6;
+        gate_done.event_id = 7;
         gate_done.timestamp = t0 + chrono::Duration::seconds(3);
         gate_done.meta = Some(serde_json::json!({ "command_id": "gate-1" }));
 
         let events = vec![
-            started, start_done, start_ctx, work_done, gate_call, gate_done,
+            started,
+            start_done,
+            start_ctx,
+            work_done,
+            gate_issued,
+            gate_call,
+            gate_done,
         ];
 
         let result = orchestrator

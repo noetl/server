@@ -437,10 +437,12 @@ pub async fn events_dead_letter(
 
 /// Does this materialized event fire the relocated orchestrator trigger?
 ///
-/// A command completion or failure, plus exactly one `step.exit`: the synthetic
-/// one `handlers::execute` writes for an empty `start` loop, which has no command
-/// to complete (noetl/server#668). Every other `step.exit` is either followed by
-/// its worker's `command.completed` or was emitted by a drive already running.
+/// A command completion or failure, plus the two kinds of `step.exit` that no
+/// command completion follows: the synthetic one `handlers::execute` writes for
+/// an empty `start` loop (noetl/server#668), and the one a drive writes for a
+/// drained cursor or an empty list. The drive that ends a loop does not route
+/// it; the next one does, and it needs this row in the table. Any other
+/// `step.exit` is followed by its worker's `command.completed`.
 ///
 /// And the `call.done` that resumes a command parked on an async callback: its
 /// `command.completed` is long gone, so nothing else would drive the execution
@@ -460,10 +462,11 @@ pub(crate) fn is_project_drive_trigger(e: &svc::EventEnvelope) -> bool {
                     .and_then(|m| m.get(key))
                     .and_then(|v| v.as_str())
             };
-            e.node_name.as_deref() == Some("start")
+            let empty_start = e.node_name.as_deref() == Some("start")
                 && e.status.as_deref() == Some("COMPLETED")
                 && meta("emitted_by") == Some("execute_handler")
-                && meta("reason") == Some("empty_loop")
+                && meta("reason") == Some("empty_loop");
+            empty_start || noetl_orchestrate_core::EngineMeta::is_loop_exit(e.meta.as_ref())
         }
         _ => false,
     }
@@ -1030,6 +1033,38 @@ mod tests {
         assert!(!is_project_drive_trigger(&ordinary));
     }
 
+    /// The drive that ends a cursor loop or an empty list leaves the routing to
+    /// the next one. Under publish-only this row landing is what starts it.
+    #[test]
+    fn project_drive_trigger_accepts_the_exit_of_a_loop_the_engine_ended() {
+        let exit = |op: serde_json::Value| {
+            let mut e = envelope(9, "step.exit");
+            e.node_name = Some("looped".to_string());
+            e.meta = Some(serde_json::json!({
+                "emitted_by": "orchestrator", "flow": { "v": 1, "seq": 4, "op": op }
+            }));
+            e
+        };
+        let drained = exit(serde_json::json!({ "kind": "exit", "data": 3 }));
+        assert!(is_project_drive_trigger(&drained));
+        assert_eq!(
+            project_drive_triggers(&[envelope(4, "step.enter"), drained.clone()]),
+            std::collections::HashMap::from([(1, 9)])
+        );
+
+        // Any other decision, or the same meta from somebody else, is not one.
+        assert!(!is_project_drive_trigger(&exit(
+            serde_json::json!({ "kind": "route" })
+        )));
+        let mut forged = drained.clone();
+        forged.meta.as_mut().unwrap()["emitted_by"] = serde_json::json!("worker");
+        assert!(!is_project_drive_trigger(&forged));
+        let mut enter = drained;
+        enter.event_type = Some("step.enter".to_string());
+        assert!(!is_project_drive_trigger(&enter));
+    }
+
+    /// Every step exit without the engine's own record of a finished loop.
     #[test]
     fn project_drive_trigger_rejects_every_other_step_exit() {
         for (case, meta) in [

@@ -19,6 +19,7 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::evaluator::is_exclusive;
 use crate::event::Event;
 use crate::playbook::{NextSpec, Step};
 
@@ -71,6 +72,12 @@ impl EngineMeta {
         meta.and_then(|m| m.get("emitted_by"))
             .and_then(Value::as_str)
             == Some(ENGINE)
+    }
+
+    /// Is this the meta of the exit of a loop that the engine ended itself?
+    /// Nothing else reports it, so it has to start the next drive.
+    pub fn is_loop_exit(meta: Option<&Value>) -> bool {
+        matches!(Self::stamp(meta), Some(Ok(stamp)) if matches!(stamp.op, Op::Exit(_)))
     }
 
     /// The stamp of a stored event, if the engine put one there.
@@ -177,6 +184,10 @@ pub struct Flow {
     /// Which visit each issued command belongs to.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub owners: BTreeMap<String, Vid>,
+    /// The events that may have completed a visit which has not routed yet.
+    /// Two workers can report one command; the drive saw either first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outcomes: BTreeMap<Vid, BTreeSet<i64>>,
     /// Why the recorded control flow cannot be trusted. Nothing is dispatched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<String>,
@@ -456,6 +467,8 @@ pub(crate) struct Graph {
     succ: Vec<Vec<Node>>,
     /// No `next` at all.
     last: Vec<bool>,
+    /// Takes at most one of its arcs.
+    exclusive: Vec<bool>,
     /// Skipped whatever the context, and always goes on the same way.
     inert: Vec<bool>,
     /// Arcs from `start`.
@@ -485,6 +498,7 @@ impl Graph {
         let mut graph = Self {
             succ: targets.iter().map(defined).collect(),
             last: workflow.iter().map(|s| s.next.is_none()).collect(),
+            exclusive: workflow.iter().map(is_exclusive).collect(),
             inert: workflow.iter().map(is_inert).collect(),
             distance: vec![usize::MAX; names.len()],
             regions: RefCell::default(),
@@ -673,6 +687,8 @@ struct Visit {
     line: Line,
     /// Chosen arcs, once the visit has routed. Not set for a skip.
     routed: Option<Vec<usize>>,
+    /// The fact that ended it: its `Route`, or the skip itself.
+    ended: Option<u64>,
 }
 
 /// The facts, replayed over the workflow.
@@ -685,7 +701,8 @@ pub(crate) struct Plan<'g> {
     open: BTreeSet<Vid>,
     /// Waiting arcs, the winner first.
     offers: BTreeMap<Key, Vec<Offer>>,
-    admitted: BTreeSet<Key>,
+    /// The visit of each key that had one.
+    admitted: BTreeMap<Key, Vid>,
     /// The pivot of each region somebody came into, per turn of the loops
     /// around it.
     pivots: HashMap<(Region, Vec<Turn>), Node>,
@@ -704,7 +721,7 @@ impl<'g> Plan<'g> {
             visits: BTreeMap::new(),
             open: BTreeSet::new(),
             offers: BTreeMap::new(),
-            admitted: BTreeSet::new(),
+            admitted: BTreeMap::new(),
             pivots: HashMap::new(),
             settled_names: HashSet::new(),
             ended: false,
@@ -714,6 +731,9 @@ impl<'g> Plan<'g> {
         plan.begin(0, line);
         plan.open.insert(0);
         for (fact, seq) in flow.facts.iter().zip(1..) {
+            if let Some(land) = fact.land() {
+                plan.check_ready(land)?;
+            }
             plan.apply(seq, fact)?;
         }
         Ok(plan)
@@ -756,6 +776,9 @@ impl<'g> Plan<'g> {
             }
             Op::Walk(walk) => {
                 let node = self.land(seq, &walk.land)?;
+                if let Some(skipped) = self.visits.get_mut(&seq) {
+                    skipped.ended = Some(seq);
+                }
                 match &walk.next {
                     None => self.ended = true,
                     // `end` runs only when a step that ran chose it.
@@ -772,7 +795,11 @@ impl<'g> Plan<'g> {
                 self.open.remove(&visit);
                 let known = self.visits.get_mut(&visit).ok_or("route of no visit")?;
                 known.routed = Some(routed.arcs.iter().map(|p| p.arc).collect());
+                known.ended = Some(seq);
                 let node = known.line.key.0;
+                if self.graph.exclusive[node] && routed.arcs.len() > 1 {
+                    return Err(format!("'{}' chose more than one arc", routed.step));
+                }
                 self.ended |= self.graph.last[node] || routed.step == "end";
                 for pick in &routed.arcs {
                     self.ended |= pick.to == "end";
@@ -793,10 +820,15 @@ impl<'g> Plan<'g> {
     }
 
     fn begin(&mut self, visit: Vid, mut line: Line) {
-        self.admitted.insert(line.key.clone());
+        self.admitted.insert(line.key.clone(), visit);
         self.settled_names.insert(line.key.0);
         line.pass_pivot(visit);
-        self.visits.insert(visit, Visit { line, routed: None });
+        let visited = Visit {
+            line,
+            routed: None,
+            ended: None,
+        };
+        self.visits.insert(visit, visited);
     }
 
     fn land(&mut self, seq: Vid, land: &Land) -> Result<Node, String> {
@@ -810,11 +842,12 @@ impl<'g> Plan<'g> {
             if self.elect(line.key.0, line) {
                 // Arcs into the region may have arrived in other loops now.
                 for mut offer in std::mem::take(&mut self.offers).into_values().flatten() {
-                    offer.line = self.send(&self.visits[&offer.port.0].line, offer.line.key.0);
+                    let from = &self.visits[&offer.port.0].line;
+                    offer.line = self.arrive(from, offer.line.key.0, offer.born);
                     if Some(&offer.port) == first {
                         *line = offer.line.clone();
                     }
-                    self.wait(offer);
+                    self.wait(offer)?;
                 }
             }
         }
@@ -903,24 +936,57 @@ impl<'g> Plan<'g> {
         if self.graph.closes_inert_ring(&path, &pick.to) {
             return Ok(());
         }
-        let line = self.send(&self.visits[&visit].line, target);
+        let line = self.arrive(&self.visits[&visit].line, target, born);
         self.wait(Offer {
             port: (visit, pick.arc),
             path,
             born,
             line,
-        });
-        Ok(())
+        })
     }
 
-    fn wait(&mut self, offer: Offer) {
-        // Entered beside its siblings after they joined: that visit covers it.
-        if self.admitted.contains(&offer.line.key) {
-            return;
+    fn wait(&mut self, offer: Offer) -> Result<(), String> {
+        if let Some(visit) = self.admitted.get(&offer.line.key) {
+            // The step was at work when the arc was chosen: that visit covers
+            // it. An arc must never get lost in any other way.
+            return match self.was_over(*visit, offer.born) {
+                false => Ok(()),
+                true => Err(format!(
+                    "arc {:?} came to '{}' after visit {visit} was over",
+                    offer.port,
+                    self.graph.name(offer.line.key.0)
+                )),
+            };
         }
         let group = self.offers.entry(offer.line.key.clone()).or_default();
         group.push(offer);
         group.sort_by_key(Offer::rank);
+        Ok(())
+    }
+
+    /// Had `visit` routed before fact `born`?
+    fn was_over(&self, visit: Vid, born: u64) -> bool {
+        self.visits[&visit].ended.is_some_and(|ended| ended < born)
+    }
+
+    /// Where an arc chosen by fact `born` arrives. Coming to the pivot of a
+    /// loop from a branch that entered the loop beside it, the arc asks for the
+    /// pivot's first turn. If that turn is over, the arc is a return like any
+    /// other and asks for the turn after it.
+    fn arrive(&self, from: &Line, target: Node, born: u64) -> Line {
+        let mut line = self.send(from, target);
+        self.catch_up(&mut line, |visit| self.was_over(visit, born));
+        line
+    }
+
+    /// Move `line`, if it is at a pivot, past the turns that are `over`.
+    fn catch_up(&self, line: &mut Line, over: impl Fn(Vid) -> bool) {
+        while line.is_pivot() {
+            let Some(visit) = self.admitted.get(&line.key).filter(|v| over(**v)) else {
+                return;
+            };
+            *line.key.1.last_mut().expect("a pivot is in its region") = Some(*visit);
+        }
     }
 
     /// Where an arc from `from` to `target` arrives. Loops left behind drop
@@ -995,8 +1061,20 @@ impl<'g> Plan<'g> {
     /// The next key that may be visited: the one with the oldest winning arc
     /// among those nothing still going on can add an arc to.
     pub(crate) fn ready(&self) -> Result<Option<Key>, String> {
-        // Everything that may still choose arcs: open visits, and waiting
-        // steps seen as if they had been visited already.
+        let roots = self.roots()?;
+        let busy: HashSet<Node> = self.open().map(|(_, node)| node).collect();
+        let free = self.offers.iter().filter(|(key, _)| !busy.contains(&key.0));
+        let mut waiting: Vec<(&Key, &Offer)> = free.map(|(key, all)| (key, &all[0])).collect();
+        waiting.sort_by_key(|(key, offer)| (offer.rank(), *key));
+        let ready = waiting
+            .into_iter()
+            .find(|(_, offer)| !self.is_held(&roots, &offer.line));
+        Ok(ready.map(|(key, _)| key.clone()))
+    }
+
+    /// Everything that may still choose arcs: open visits, and waiting steps
+    /// seen as if they had been visited already.
+    fn roots(&self) -> Result<Vec<(Option<&Key>, Line)>, String> {
         let open = self.open.iter().map(|v| self.visits[v].line.clone());
         let mut roots: Vec<(Option<&Key>, Line)> = open.map(|line| (None, line)).collect();
         for (key, offers) in &self.offers {
@@ -1004,15 +1082,33 @@ impl<'g> Plan<'g> {
             line.pass_pivot(PROSPECTIVE);
             roots.push((Some(key), line));
         }
-        let busy: HashSet<Node> = self.open().map(|(_, node)| node).collect();
-        let free = self.offers.iter().filter(|(key, _)| !busy.contains(&key.0));
-        let mut waiting: Vec<(&Key, &Offer)> = free.map(|(key, all)| (key, &all[0])).collect();
-        waiting.sort_by_key(|(key, offer)| (offer.rank(), *key));
-        let ready = waiting.into_iter().find(|(key, offer)| {
-            let mut others = roots.iter().filter(|(own, _)| *own != Some(*key));
-            !others.any(|(_, line)| self.can_reach(line, &offer.line))
-        });
-        Ok(ready.map(|(key, _)| key.clone()))
+        Ok(roots)
+    }
+
+    /// Can any root but `to` itself still add an arc to it?
+    fn is_held(&self, roots: &[(Option<&Key>, Line)], to: &Line) -> bool {
+        let mut others = roots.iter().filter(|(own, _)| *own != Some(&to.key));
+        others.any(|(_, line)| self.can_reach(line, to))
+    }
+
+    /// Was the recorded visit `land` allowed to begin at this point? The same
+    /// question [`Self::ready`] answers for a new one.
+    fn check_ready(&self, land: &Land) -> Result<(), String> {
+        if self.open.is_empty() && self.offers.len() <= 1 {
+            return Ok(());
+        }
+        let first = land.inputs.first();
+        let mut groups = self.offers.values();
+        let Some(group) = groups.find(|g| g.first().map(|o| &o.port) == first) else {
+            return Ok(()); // for `land` to report
+        };
+        match self.is_held(&self.roots()?, &group[0].line) {
+            true => Err(format!(
+                "'{}' began while another branch could still lead to it",
+                land.step
+            )),
+            false => Ok(()),
+        }
     }
 
     /// Could something at `from` still choose an arc into `to`, in the turns
@@ -1039,11 +1135,13 @@ impl<'g> Plan<'g> {
                         }
                     }
                 }
+                // By the time it gets there, every turn so far may be over.
+                self.catch_up(&mut sent, |_| true);
                 if sent.key == to.key {
                     return true;
                 }
                 // What came of a visited key is among the roots.
-                if self.admitted.contains(&sent.key) {
+                if self.admitted.contains_key(&sent.key) {
                     continue;
                 }
                 sent.pass_pivot(PROSPECTIVE);

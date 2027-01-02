@@ -17,7 +17,7 @@ use noetl_orchestrate_core::EngineMeta;
 
 use crate::error::{AppError, AppResult};
 use crate::sanitize::sanitize_sensitive_data;
-use crate::state::AppState;
+use crate::state::{AppState, DriveReply, Fenced};
 
 /// Deserialize a snowflake-id field that may arrive on the wire as
 /// either a JSON string (the historical browser-facing shape) or a
@@ -845,7 +845,16 @@ async fn after_event_persisted(
         // the orchestrator. Those real commands' completions re-trigger the drive
         // — the loop continues; the meta-command's own events never do.
         if request.event_type == "call.done" {
-            match apply_worker_orchestration(state, execution_id, event_id, &request.payload).await
+            let dispatched =
+                get_command_id(request).and_then(|id| orchestrate_dispatch_id(execution_id, &id));
+            match apply_worker_orchestration(
+                state,
+                execution_id,
+                event_id,
+                &request.payload,
+                DriveReply::Command(dispatched),
+            )
+            .await
             {
                 Ok(cmds) => info!(
                     execution_id,
@@ -860,7 +869,8 @@ async fn after_event_persisted(
         &request.event_type,
         request.meta.as_ref(),
         &request.payload,
-    ) && !crate::handlers::event_write::should_publish(state, row_catalog_id.unwrap_or(0)).await
+    ) && !crate::handlers::event_write::should_publish(state, row_catalog_id.unwrap_or(0))
+        .await
     {
         // CQRS write-path cutover (#103 2d-3): when the gate is on, this event was
         // PUBLISHED, not written — `noetl.event` doesn't have it yet, so triggering
@@ -3930,7 +3940,7 @@ async fn dispatch_offserver_stateless_drive(
         state.config.template_options.strict_types,
     );
 
-    crate::handlers::execute::dispatch_orchestrate_command(
+    let dispatch_id = crate::handlers::execute::dispatch_orchestrate_command(
         state,
         execution_id,
         catalog_id,
@@ -3940,6 +3950,7 @@ async fn dispatch_offserver_stateless_drive(
         &routing,
     )
     .await?;
+    cache.issue_ticket(dispatch_id, None);
     cache.orchestrate_in_flight = true;
     cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
     crate::metrics::record_orchestrate_drive("dispatched_offserver_stateless");
@@ -4286,7 +4297,8 @@ pub(crate) async fn trigger_orchestrator_inner(
         // Applied one by one, a row can arrive before the one it builds on.
         // The incremental fold does not guess: it marks the state, and a
         // rebuild folds the rows in their causal order.
-        if !did_rebuild && flow_fault(&cache).is_some() {
+        // The same if the table did not have our own latest rows before.
+        if !did_rebuild && (flow_fault(&cache).is_some() || cache.is_behind()) {
             let r = rebuild_state(
                 pool,
                 &result_store,
@@ -4356,6 +4368,17 @@ pub(crate) async fn trigger_orchestrator_inner(
         }
     } else {
         cache.flow_fault_since = None;
+        // What this server wrote last is not in the table yet. Driving now
+        // would issue it again. Every row that lands, and the reconcile
+        // poller, come back here.
+        if cache.is_behind() {
+            crate::metrics::record_orchestrate_drive("state_behind");
+            warn!(
+                execution_id,
+                "the event table lacks rows this server has written; waiting for them"
+            );
+            return Ok(0);
+        }
     }
 
     // Persist a snapshot once enough events have accrued since the last one,
@@ -4564,7 +4587,7 @@ pub(crate) async fn trigger_orchestrator_inner(
             &mut input,
             state.config.template_options.strict_types,
         );
-        crate::handlers::execute::dispatch_orchestrate_command(
+        let dispatch_id = crate::handlers::execute::dispatch_orchestrate_command(
             state,
             execution_id,
             catalog_id,
@@ -4574,6 +4597,7 @@ pub(crate) async fn trigger_orchestrator_inner(
             &routing,
         )
         .await?;
+        cache.issue_ticket(dispatch_id, None);
         cache.orchestrate_in_flight = true;
         cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
         crate::metrics::record_orchestrate_drive(if offserver {
@@ -4597,6 +4621,7 @@ pub(crate) async fn trigger_orchestrator_inner(
         state.config.template_options,
     );
     let ws = cache.state.as_mut().unwrap();
+    let input = ws.progress();
     let result = match orchestrator.evaluate_state(
         ws,
         latest_ts,
@@ -4652,7 +4677,7 @@ pub(crate) async fn trigger_orchestrator_inner(
         .map(crate::handlers::execute::CommandRouting::from_started_meta)
         .unwrap_or_default();
 
-    if is_stale_drive(cache.applied_flow_seq, &result) {
+    if is_stale_drive(cache.applied.facts, &result) {
         crate::metrics::record_orchestrate_drive("stale");
         warn!(
             execution_id,
@@ -4686,9 +4711,8 @@ pub(crate) async fn trigger_orchestrator_inner(
         return Ok(commands_generated);
     }
 
-    if let Some((_, last)) = stamped_range(&result) {
-        cache.applied_flow_seq = last;
-    }
+    let last_seq = stamped_range(&result).map(|(_, last)| last);
+    cache.note_applied(input, last_seq, commands_generated);
     drop(cache);
     if ends_a_loop(&result) {
         spawn_redrive(state, execution_id);
@@ -4848,6 +4872,53 @@ fn is_stale_drive(
     result: &noetl_orchestrate_core::orchestrator::OrchestrationResult,
 ) -> bool {
     stamped_range(result).is_some_and(|(first, _)| first <= applied_seq)
+}
+
+/// The dispatch id in the command id of an `__orchestrate__` command of this
+/// execution: `{execution_id}:__orchestrate__:{dispatch id}`.
+fn orchestrate_dispatch_id(execution_id: i64, command_id: &str) -> Option<i64> {
+    let (owner, rest) = command_id.split_once(':')?;
+    let (step, id) = rest.split_once(':')?;
+    let is_own = owner.parse() == Ok(execution_id)
+        && step == noetl_orchestrate_core::state::WorkflowState::ORCHESTRATE_META_STEP;
+    id.parse().ok().filter(|_| is_own)
+}
+
+/// What the database says about a drive this slot knows nothing of.
+struct WrittenSince {
+    /// Another drive was dispatched or applied after it.
+    superseded: bool,
+    /// Control-flow facts on record.
+    facts: u64,
+}
+
+/// Everything a drive writes has a higher id than its dispatch. The command
+/// table is written at once, also where events reach their table through the
+/// stream; it holds later drives and the commands they issued. The event table
+/// adds what has no command: routing decisions and the end of the playbook.
+const WRITTEN_SINCE_SQL: &str = r#"
+    SELECT EXISTS (SELECT 1 FROM noetl.command WHERE execution_id = $1 AND event_id > $2)
+        OR EXISTS (SELECT 1 FROM noetl.event WHERE execution_id = $1 AND event_id > $2
+            AND (meta->>'emitted_by' = 'orchestrator'
+                OR event_type IN ('command.issued', 'playbook.completed', 'playbook.failed',
+                    'playbook.cancelled', 'playbook_cancelled'))),
+      (SELECT COALESCE(MAX((meta->'flow'->>'seq')::BIGINT), 0) FROM noetl.event
+        WHERE execution_id = $1 AND meta->>'emitted_by' = 'orchestrator')"#;
+
+async fn written_since(
+    pool: &crate::db::DbPool,
+    execution_id: i64,
+    dispatch_id: i64,
+) -> AppResult<WrittenSince> {
+    let (superseded, facts): (bool, i64) = sqlx::query_as(WRITTEN_SINCE_SQL)
+        .bind(execution_id)
+        .bind(dispatch_id)
+        .fetch_one(pool)
+        .await?;
+    Ok(WrittenSince {
+        superseded,
+        facts: facts.max(0) as u64,
+    })
 }
 
 /// Does the result end a loop itself (drained cursor, empty list)? The next
@@ -5032,11 +5103,55 @@ pub(crate) async fn apply_worker_orchestration(
     execution_id: i64,
     trigger_event_id: i64,
     payload: &serde_json::Value,
+    reply: DriveReply,
 ) -> AppResult<i32> {
-    // Clear the in-flight guard first (the drive completed, success or not) so a
-    // decode failure doesn't wedge the execution — the reconcile can re-drive.
     let cache_slot = state.orch_cache.entry(execution_id);
     let mut cache = cache_slot.lock().await;
+
+    // Is this the result we wait for? Asked first, and whatever it contains: a
+    // late reply must neither be applied nor fail the execution nor release the
+    // guard of the drive that replaced it.
+    let verdict = cache.judge(reply);
+    let unknown = match verdict {
+        Fenced::Unknown(id) => Some(id),
+        _ => None,
+    };
+    let mut durable_facts = 0;
+    let is_stale = match unknown {
+        None => verdict == Fenced::Stale,
+        Some(id) => {
+            let pool = state.pools.pool_for(execution_id);
+            match written_since(pool, execution_id, id).await {
+                Ok(written) => {
+                    durable_facts = written.facts;
+                    written.superseded
+                }
+                Err(e) => {
+                    crate::metrics::record_orchestrate_drive("fence_check_failed");
+                    warn!(
+                        execution_id, %e,
+                        "worker-driven: cannot tell whether this drive is outdated; not applied, \
+                         reconcile will re-drive"
+                    );
+                    return Ok(0);
+                }
+            }
+        }
+    };
+    if is_stale {
+        crate::metrics::record_orchestrate_drive("superseded");
+        warn!(
+            execution_id,
+            ?reply,
+            "worker-driven: result of a drive that was answered or replaced already; dropped"
+        );
+        return Ok(0);
+    }
+    let input = cache.close_ticket(unknown);
+    cache.applied.facts = cache.applied.facts.max(durable_facts);
+
+    // Clear the in-flight guard next (the drive completed, success or not) so a
+    // decode failure doesn't wedge the execution — the reconcile can re-drive.
     cache.orchestrate_in_flight = false;
     cache.orchestrate_in_flight_since = None;
 
@@ -5183,7 +5298,7 @@ pub(crate) async fn apply_worker_orchestration(
         return Ok(0);
     };
 
-    if is_stale_drive(cache.applied_flow_seq, &result) {
+    if is_stale_drive(cache.applied.facts, &result) {
         crate::metrics::record_orchestrate_drive("stale");
         warn!(
             execution_id,
@@ -5344,9 +5459,8 @@ pub(crate) async fn apply_worker_orchestration(
         return Ok(commands_generated);
     }
 
-    if let Some((_, last)) = stamped_range(&result) {
-        cache.applied_flow_seq = last;
-    }
+    let last_seq = stamped_range(&result).map(|(_, last)| last);
+    cache.note_applied(input, last_seq, commands_generated);
 
     // noetl/ai-meta#155 — a trigger was dropped while this drive held the
     // in-flight guard.  The guard is now clear and this drive's result has been
@@ -8094,8 +8208,9 @@ mod engine_event_meta_tests {
     //! both write modes, and nobody else may write them.
     use super::{
         decode_orchestration_result, ends_a_loop, engine_event_row, fold_after_snapshot,
-        is_stale_drive, stamped_range,
+        is_stale_drive, orchestrate_dispatch_id, stamped_range, WRITTEN_SINCE_SQL,
     };
+    use crate::state::{DriveReply, ExecOrchState, Fenced};
     use noetl_orchestrate_core::event::Event;
     use noetl_orchestrate_core::orchestrator::{OrchestrationResult, WorkflowOrchestrator};
     use noetl_orchestrate_core::state::WorkflowState;
@@ -8233,10 +8348,264 @@ workflow:
         assert!(is_stale_drive(first, &result));
         assert!(is_stale_drive(last, &result));
 
-        // A result without decisions never is: it only issues commands.
+        // A result without decisions only issues commands. This check cannot
+        // tell; the dispatch fence does (`ExecOrchState::judge`).
         let mut unstamped = result;
         unstamped.events_to_emit.clear();
         assert!(!is_stale_drive(last, &unstamped));
+    }
+
+    /// A sequential loop: each continuation is one command and no event.
+    const SEQUENTIAL: &str = r#"
+apiVersion: noetl.io/v2
+kind: Playbook
+metadata: { name: t, path: t }
+workflow:
+  - step: start
+    loop: { in: "{{ [1, 2] }}", iterator: n, spec: { mode: sequential } }
+    tool: { kind: noop }
+"#;
+
+    /// The result of item 0, and the slot of the server that has folded the
+    /// log up to there.
+    fn continuation() -> (OrchestrationResult, ExecOrchState, Vec<Event>) {
+        let playbook = serde_yaml::from_str(SEQUENTIAL).unwrap();
+        let first = json!({"command_id": "c1", "iteration_index": 0, "iteration_total": 2});
+        let enter = json!({"context": {"iterations_expected": 2, "iterator_var": "n"}});
+        let log = vec![
+            event(1, "playbook_started", None, json!({}), json!({})),
+            event(2, "step.enter", Some("start"), enter, json!({})),
+            event(3, "command.issued", Some("start"), json!({}), first.clone()),
+            event(4, "command.completed", Some("start"), json!({}), first),
+        ];
+        let result = WorkflowOrchestrator::new()
+            .evaluate(&log, &playbook, Some("command.completed"))
+            .unwrap();
+        assert_eq!(result.commands.len(), 1, "{result:?}");
+        assert!(result.events_to_emit.is_empty() && !result.should_complete);
+        let cache = ExecOrchState {
+            state: WorkflowState::from_events(&log),
+            ..Default::default()
+        };
+        (result, cache, log)
+    }
+
+    /// What `apply_worker_orchestration` does with a reply, without the I/O.
+    /// Returns the commands it issues.
+    fn answer(cache: &mut ExecOrchState, id: i64, result: &OrchestrationResult) -> usize {
+        if cache.judge(DriveReply::Command(Some(id))) != Fenced::Current {
+            return 0;
+        }
+        let input = cache.close_ticket(None);
+        if is_stale_drive(cache.applied.facts, result) {
+            return 0;
+        }
+        let last = stamped_range(result).map(|(_, last)| last);
+        cache.note_applied(input, last, result.commands.len() as i32);
+        result.commands.len()
+    }
+
+    /// The guard of drive 100 expired and drive 200 replaced it. Both computed
+    /// the same continuation; it is issued once, whoever reports first and
+    /// however often.
+    #[test]
+    fn overlapping_replies_with_only_commands_are_applied_once() {
+        for order in [[100, 200, 200], [200, 100, 200], [200, 200, 100]] {
+            let (result, mut cache, _) = continuation();
+            assert!(!is_stale_drive(u64::MAX, &result), "nothing to compare");
+            cache.issue_ticket(100, None);
+            cache.issue_ticket(200, None);
+            let issued = order.map(|id| answer(&mut cache, id, &result));
+            assert_eq!(issued.iter().sum::<usize>(), 1, "{order:?}");
+        }
+    }
+
+    /// A guard that expired without a replacement costs nothing.
+    #[test]
+    fn a_late_reply_nobody_replaced_is_applied() {
+        let (result, mut cache, _) = continuation();
+        cache.issue_ticket(100, None);
+        cache.orchestrate_in_flight = true;
+        super::expire_in_flight_guard(&mut cache, 7);
+        assert_eq!(answer(&mut cache, 100, &result), 1);
+        assert_eq!(answer(&mut cache, 100, &result), 0, "redelivered");
+    }
+
+    /// Only worker rows came in between, so the sequence numbers still fit.
+    /// The drive that saw those rows is the one that counts.
+    #[test]
+    fn a_reply_superseded_by_worker_rows_is_dropped() {
+        let old = drive(&started());
+        let mut cache = ExecOrchState::default();
+        cache.issue_ticket(100, None);
+        cache.issue_ticket(200, None);
+        assert!(!is_stale_drive(cache.applied.facts, &old));
+        assert_eq!(cache.judge(DriveReply::Command(Some(100))), Fenced::Stale);
+        assert_eq!(cache.judge(DriveReply::Command(Some(200))), Fenced::Current);
+    }
+
+    /// After a restart the slot is empty, and only the database can tell.
+    #[test]
+    fn a_cold_slot_asks_the_database_once() {
+        let mut cold = ExecOrchState::default();
+        let late = DriveReply::Command(Some(100));
+        assert_eq!(cold.judge(late), Fenced::Unknown(100));
+        cold.close_ticket(Some(100));
+        assert_eq!(cold.judge(late), Fenced::Stale, "redelivered");
+
+        // The restarted server has dispatched already.
+        let mut driving = ExecOrchState::default();
+        driving.issue_ticket(200, None);
+        assert_eq!(driving.judge(late), Fenced::Stale);
+        // Another replica dispatched later: that drive replaces ours.
+        let theirs = DriveReply::Command(Some(300));
+        assert_eq!(driving.judge(theirs), Fenced::Unknown(300));
+        driving.close_ticket(Some(300));
+        assert_eq!(driving.judge(DriveReply::Command(Some(200))), Fenced::Stale);
+        // A result that does not say where it comes from cannot be fenced.
+        assert_eq!(driving.judge(DriveReply::Command(None)), Fenced::Stale);
+    }
+
+    #[test]
+    fn local_and_dispatched_drives_fence_each_other() {
+        let mut cache = ExecOrchState::default();
+        assert_eq!(cache.judge(DriveReply::Local(5)), Fenced::Stale);
+        cache.issue_ticket(100, Some(5));
+        assert_eq!(cache.judge(DriveReply::Local(5)), Fenced::Current);
+        assert_eq!(cache.judge(DriveReply::Local(6)), Fenced::Stale);
+        assert_eq!(cache.judge(DriveReply::Command(Some(100))), Fenced::Stale);
+        cache.issue_ticket(200, None);
+        assert_eq!(cache.judge(DriveReply::Local(5)), Fenced::Stale);
+    }
+
+    #[test]
+    fn the_dispatch_id_is_read_from_the_command_id() {
+        let id = |cid| orchestrate_dispatch_id(7, cid);
+        assert_eq!(id("7:__orchestrate__:42"), Some(42));
+        for other in [
+            "8:__orchestrate__:42",
+            "7:start:42",
+            "7:__orchestrate__:",
+            "x",
+            "",
+        ] {
+            assert_eq!(id(other), None, "{other}");
+        }
+    }
+
+    /// The table lags behind the stream: no drive until the command this
+    /// server issued shows up, or it would be issued again.
+    #[test]
+    fn a_state_without_our_own_rows_is_not_driven() {
+        let (result, mut cache, mut log) = continuation();
+        cache.issue_ticket(100, None);
+        assert!(!cache.is_behind());
+        assert_eq!(answer(&mut cache, 100, &result), 1);
+        assert!(cache.is_behind());
+
+        // An unrelated row does not help, the issue does.
+        log.push(event(
+            5,
+            "command.heartbeat",
+            Some("start"),
+            json!({}),
+            json!({}),
+        ));
+        cache.state = WorkflowState::from_events(&log);
+        assert!(cache.is_behind());
+        log.push(event(
+            6,
+            "command.issued",
+            Some("start"),
+            json!({}),
+            json!({"command_id": "c2", "iteration_index": 1, "iteration_total": 2}),
+        ));
+        cache.state = WorkflowState::from_events(&log);
+        assert!(!cache.is_behind());
+    }
+
+    /// The two counts in `Progress` match what a drive writes, exactly: one
+    /// too many would stop the execution for good.
+    #[test]
+    fn progress_counts_what_a_drive_writes() {
+        let playbook = serde_yaml::from_str(PLAYBOOK).unwrap();
+        let mut log = started();
+        let mut cache = ExecOrchState::default();
+        for round in 1..4 {
+            cache.state = WorkflowState::from_events(&log);
+            let input = cache.state.as_ref().unwrap().progress();
+            assert!(!cache.is_behind(), "round {round}");
+            assert!(round == 1 || input == cache.applied, "round {round}");
+            let result = WorkflowOrchestrator::new()
+                .evaluate(&log, &playbook, Some("command.completed"))
+                .unwrap();
+            let last = stamped_range(&result).map(|(_, last)| last);
+            cache.note_applied(input, last, result.commands.len() as i32);
+            if result.should_complete {
+                return;
+            }
+            assert!(cache.is_behind(), "round {round}");
+            let mut id = log.len() as i64;
+            for emit in &result.events_to_emit {
+                id += 1;
+                let row = engine_event_row(id, 7, 3, 9, emit);
+                let node = emit.node_name.as_deref();
+                let (result, meta) = (row.result.unwrap(), row.meta.unwrap());
+                log.push(event(id, &emit.event_type, node, result, meta));
+            }
+            for kind in ["command.issued", "command.completed"] {
+                for command in &result.commands {
+                    id += 1;
+                    let step = command.step_name.as_str();
+                    let mut meta = json!(command.metadata);
+                    if !meta.is_object() {
+                        meta = json!({});
+                    }
+                    meta["command_id"] = json!(format!("{step}-{round}"));
+                    log.push(event(id, kind, Some(step), json!({}), meta));
+                }
+            }
+        }
+        panic!("the playbook did not end");
+    }
+
+    /// The fence comes before anything a reply can cause, and both ways in
+    /// say which drive they answer.
+    #[test]
+    fn every_reply_is_fenced_first() {
+        let src = include_str!("events.rs");
+        let apply = code(src, "async fn apply_worker_orchestration(", "\n}\n");
+        let fence = apply.find("cache.judge(reply)").expect("the fence");
+        let dropped = apply.find("if is_stale {").expect("stale replies end here");
+        assert!(fence < dropped);
+        for effect in [
+            "cache.orchestrate_in_flight = false",
+            "__offserver_retry__",
+            "decode_orchestration_result(",
+            "emit_playbook_failed(",
+            "apply_orchestration_result(",
+        ] {
+            assert!(dropped < apply.find(effect).expect(effect), "{effect}");
+        }
+        assert!(apply.find("written_since(").unwrap() < dropped);
+        for table in ["noetl.command", "noetl.event"] {
+            assert!(WRITTEN_SINCE_SQL.contains(table));
+        }
+
+        let ingest = code(src, "\nasync fn after_event_persisted(", "\n}\n");
+        assert!(ingest.contains("DriveReply::Command(dispatched)"));
+        let local = code(include_str!("advance.rs"), "\nasync fn apply(", "\n}\n");
+        assert!(local.contains("DriveReply::Local(trigger_event_id)"));
+
+        let trigger = code(src, "async fn trigger_orchestrator_inner(", "\n}\n");
+        let behind = trigger.rfind("cache.is_behind()").unwrap();
+        assert!(behind < trigger.find("dispatch_orchestrate_command(").unwrap());
+        assert!(behind < trigger.find("evaluate_state(").unwrap());
+        // Each dispatch issues a ticket.
+        let production = &src[..src.find("mod engine_event_meta_tests").unwrap()];
+        let dispatches = production.matches("let dispatch_id = crate::handlers::execute::");
+        let tickets = production.matches("cache.issue_ticket(dispatch_id, None)");
+        assert_eq!((dispatches.count(), tickets.count()), (2, 2));
     }
 
     #[test]

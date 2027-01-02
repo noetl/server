@@ -260,7 +260,8 @@ fn a_cursor_start_loop_runs_from_the_first_claim_to_the_next_step() {
     let pass = exec.drive();
     let exit = step_exit(&pass).expect("the drain emits step.exit");
     assert_eq!(exit.node_name.as_deref(), Some("start"));
-    assert_eq!(exit.context, Some(json!({"__cursor_drained": true})));
+    let drained = json!({"__cursor_drained": true, "frame": 1});
+    assert_eq!(exit.context, Some(drained), "the frame that found nothing");
     assert!(pass.commands.is_empty(), "the exit is routed once recorded");
     assert!(!pass.should_complete, "`after` has not run yet");
     exec.record(&pass);

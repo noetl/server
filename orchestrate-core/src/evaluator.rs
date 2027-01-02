@@ -153,6 +153,22 @@ impl NextMode {
     }
 }
 
+/// Does `step` take only the first of its arcs that matches? A router's own
+/// mode overrides the step's `next_mode`. A single name and a plain list have
+/// no mode: all of it is taken.
+pub(crate) fn is_exclusive(step: &Step) -> bool {
+    let of_step = step.spec.as_ref().and_then(|s| s.next_mode.as_ref());
+    let mode = match &step.next {
+        None | Some(NextSpec::Single(_) | NextSpec::List(_)) => return false,
+        Some(NextSpec::Router(router)) => {
+            let own = router.spec.as_ref().and_then(|s| s.mode.as_ref());
+            own.or(of_step)
+        }
+        Some(NextSpec::Targets(_)) => of_step,
+    };
+    mode.map(|m| NextMode::parse(m)).unwrap_or_default() == NextMode::Exclusive
+}
+
 /// Condition evaluator for workflow transitions (canonical format).
 pub struct ConditionEvaluator {
     renderer: TemplateRenderer,
@@ -210,13 +226,7 @@ impl ConditionEvaluator {
     ) -> CoreResult<Vec<EvaluationResult>> {
         let mut results = Vec::new();
 
-        // Determine next_mode
-        let next_mode = step
-            .spec
-            .as_ref()
-            .and_then(|s| s.next_mode.as_ref())
-            .map(|m| NextMode::parse(m))
-            .unwrap_or_default();
+        let exclusive = is_exclusive(step);
 
         match &step.next {
             Some(NextSpec::Single(next_step)) => {
@@ -231,14 +241,6 @@ impl ConditionEvaluator {
             }
             Some(NextSpec::Router(router)) => {
                 // Canonical v10 format: router with spec and arcs
-                // Determine mode from router spec (overrides step-level next_mode)
-                let router_mode = router
-                    .spec
-                    .as_ref()
-                    .and_then(|s| s.mode.as_ref())
-                    .map(|m| NextMode::parse(m))
-                    .unwrap_or(next_mode);
-
                 // #67 fix: emit `EvaluationResult { matched: false,
                 // next_step: Some(...) }` for arcs that don't fire
                 // (either because exclusive mode already picked an
@@ -278,7 +280,7 @@ impl ConditionEvaluator {
                         // remaining arcs surface as
                         // not_matched_with_target (the trip wire for
                         // step.skipped emission).
-                        if router_mode == NextMode::Exclusive {
+                        if exclusive {
                             exclusive_matched = true;
                         }
                     } else {
@@ -312,7 +314,7 @@ impl ConditionEvaluator {
                         // In exclusive mode, first match wins — but
                         // continue iterating to surface the unmatched
                         // siblings (see Router branch above).
-                        if next_mode == NextMode::Exclusive {
+                        if exclusive {
                             exclusive_matched = true;
                         }
                     } else {

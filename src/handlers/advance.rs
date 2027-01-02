@@ -202,8 +202,7 @@ pub fn spawn_claim_sweeper(state: AppState) {
                 if driving {
                     let slot = state.orch_cache.entry(execution_id);
                     let mut cache = slot.lock().await;
-                    cache.orchestrate_in_flight = false;
-                    cache.orchestrate_in_flight_since = None;
+                    release_guard(&mut cache, trigger);
                 }
                 crate::metrics::record_orchestrate_drive(if driving {
                     "local_drive_swept_driving"
@@ -232,6 +231,16 @@ pub fn spawn_claim_sweeper(state: AppState) {
             }
         }
     });
+}
+
+/// A local drive will not report. Release the in-flight guard it took, unless
+/// that expired and another drive holds the guard now.
+fn release_guard(cache: &mut crate::state::ExecOrchState, trigger_event_id: i64) {
+    if cache.awaits_local(trigger_event_id) {
+        cache.close_ticket(None);
+        cache.orchestrate_in_flight = false;
+        cache.orchestrate_in_flight_since = None;
+    }
 }
 
 async fn release_and_trigger(state: &AppState, execution_id: i64, trigger_event_id: i64) {
@@ -343,6 +352,7 @@ async fn begin(
         &mut args,
         state.config.template_options.strict_types,
     );
+    cache.issue_ticket(state.snowflake.generate()?, Some(trigger_event_id));
     cache.orchestrate_in_flight = true;
     cache.orchestrate_in_flight_since = Some(std::time::Instant::now());
     drop(cache);
@@ -385,6 +395,7 @@ async fn apply(
             execution_id,
             trigger_event_id,
             payload,
+            crate::state::DriveReply::Local(trigger_event_id),
         ),
     )
     .await;
@@ -427,8 +438,7 @@ async fn abort(
     {
         let cache_slot = state.orch_cache.entry(execution_id);
         let mut cache = cache_slot.lock().await;
-        cache.orchestrate_in_flight = false;
-        cache.orchestrate_in_flight_since = None;
+        release_guard(&mut cache, trigger_event_id);
     }
     let label = match reason {
         "incomplete" | "wasm" | "decode" | "plugin" | "unsupported" => reason,
@@ -493,6 +503,22 @@ mod tests {
             serde_json::from_str(r#"{"phase":"begin","trigger_event_id":123}"#).unwrap();
         assert_eq!(a.trigger_event_id, 123);
         assert_eq!(b.trigger_event_id, 123);
+    }
+
+    /// The sweeper and `abort` must not release the guard of a later drive.
+    #[test]
+    fn an_abandoned_local_drive_releases_only_its_own_guard() {
+        let mut cache = crate::state::ExecOrchState::default();
+        cache.issue_ticket(100, Some(7));
+        cache.orchestrate_in_flight = true;
+        cache.issue_ticket(200, None);
+        release_guard(&mut cache, 7);
+        assert!(cache.orchestrate_in_flight);
+
+        cache.issue_ticket(300, Some(9));
+        release_guard(&mut cache, 9);
+        assert!(!cache.orchestrate_in_flight);
+        assert!(!cache.awaits_local(9), "its result comes too late");
     }
 
     #[test]

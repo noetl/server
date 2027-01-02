@@ -174,6 +174,108 @@ pub struct AppState {
     pub ehdb_event_publisher: Option<Arc<crate::event_bus::EhdbEventPublisher>>,
 }
 
+/// A drive handed to a worker whose result is still awaited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveTicket {
+    /// Snowflake id of the dispatch. Everything a later drive writes has a
+    /// higher one.
+    pub id: i64,
+    /// The completion a worker-local drive was begun for. `None` for an
+    /// `__orchestrate__` command.
+    pub local_trigger: Option<i64>,
+    /// What the state the drive was given had folded, as far as the server
+    /// knows: nothing if the worker builds the state itself.
+    pub input: crate::engine::state::Progress,
+}
+
+/// Which drive a result claims to come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveReply {
+    /// The `__orchestrate__` command with this dispatch id, if it named one.
+    Command(Option<i64>),
+    /// The worker-local drive begun for this completion.
+    Local(i64),
+}
+
+/// What the slot alone says about a [`DriveReply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fenced {
+    /// The awaited one.
+    Current,
+    /// Answered, or replaced by a later drive. Nothing of it may be applied.
+    Stale,
+    /// Dispatched before a restart or by another replica: the database knows
+    /// whether anything was written after this dispatch id.
+    Unknown(i64),
+}
+
+impl ExecOrchState {
+    /// A drive with this dispatch id goes out. It replaces every earlier one.
+    pub fn issue_ticket(&mut self, id: i64, local_trigger: Option<i64>) {
+        let input = self.state.as_ref().map(|s| s.progress());
+        self.ticket = Some(DriveTicket {
+            id,
+            local_trigger,
+            input: input.unwrap_or_default(),
+        });
+        self.fence = self.fence.max(id);
+    }
+
+    /// May the result of this drive be applied? Every result is asked this,
+    /// whatever it contains: one that only issues commands carries no sequence
+    /// number that could give it away, and applying it twice would issue the
+    /// same work twice.
+    pub fn judge(&self, reply: DriveReply) -> Fenced {
+        let awaited = self.ticket.as_ref();
+        match reply {
+            DriveReply::Local(trigger) => match awaited.and_then(|t| t.local_trigger) {
+                Some(begun) if begun == trigger => Fenced::Current,
+                _ => Fenced::Stale,
+            },
+            DriveReply::Command(None) => Fenced::Stale,
+            DriveReply::Command(Some(id)) => match awaited {
+                Some(t) if t.id == id && t.local_trigger.is_none() => Fenced::Current,
+                _ if id <= self.fence => Fenced::Stale,
+                _ => Fenced::Unknown(id),
+            },
+        }
+    }
+
+    /// The drive a result came from is over. Returns what it was given.
+    pub fn close_ticket(&mut self, unknown: Option<i64>) -> crate::engine::state::Progress {
+        self.fence = self.fence.max(unknown.unwrap_or_default());
+        let closed = self.ticket.take().filter(|_| unknown.is_none());
+        closed.map(|t| t.input).unwrap_or_default()
+    }
+
+    /// Is the worker-local drive begun for `trigger` the awaited one?
+    pub fn awaits_local(&self, trigger: i64) -> bool {
+        self.judge(DriveReply::Local(trigger)) == Fenced::Current
+    }
+
+    /// Everything a drive decided on top of `input` has been written: its
+    /// control flow up to `last_seq`, and `commands` commands.
+    pub fn note_applied(
+        &mut self,
+        input: crate::engine::state::Progress,
+        last_seq: Option<u64>,
+        commands: i32,
+    ) {
+        let facts = self.applied.facts.max(input.facts);
+        self.applied.facts = facts.max(last_seq.unwrap_or_default());
+        self.applied.commands =
+            self.applied.commands.max(input.commands) + u64::try_from(commands).unwrap_or_default();
+    }
+
+    /// Does the cached state lack something this server has written? The event
+    /// table follows the stream with a delay. A drive from such a state would
+    /// decide the same things again.
+    pub fn is_behind(&self) -> bool {
+        let state = self.state.as_ref();
+        state.is_some_and(|s| !s.progress().covers(&self.applied))
+    }
+}
+
 /// Cached orchestrator state for one execution, advanced incrementally.
 #[derive(Default)]
 pub struct ExecOrchState {
@@ -247,10 +349,15 @@ pub struct ExecOrchState {
     /// that 8s wait into an immediate re-dispatch.  In-memory only, like the
     /// guard it shadows; a server restart re-derives the drive from the log.
     pub orchestrate_retrigger_pending: bool,
-    /// Highest control-flow sequence number this server has written. A drive
-    /// result that starts at or below it was computed from an older log and
-    /// is dropped. In-memory only, like the in-flight guard it backs up.
-    pub applied_flow_seq: u64,
+    /// At least this much control flow and this many commands have been
+    /// written. Nothing is decided from a state that lacks some of it.
+    /// In-memory only, like the two fields below.
+    pub applied: crate::engine::state::Progress,
+    /// The dispatched drive whose result may be applied.
+    pub ticket: Option<DriveTicket>,
+    /// Highest dispatch id seen. Results up to it are void, except that of
+    /// [`Self::ticket`].
+    pub fence: i64,
     /// Since when `state` has lacked a row its recorded control flow needs.
     pub flow_fault_since: Option<std::time::Instant>,
     // ⚠ `consecutive_reconcile_noops` USED to live here and was removed on

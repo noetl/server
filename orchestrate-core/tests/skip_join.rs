@@ -12,7 +12,7 @@ use noetl_orchestrate_core::{
     orchestrator::{EventToEmit, OrchestrationResult, WorkflowOrchestrator},
     playbook::Playbook,
     state::{canonical_state_digest, WorkflowState},
-    EngineMeta,
+    EngineMeta, Op, Port,
 };
 use serde_json::{json, Value};
 
@@ -164,6 +164,7 @@ impl Sim {
                     "completed with commands outstanding: {:?}",
                     self.log
                 );
+                self.no_arc_is_lost();
             }
             self.log.push(status);
         } else if exited && result.commands.is_empty() {
@@ -217,6 +218,92 @@ impl Sim {
             }
         }
         self
+    }
+
+    /// Every chosen arc to a step of the playbook led somewhere: a visit took
+    /// it, it closed a ring of constant skips, or the step was at work when it
+    /// was chosen, so that visit covers it. Returns how many were covered.
+    fn no_arc_is_lost(&self) -> usize {
+        let flow = self.state().flow.unwrap_or_default();
+        let (mut chosen, mut taken): (Vec<(u64, Port, &str)>, Vec<Port>) = Default::default();
+        // Per visit: the step, its first and its last fact.
+        let mut visits = vec![(0, "start", 0, u64::MAX)];
+        for (fact, seq) in flow.facts.iter().zip(1..) {
+            match (&fact.op, &fact.routed) {
+                (Op::Enter(land), _) => {
+                    visits.push((seq, land.step.as_str(), seq, u64::MAX));
+                    taken.extend(&land.inputs);
+                }
+                (Op::Walk(walk), _) => {
+                    visits.push((seq, walk.land.step.as_str(), seq, seq));
+                    taken.extend(&walk.land.inputs);
+                    // A skip into `end` ends the branch without running it.
+                    let next = walk.next.iter().filter(|p| p.to != "end");
+                    chosen.extend(next.map(|p| (seq, (seq, p.arc), p.to.as_str())));
+                }
+                (Op::Route, Some(routed)) => {
+                    let visit = visits.iter_mut().find(|v| v.0 == routed.visit);
+                    visit.unwrap().3 = seq;
+                    let arcs = routed.arcs.iter();
+                    chosen.extend(arcs.map(|p| (seq, (routed.visit, p.arc), p.to.as_str())));
+                }
+                _ => {}
+            }
+        }
+        let constant = |name: &str| {
+            let when = self.playbook.get_step(name).and_then(|s| s.when.as_deref());
+            when == Some("{{ false }}")
+        };
+        let mut covered = 0;
+        for (seq, port, to) in chosen {
+            if taken.contains(&port) || self.playbook.get_step(to).is_none() {
+                continue;
+            }
+            let from = visits.iter().find(|v| v.0 == port.0).unwrap();
+            if constant(to) && constant(from.1) {
+                continue;
+            }
+            assert!(
+                visits.iter().any(|v| v.1 == to && v.2 < seq && seq < v.3),
+                "arc {port:?} to {to} got lost: {:?}\n{:?}",
+                self.log,
+                flow.facts
+            );
+            covered += 1;
+        }
+        covered
+    }
+
+    /// `start` is a loop and has been entered. `commands` are the metas of the
+    /// commands the server issued for it.
+    fn looping_start(workflow: &str, entered: Value, commands: &[Value]) -> Self {
+        let mut sim = Sim::new(workflow);
+        sim.events.truncate(1);
+        sim.running.clear();
+        sim.cached = Some(sim.state());
+        sim.push(
+            "step.enter",
+            Some("start"),
+            json!({ "context": entered }),
+            Value::Null,
+        );
+        commands.iter().for_each(|m| sim.issue("start", m.clone()));
+        sim
+    }
+
+    /// The position of the first event of this kind and step.
+    fn event(&self, kind: &str, step: &str) -> usize {
+        let of = |e: &Event| e.event_type == kind && e.node_name.as_deref() == Some(step);
+        self.events.iter().position(of).unwrap()
+    }
+
+    /// Nothing may be decided from this log.
+    fn is_refused(&self, what: &str) {
+        let state = self.state();
+        assert!(state.flow_fault().is_some(), "{what}: no fault");
+        for trigger in [Some("command.completed"), None] {
+            assert!(self.evaluate(trigger).is_err(), "{what} was accepted");
+        }
     }
 
     fn count(&self, entry: &str) -> usize {
@@ -1289,7 +1376,9 @@ fn shared_exit() -> String {
 
 #[test]
 fn loop_router_keeps_its_choice_until_it_runs_again() {
-    // `j -> r` closes a loop, but `r` does not run again.
+    // `j -> r` closes a loop, but `r` does not run again. Until `b` has left,
+    // it still might, and then choose `k` once more: `k` waits like any step
+    // after a loop.
     let arcs = "{step: j, when: \"{{ b is defined }}\"}, {step: k}";
     for r in [
         router("exclusive", arcs),
@@ -1303,11 +1392,10 @@ fn loop_router_keeps_its_choice_until_it_runs_again() {
             + &*step("other", "")
             + &*step("j", &to(&["r"]));
         repeat(|| {
-            for order in [&["start", "r", "b"][..], &["start", "r", "k", "b"]] {
-                let sim = Sim::new(&wf).finish(order);
-                assert_eq!((sim.count("run(k)"), sim.count("run(other)")), (1, 1));
-                assert_eq!((sim.count("run(j)"), sim.count("skip(j)")), (0, 1));
-            }
+            let sim = Sim::new(&wf).finish(&["start", "r", "b"]);
+            sim.ran_once_after("k", &["r", "b"]);
+            assert_eq!((sim.count("run(r)"), sim.count("run(other)")), (1, 1));
+            assert_eq!((sim.count("run(j)"), sim.count("skip(j)")), (0, 1));
         });
     }
 
@@ -2313,7 +2401,7 @@ fn a_failure_drains_the_running_siblings_first() {
 #[test]
 fn random_cyclic_playbooks_come_to_an_end() {
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
-    let mut reentered = 0;
+    let (mut reentered, mut covered) = (0, 0);
     for _ in 0..500 {
         let n = 4 + rng.below(5);
         let limit = 3 + rng.below(8);
@@ -2367,8 +2455,517 @@ fn random_cyclic_playbooks_come_to_an_end() {
             names.dedup();
             assert_eq!(names.len(), sim.running.len(), "{wf}{:?}", sim.log);
         }
+        if !stuck_skips {
+            covered += sim.no_arc_is_lost();
+        }
         let most = (1..n).map(|i| sim.count(&format!("run({})", name(i))));
         reentered += usize::from(most.max() > Some(1) && !stuck_skips);
     }
     assert!(reentered > 100, "{reentered}");
+    assert!(covered > 0, "no arc met its target at work");
+}
+
+// ---- a log that is damaged, incomplete or out of order ----
+
+/// `start -> a -> z`.
+fn chain() -> String {
+    step("start", &to(&["a"])) + &*step("a", &to(&["z"])) + &*step("z", "")
+}
+
+const CURSOR: &str = "    loop: {iterator: n, cursor: {kind: postgres, auth: x, \
+                      claim: \"select 1\"}, spec: {mode: cursor}}\n";
+
+/// `validate` is reached beside `fetch`, the head of the loop they are in, and
+/// sends it back once. The arc is chosen when `fetch` is long done.
+#[test]
+fn a_side_entry_restarts_a_finished_loop_head() {
+    let retry = "{step: fetch, when: \"{{ n | int < 2 }}\"}, {step: report}";
+    let wf = step("start", &to(&["fetch", "prepare"]))
+        + &*step(
+            "fetch",
+            &router(
+                "exclusive",
+                "{step: validate, when: \"{{ false }}\"}, {step: publish}",
+            ),
+        )
+        + &*step("prepare", &to(&["validate"]))
+        + &*step("validate", &counting(&router("exclusive", retry)))
+        + &*step("publish", "")
+        + &*step("report", "");
+    repeat(|| {
+        for order in [
+            ["start", "fetch", "prepare", "validate"],
+            ["start", "prepare", "fetch", "validate"],
+        ] {
+            let sim = Sim::new(&wf).finish(&order);
+            assert_eq!(sim.count("run(fetch)"), 2, "{:?}", sim.log);
+            assert_eq!(sim.count("run(validate)"), 1, "{:?}", sim.log);
+            // Left the loop twice, and waited until nobody can any more.
+            sim.ran_once_after("publish", &["fetch", "validate"]);
+            assert_eq!(sim.routes("fetch"), [[1], [1]]);
+        }
+    });
+}
+
+/// An outcome whose command was never issued, as far as the log says, belongs
+/// to nobody yet: incremental, snapshot and full fold all stop.
+#[test]
+fn an_outcome_waits_for_the_issue_of_its_command() {
+    let mut sim = Sim::new(&chain());
+    sim.done("start");
+    sim.settle("a", "command.completed");
+    let issue = sim.event("command.issued", "a");
+    let enter = sim.event("step.enter", "a");
+    let whole = canonical_state_digest(&sim.state());
+
+    for missing in [vec![issue], vec![issue, enter]] {
+        let mut short = Sim::new(&chain());
+        short.events = sim.events.clone();
+        for at in &missing {
+            short.events.remove(*at);
+        }
+        short.is_refused("an outcome without its issue");
+        for cut in 1..=short.events.len() {
+            let mut state = WorkflowState::from_events(&short.events[..cut]).unwrap();
+            short.events[cut..]
+                .iter()
+                .for_each(|e| state.apply_event(e));
+            assert!(state.flow_fault().is_some(), "cut {cut}");
+        }
+        // Once the rows are there, in whatever place, nothing is left of it.
+        for at in &missing {
+            short.events.push(sim.events[*at].clone());
+        }
+        assert_eq!(canonical_state_digest(&short.state()), whole);
+    }
+    sim.drive();
+    sim.finish(&["z"]).ran_once_after("z", &["a"]);
+}
+
+/// The outcome of the first run comes again, under a new event id, while the
+/// second run is at work and the first issue is missing.
+#[test]
+fn an_old_outcome_without_its_issue_does_not_settle_the_next_visit() {
+    let mut sim = Sim::new(&sibling_returns());
+    for step in ["start", "h", "p", "q"] {
+        sim.done(step);
+    }
+    let mut echo = sim.events[sim.event("command.completed", "h")].clone();
+    echo.event_id = 9999;
+    sim.events.push(echo);
+    assert_eq!(sim.state().flow_fault(), None);
+    assert_ne!(
+        sim.state().steps["h"].state,
+        noetl_orchestrate_core::state::StepState::Completed
+    );
+    let at = sim.event("command.issued", "h");
+    sim.events.remove(at);
+    sim.is_refused("an old outcome without its issue");
+}
+
+/// `start`'s first commands were issued before anything was recorded. They are
+/// still known as the first visit's when `start` runs again.
+#[test]
+fn a_first_outcome_of_start_does_not_settle_its_next_visit() {
+    let back = |looped: &str| {
+        step("start", &format!("{looped}{}", to(&["a"]))) + &*step("a", &to(&["start"]))
+    };
+    let item = |i: usize| json!({"iteration_index": i, "iteration_total": 2});
+    let claim = json!({"cursor": {"phase": "claim", "frame": 0}});
+    let parallel = "    loop: {in: \"[1, 2]\", iterator: n, spec: {mode: parallel}}\n";
+    for (kind, mut sim) in [
+        ("plain", Sim::new(&back(""))),
+        (
+            "iterator",
+            Sim::looping_start(
+                &back(parallel),
+                json!({"iterations_expected": 2}),
+                &[item(0), item(1)],
+            ),
+        ),
+        (
+            "cursor",
+            Sim::looping_start(&back(CURSOR), json!({"__cursor_loop": true}), &[claim]),
+        ),
+    ] {
+        while sim.running[0].0 == "start" {
+            sim.done("start");
+        }
+        sim.done("a");
+        assert_eq!(sim.running[0].0, "start", "{kind}: {:?}", sim.log);
+        let old = sim.events[sim.event("command.completed", "start")].clone();
+        let before = sim.state();
+        assert_ne!(before.steps["start"].visit, Some(0), "{kind}");
+
+        let wire = serde_json::to_string(&before).unwrap();
+        let mut restored: WorkflowState = serde_json::from_str(&wire).unwrap();
+        sim.push(
+            "command.completed",
+            Some("start"),
+            json!({"ok": 1}),
+            old.meta.unwrap(),
+        );
+        restored.apply_event(sim.events.last().unwrap());
+        for state in [sim.state(), restored] {
+            assert_eq!(state.flow_fault(), None, "{kind}");
+            assert_eq!(
+                serde_json::to_value(&state.steps).unwrap(),
+                serde_json::to_value(&before.steps).unwrap(),
+                "{kind}"
+            );
+        }
+        assert!(!sim.drive(), "{kind}: {:?}", sim.log);
+    }
+}
+
+/// Workers' clocks differ: what they report may sort before the first routing
+/// decision, with or without the command it is about.
+#[test]
+fn worker_rows_ahead_of_the_first_decision_are_folded_later() {
+    let mut sim = Sim::new(&chain());
+    sim.done("start");
+    let meta = sim.running[0].2.clone();
+    let route = sim
+        .events
+        .iter()
+        .position(|e| e.event_type == "ctx.updated");
+    for (kind, meta) in [
+        ("step.enter", Value::Null),
+        ("step.enter", meta.clone()),
+        ("command.started", meta.clone()),
+        ("command.completed", meta),
+    ] {
+        let mut ordered = Sim::new(&chain());
+        ordered.events = sim.events.clone();
+        ordered.push(kind, Some("a"), json!({"ok": true}), meta.clone());
+        let expected = canonical_state_digest(&ordered.state());
+
+        let mut early = ordered.events.clone();
+        let row = early.pop().unwrap();
+        early.insert(route.unwrap(), row);
+        ordered.events = early;
+        let state = ordered.state();
+        assert_eq!(state.flow_fault(), None, "{kind} {meta}");
+        assert_eq!(canonical_state_digest(&state), expected, "{kind} {meta}");
+        ordered.evaluate(Some("command.completed")).unwrap();
+    }
+}
+
+/// A recorded entry is checked like a new one: `j` began with the one arc it
+/// had, while `b` was still running.
+#[test]
+fn a_recorded_join_that_began_too_early_is_refused() {
+    for guard in ["", SKIP] {
+        let wf = step("start", &to(&["a", "b"]))
+            + &*skipped("a", &to(&["j"]))
+            + &*step("b", &to(&["j"]))
+            + &*step("j", &format!("{guard}{}", to(&["z"])))
+            + &*step("z", "");
+        let mut sim = Sim::new(&wf);
+        sim.done("start");
+        let before = sim.events.len();
+        assert_eq!(sim.state().flow.unwrap().facts.len(), 3);
+        sim.done("b");
+        let kind = if guard.is_empty() {
+            "step.enter"
+        } else {
+            "step.skipped"
+        };
+        let mut early = sim.events[sim.event(kind, "j")].clone();
+        let flow = &mut early.meta.as_mut().unwrap()["flow"];
+        flow["seq"] = json!(4);
+        let land = match guard {
+            "" => "/op/data/inputs",
+            _ => "/op/data/land/inputs",
+        };
+        *flow.pointer_mut(land).unwrap() = json!([[2, 0]]);
+        sim.events.truncate(before);
+        sim.events.push(early);
+        assert!(sim.evaluate(None).is_err(), "{kind}");
+    }
+}
+
+/// An exclusive router takes one arc. Its own mode counts, not the step's.
+#[test]
+fn a_recorded_choice_respects_the_router_mode() {
+    let arcs = "[{step: a}, {step: b}]";
+    let next = |mode: &str| match mode {
+        "" => format!("    next: {{arcs: {arcs}}}\n"),
+        mode => format!("    next: {{spec: {{mode: {mode}}}, arcs: {arcs}}}\n"),
+    };
+    for (of_step, of_router, is_exclusive) in [
+        ("", "", true),
+        ("", "exclusive", true),
+        ("", "inclusive", false),
+        ("inclusive", "", false),
+        ("inclusive", "exclusive", true),
+        ("exclusive", "inclusive", false),
+    ] {
+        let spec = match of_step {
+            "" => String::new(),
+            mode => format!("    spec: {{next_mode: {mode}}}\n"),
+        };
+        let wf = step("start", &format!("{spec}{}", next(of_router)))
+            + &*step("a", "")
+            + &*step("b", "");
+        let mut sim = Sim::new(&wf);
+        sim.settle("start", "command.completed");
+        let pass = sim.evaluate(None).unwrap();
+        let case = format!("{of_step}/{of_router}");
+        assert_eq!(
+            pass.commands.len(),
+            if is_exclusive { 1 } else { 2 },
+            "{case}"
+        );
+
+        sim.store(&pass.events_to_emit[0]);
+        let route = sim.events.last_mut().unwrap().result.as_mut().unwrap();
+        route["context"]["routed"]["arcs"] = json!([{"arc": 0, "to": "a"}, {"arc": 1, "to": "b"}]);
+        assert_eq!(sim.evaluate(None).is_err(), is_exclusive, "{case}");
+    }
+}
+
+/// A cursor ends when a claim found nothing and nothing is left to do. Its
+/// recorded exit waits for the rows that say so.
+#[test]
+fn a_cursor_exit_needs_its_empty_claim() {
+    let wf = step("start", &to(&["cur"]))
+        + &*step("cur", &format!("{CURSOR}{}", to(&["z"])))
+        + &*step("z", "");
+    let mut sim = Sim::new(&wf);
+    sim.done("start");
+    let unclaimed = sim.events.clone();
+    sim.settle("cur", "command.completed");
+    let pass = sim.evaluate(None).unwrap();
+    assert_eq!(pass.events_to_emit[0].event_type, "step.exit");
+    sim.store(&pass.events_to_emit[0]);
+    let whole = canonical_state_digest(&sim.state());
+    assert_eq!(sim.state().flow_fault(), None);
+
+    // The claim is still out.
+    let exit = sim.events.last().unwrap().clone();
+    let claimed = sim.events[sim.events.len() - 2].clone();
+    let mut early = Sim::new(&wf);
+    early.events = unclaimed;
+    early.events.push(exit.clone());
+    early.is_refused("an exit before its claim");
+    early.events.push(claimed);
+    assert_eq!(canonical_state_digest(&early.state()), whole);
+
+    // Another frame, or no marker at all.
+    for (what, context) in [
+        ("other frame", json!({"__cursor_drained": true, "frame": 1})),
+        ("no frame", json!({"__cursor_drained": true})),
+        ("no marker", json!({"frame": 0})),
+        (
+            "not drained",
+            json!({"__cursor_drained": false, "frame": 0}),
+        ),
+    ] {
+        let mut bad = exit.clone();
+        bad.result.as_mut().unwrap()["context"] = context;
+        *early.events.last_mut().unwrap() = sim.events[sim.events.len() - 2].clone();
+        let at = early
+            .events
+            .iter()
+            .position(|e| e.event_type == "step.exit");
+        early.events[at.unwrap()] = bad;
+        early.is_refused(what);
+        early.events[at.unwrap()] = exit.clone();
+    }
+}
+
+/// The same for a cursor on `start`, whose claim was issued without a tag.
+#[test]
+fn a_cursor_exit_on_start_leaves_no_claim_behind() {
+    let wf = step("start", &format!("{CURSOR}{}", to(&["z"]))) + &*step("z", "");
+    let claim = json!({"cursor": {"phase": "claim", "frame": 0}});
+    let mut sim = Sim::looping_start(&wf, json!({"__cursor_loop": true}), &[claim]);
+    sim.settle("start", "command.completed");
+    let pass = sim.evaluate(Some("command.completed")).unwrap();
+    sim.store(&pass.events_to_emit[0]);
+    let whole = canonical_state_digest(&sim.state());
+    assert_eq!(sim.state().flow_fault(), None);
+    let issue = sim.event("command.issued", "start");
+    for (a, b) in [(issue, issue + 1), (issue + 1, issue + 2)] {
+        let mut swapped = Sim::new(&wf);
+        swapped.events = sim.events.clone();
+        swapped.events.swap(a, b);
+        let state = swapped.state();
+        assert_eq!(state.flow_fault(), None, "{a} and {b}");
+        assert_eq!(canonical_state_digest(&state), whole, "{a} and {b}");
+    }
+}
+
+/// Once control flow is recorded, a marker in a worker's result ends nothing.
+#[test]
+fn a_drain_marker_from_a_worker_is_ignored() {
+    let wf = step("start", &to(&["cur"]))
+        + &*step("cur", &format!("{CURSOR}{}", to(&["z"])))
+        + &*step("z", "");
+    for kind in ["command.completed", "step.exit"] {
+        for correlated in [true, false] {
+            let mut sim = Sim::new(&wf);
+            sim.done("start");
+            // The claim found a row, so the loop goes on.
+            let meta = sim.running[0].2.clone();
+            let rows = json!({"context": {"data": {"rows": [{"id": 1}]}}});
+            sim.push("call.done", Some("cur"), rows, meta.clone());
+            sim.settle("cur", "command.completed");
+            sim.drive();
+            let meta = if correlated { meta } else { Value::Null };
+            let marker = json!({"context": {"__cursor_drained": true, "frame": 0}});
+            sim.push(kind, Some("cur"), marker, meta);
+            let pass = sim.evaluate(None).unwrap();
+            assert!(
+                pass.commands.iter().all(|c| c.step_name != "z"),
+                "{kind} {correlated}"
+            );
+            assert_ne!(
+                sim.state().steps["cur"].state,
+                noetl_orchestrate_core::state::StepState::Completed
+            );
+        }
+    }
+}
+
+/// A decision names the event that completed the step. Another event of the
+/// step does not do.
+#[test]
+fn a_decision_names_an_event_that_completed_the_step() {
+    let mut sim = Sim::new(&chain());
+    sim.done("start");
+    sim.done("a");
+    let issued = sim.events[sim.event("command.issued", "a")].event_id;
+    let of_start = sim.events[sim.event("command.completed", "start")].event_id;
+    let completed = sim.events[sim.event("command.completed", "a")].event_id;
+    let routes = |e: &&mut Event| e.event_type == "ctx.updated";
+    for gen in [issued, of_start] {
+        let mut bad = Sim::new(&chain());
+        bad.events = sim.events.clone();
+        let route = bad.events.iter_mut().filter(routes).nth(1).unwrap();
+        let context = &mut route.result.as_mut().unwrap()["context"];
+        assert_eq!(context["routed"]["gen"], json!(completed));
+        context["gen"] = json!(gen);
+        context["routed"]["gen"] = json!(gen);
+        bad.is_refused("a decision of another event");
+        assert_eq!(
+            bad.state().steps["a"].completed_event_id,
+            Some(completed),
+            "the real one stays"
+        );
+    }
+}
+
+/// Two workers reported the same command. The drive saw one of the events, the
+/// log lists the other one first.
+#[test]
+fn a_decision_may_name_either_of_two_completions() {
+    let mut sim = Sim::new(&chain());
+    sim.done("start");
+    let meta = sim.running[0].2.clone();
+    sim.settle("a", "command.completed");
+    let pass = sim.evaluate(Some("command.completed")).unwrap();
+    sim.push("command.completed", Some("a"), json!({"ok": true}), meta);
+    for event in &pass.events_to_emit {
+        sim.store(event);
+    }
+    let first = sim.event("command.completed", "a");
+    sim.events.swap(first, first + 1);
+    let state = sim.state();
+    assert_eq!(state.flow_fault(), None);
+    let named = sim.events[first + 1].event_id;
+    assert_eq!(state.steps["a"].completed_event_id, Some(named));
+}
+
+/// A routing decision or a loop exit that lost its stamp is not an old row.
+#[test]
+fn a_decision_without_its_stamp_is_refused() {
+    let strip = |sim: &mut Sim, at: usize| {
+        let meta = sim.events[at].meta.as_mut().unwrap();
+        assert!(meta.as_object_mut().unwrap().remove("flow").is_some());
+    };
+    // The first decision, when there is no recorded control flow yet.
+    let mut sim = Sim::new(&chain());
+    sim.settle("start", "command.completed");
+    let pass = sim.evaluate(None).unwrap();
+    sim.store(&pass.events_to_emit[0]);
+    let route = sim.events.len() - 1;
+    strip(&mut sim, route);
+    sim.is_refused("the first decision without a stamp");
+
+    // The last one, with nothing after it that would show a gap.
+    let mut sim = Sim::new(&chain());
+    sim.done("start");
+    sim.settle("a", "command.completed");
+    let pass = sim.evaluate(None).unwrap();
+    sim.store(&pass.events_to_emit[0]);
+    let route = sim.events.len() - 1;
+    strip(&mut sim, route);
+    sim.is_refused("a decision without a stamp");
+
+    // The exits of an empty list and of a cursor.
+    for looped in ["    loop: {in: \"[]\", iterator: n}\n", CURSOR] {
+        let wf = step("start", &to(&["e"]))
+            + &*step("e", &format!("{looped}{}", to(&["z"])))
+            + &*step("z", "");
+        let mut sim = Sim::new(&wf);
+        sim.done("start");
+        if looped == CURSOR {
+            sim.done("e");
+        }
+        let exit = sim.event("step.exit", "e");
+        sim.events.truncate(exit + 1);
+        strip(&mut sim, exit);
+        sim.is_refused("an exit without a stamp");
+    }
+}
+
+/// A decision of another execution or another version of the playbook.
+#[test]
+fn a_decision_from_elsewhere_is_refused() {
+    let mut sim = Sim::new(&skip_into_join(""));
+    sim.done("start");
+    for at in sim
+        .events
+        .iter()
+        .position(|e| e.event_type == "ctx.updated")
+        .unwrap()..
+    {
+        let Some(event) = sim.events.get(at).cloned() else {
+            break;
+        };
+        if event.meta.as_ref().is_none_or(|m| m.get("flow").is_none()) {
+            continue;
+        }
+        sim.events[at].catalog_id = 2;
+        sim.is_refused("another playbook");
+        sim.events[at].catalog_id = 1;
+        sim.events[at].execution_id = 2;
+        sim.is_refused("another execution");
+        sim.events[at] = event;
+    }
+    assert_eq!(sim.state().flow_fault(), None);
+}
+
+/// A second worker reports a failure after the drive has read the completion
+/// and before its decision is stored. The reason must survive.
+#[test]
+fn a_failure_between_a_completion_and_its_decision_keeps_its_reason() {
+    let mut sim = Sim::new(&chain());
+    sim.done("start");
+    let meta = sim.running[0].2.clone();
+    sim.settle("a", "command.completed");
+    let pass = sim.evaluate(Some("command.completed")).unwrap();
+    sim.push("command.failed", Some("a"), json!({"error": "late"}), meta);
+    sim.store(&pass.events_to_emit[0]);
+    assert_eq!(sim.state().flow_fault(), None);
+    let end = sim.evaluate(Some("command.failed")).unwrap();
+    assert!(end.should_complete);
+    let status = end.completion_status.unwrap();
+    assert_eq!(status.status, "FAILED");
+    assert!(
+        format!("{status:?}").contains("Failed steps: a"),
+        "{status:?}"
+    );
 }
